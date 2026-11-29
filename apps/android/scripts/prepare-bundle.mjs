@@ -258,6 +258,40 @@ const walkTrim = (dir) => {
 walkTrim(path.join(staging, "node_modules"));
 log(`已裁剪开发态产物（${trimmed} 个 .d.ts/.map）`);
 
+// 4.5 移除所有 .bin 目录（Linux 下 pnpm 会在 node_modules/.bin 建符号链接，Android 运行时用不到 CLI shim）
+// 并把极少数残余符号链接解引用为真实文件/目录，确保跨 Windows/Linux 构建均为 0 符号链接。
+const stripBinsAndDereference = (rootDir) => {
+  if (!fs.existsSync(rootDir)) return;
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fp = path.join(dir, e.name);
+      if (e.name === ".bin") {
+        fs.rmSync(fp, { recursive: true, force: true });
+        continue;
+      }
+      if (e.isSymbolicLink()) {
+        try {
+          const target = fs.realpathSync(fp);
+          const st = fs.statSync(target);
+          fs.rmSync(fp, { recursive: true, force: true });
+          if (st.isDirectory()) {
+            fs.cpSync(target, fp, { recursive: true, dereference: true });
+          } else {
+            fs.copyFileSync(target, fp);
+          }
+        } catch {
+          // 悬空符号链接直接移除
+          fs.rmSync(fp, { recursive: true, force: true });
+        }
+      } else if (e.isDirectory()) {
+        walk(fp);
+      }
+    }
+  };
+  walk(rootDir);
+};
+stripBinsAndDereference(path.join(staging, "node_modules"));
+
 // 5. 拷入 Web UI 静态资源 -> ui-dist/
 copyDirSync(uiDistSrc, path.join(staging, "ui-dist"));
 log("已打入 Web UI -> ui-dist/");
