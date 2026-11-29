@@ -1,8 +1,14 @@
 const mineflayer = require('mineflayer');
 const { pathfinder, Movements, goals } = require('mineflayer-pathfinder');
-const collectBlock = require('mineflayer-collectblock').plugin;
 const logger = require('./utils/logger');
 const { Recorder } = require('./modules/recorder');
+const {
+    resolveViewDistance,
+    effectiveChunkRadius,
+    disabledMineflayerPlugins,
+    pruneDistantChunks,
+    unloadAllChunks,
+} = require('./utils/perfPolicy');
 
 
 class BotInstance {
@@ -160,15 +166,18 @@ class BotInstance {
             const auth = this.config.auth || 'offline';
             // 版本 "auto"/未填：不传 version，mineflayer 连接前会先 ping 服务器自动识别协议版本
             const wantVersion = this.config.version && this.config.version !== 'auto' ? this.config.version : undefined;
+            const viewDistance = resolveViewDistance(this.config.settings);
+            this._viewDistanceRadius = effectiveChunkRadius(viewDistance);
             const botOpts = {
                 host: this.config.host,
                 port: this.config.port || 25565,
                 username: this.config.username,
                 auth,
                 ...(wantVersion ? { version: wantVersion } : {}),
-                // 省内存：只接收近处区块（区块数据是每个 bot 内存的大头）。可按 bot 配置覆盖：far/normal/short/tiny 或数字
-                // lite 假人默认最小视距：区块缓存是单只 bot 内存的大头
-                viewDistance: this.config.settings?.viewDistance || (this.config.settings?.lite ? 'tiny' : 'short'),
+                // 省内存：只接收近处区块（区块数据是每个 bot 内存/解包 CPU 的大头）。可按 settings.viewDistance 覆盖。
+                viewDistance,
+                // 禁用未消费的高频内置插件（particle/sound 等），lite 假人额外禁用 20+ 玩法插件
+                plugins: disabledMineflayerPlugins(this.config.settings),
                 hideErrors: true
             };
             if (auth === 'microsoft') {
@@ -197,11 +206,10 @@ class BotInstance {
                 this.installFmlHandshake(this.bot._client);
             }
 
-            // 加载核心插件（lite 假人不加载：寻路插件每物理 tick 都有监听开销，假人用不上）
-            if (!this.config.settings?.lite) {
-                this.bot.loadPlugin(pathfinder);
-                this.bot.loadPlugin(collectBlock);
-            }
+            // 寻路插件按需懒加载（见 spawn）：纯挂机/钓鱼/待命的 bot 不挂载 20Hz physicsTick 与 blockUpdate 监听，
+            // 首次有模块/脚本访问 bot.pathfinder 或 bot.collectBlock 时自动加载。
+            this._pathfinderLoaded = false;
+            this._collectBlockLoaded = false;
 
             // 关键：捕获 bot._client 的错误，防止崩溃
             if (this.bot._client) {
@@ -229,6 +237,12 @@ class BotInstance {
                 logger.info(`[${this.config.username}] 登录成功，正在挂载功能模块...`);
                 this.uiLog('✅ 已进入服务器');
                 this.notifyEvent('online', '已进入服务器'); // 默认关（重连成功也算，开着会偏吵）
+
+                // 1.5 按需懒加载寻路/采集插件（仅非 lite）：此时 bot.registry 已就绪，首次访问立即同步注入；
+                // 纯挂机不寻路的 bot 零 pathfinder physicsTick/blockUpdate/Movements 开销。
+                if (!this.config.settings?.lite) {
+                    this._installLazyPlugins(this.bot);
+                }
 
                 // 2. 模块挂载：逐个 try/catch 隔离——单个模块构造抛错不再连累后续模块与状态推送
                 // lite 假人（氛围组）：防挂机踢 + 视角/背包（这两个只挂函数/轻监听，重活都在用户点开时才发生），
@@ -296,14 +310,19 @@ class BotInstance {
                     }, 2000); // 延迟2秒，给服务器加载时间（句柄入 timers，断线即取消）
                 }
 
-                // 应用寻路策略（默认无破坏模式，适配受保护地图）
-                this.applyMovements();
+                // 仅当 pathfinder 已被恢复的模块唤醒时才应用移动策略（避免为空闲 bot 强制加载 pathfinder）
+                if (this._pathfinderLoaded) this.applyMovements();
               } catch (err) {
                 logger.error(`[${this.config.username}] spawn 处理异常:`, err?.message || err);
               } finally {
                 // 状态同步必须启动（即便上面出错），否则前端会一直显示离线
                 if (this.statusTimer) clearInterval(this.statusTimer);
                 this.statusTimer = setInterval(() => this.updateStatus(), 2000);
+                // 定期裁剪超距残留区块（每 60s）：传送/切图服有时漏发 unload_chunk，防长跑内存慢涨
+                const pruneTimer = setInterval(() => {
+                    pruneDistantChunks(this.bot, (this._viewDistanceRadius || 4) + 3);
+                }, 60000);
+                this.timers.push(pruneTimer);
               }
             });
 
@@ -398,25 +417,85 @@ class BotInstance {
         return this._mcData;
     }
 
-    // 构建寻路移动策略。
+    // 按需懒加载 pathfinder / collectBlock：避免不寻路的挂机 bot 常驻 20Hz monitorMovement + blockUpdate 监听。
+    _installLazyPlugins(bot) {
+        if (!bot) return;
+        const self = this;
+        if (!Object.hasOwn(bot, 'pathfinder')) {
+            Object.defineProperty(bot, 'pathfinder', {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    if (self.destroyed || self._cleaningUp || self.bot !== bot) return undefined;
+                    delete bot.pathfinder;
+                    bot.loadPlugin(pathfinder);
+                    self._pathfinderLoaded = true;
+                    try {
+                        if (bot.pathfinder) bot.pathfinder.setMovements(self.makeMovements());
+                    } catch (e) {
+                        logger.error(`[${self.config.username}] 应用寻路策略失败:`, e.message);
+                    }
+                    return bot.pathfinder;
+                },
+            });
+        }
+        if (!Object.hasOwn(bot, 'collectBlock')) {
+            Object.defineProperty(bot, 'collectBlock', {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    if (self.destroyed || self._cleaningUp || self.bot !== bot) return undefined;
+                    delete bot.collectBlock;
+                    const collectBlock = require('mineflayer-collectblock').plugin;
+                    bot.loadPlugin(collectBlock);
+                    self._collectBlockLoaded = true;
+                    return bot.collectBlock;
+                },
+            });
+        }
+    }
+
+    // 仅在 pathfinder 已加载时清除目标，避免「停止/手动按键」无故唤醒懒加载的寻路插件。
+    clearPathfinderGoal() {
+        if (this._pathfinderLoaded && this.bot?.pathfinder) {
+            this.bot.pathfinder.setGoal(null);
+        }
+    }
+
+    // 构建寻路移动策略（按版本+allowDig 缓存，避免每次 move() 重扫全部 ~1000 个方块表）。
     // 默认「无破坏模式」：不挖方块、不搭脚手架、不搭柱子——多数服务器地图受保护，
     // 挖/搭都会失败并让寻路反复卡死。设 settings.allowDig=true 可恢复破坏式寻路（自建/创造服适用）。
     makeMovements() {
+        const allowDig = !!this.config.settings?.allowDig;
+        const v = this.bot?.version;
+        if (
+            this._cachedMovements &&
+            this._cachedMovementsBot === this.bot &&
+            this._cachedMovementsVer === v &&
+            this._cachedMovementsDig === allowDig
+        ) {
+            return this._cachedMovements;
+        }
         const mcData = this.getMcData();
         const m = new Movements(this.bot, mcData);
-        const allowDig = !!this.config.settings?.allowDig;
         m.canDig = allowDig;
         if (!allowDig) {
             m.scafoldingBlocks = []; // 不放置脚手架方块
             m.allow1by1towers = false; // 不搭柱子
         }
+        this._cachedMovements = m;
+        this._cachedMovementsBot = this.bot;
+        this._cachedMovementsVer = v;
+        this._cachedMovementsDig = allowDig;
         return m;
     }
 
-    // 把当前的移动策略应用到 pathfinder（登录后及切换破坏模式时调用）。
+    // 把当前的移动策略应用到 pathfinder（仅当已加载时生效；未加载的会在首次访问时自动应用）。
     applyMovements() {
         try {
-            if (this.bot?.pathfinder) this.bot.pathfinder.setMovements(this.makeMovements());
+            if (this._pathfinderLoaded && this.bot?.pathfinder) {
+                this.bot.pathfinder.setMovements(this.makeMovements());
+            }
         } catch (e) {
             logger.error(`[${this.config.username}] 应用寻路策略失败:`, e.message);
         }
@@ -446,6 +525,8 @@ class BotInstance {
     }
 
     cleanup() {
+        this._cleaningUp = true;
+        try {
         // 1. 调用所有模块的清理钩子
         if (this.cleanupHooks && this.cleanupHooks.length > 0) {
             this.cleanupHooks.forEach(hook => {
@@ -495,24 +576,61 @@ class BotInstance {
             this.statusTimer = null;
         }
 
-        // 4.5 重置 rawMove 状态：句柄本身已随 timers 数组清掉，但 _rawTimer 属性不重置的话，
-        // 重连后 _startRawLoop 见「已有 timer」直接 return——直发移动永久失效，直到手动 move:stop。
+        // 4.5 重置 rawMove 与运行期缓存
         this._rawTimer = null;
         this._raw = null;
         this._rawPhysicsEnabled = undefined;
+        this._pathfinderLoaded = false;
+        this._collectBlockLoaded = false;
+        this._cachedMovements = null;
+        this._cachedMovementsBot = null;
+        this._cachedMovementsVer = null;
+        this._cachedMovementsDig = null;
+        this._signScanCache = null;
+        this._dragonCore = null;
+        this._dragonCoreClient = null;
 
         // 5. 清理bot实例
         if (this.bot) {
-            this.bot.removeAllListeners();
+            const bot = this.bot;
+            this.bot = null;
+            // 先摘除我们自己的核心监听（特别是 'end'，避免 quit()/emit('end') 再触发 handleReconnect），
+            // 但保留 mineflayer 内部 'end' 清理（physics.js 的 clearInterval(doPhysicsTimer) 等）。
+            // 旧实现先 removeAllListeners() 再 quit()，把 physics 的 'end' 监听抹掉了，
+            // 导致每次 stop/reconnect/delete 都永久泄漏一个 20Hz 定时器与整棵 bot/world 区块树！
+            if (this._detachCoreEvents) {
+                try { this._detachCoreEvents(); } catch (_e) { /* ignore */ }
+                this._detachCoreEvents = null;
+            }
             try {
-                this.bot.quit();
+                bot.quit();
             } catch (_e) {
                 // 忽略quit失败
             }
-            this.bot = null;
+            try {
+                // 同步补发 'end'：quit() 走异步关闭套接字，若立刻 removeAllListeners 会错过异步 'end'。
+                // physics.js / digging.js 的 cleanup 均幂等，重复触发安全。
+                bot.emit('end', 'cleanup');
+            } catch (_e) { /* ignore */ }
+            // 显式卸载全部世界区块列并清空实体/玩家表，帮助 V8 立刻回收大块缓冲区
+            try { unloadAllChunks(bot); } catch (_e) { /* ignore */ }
+            try {
+                if (bot.entities) bot.entities = {};
+                if (bot.players) bot.players = {};
+            } catch (_e) { /* ignore */ }
+            try { bot.removeAllListeners(); } catch (_e) { /* ignore */ }
+            if (bot._client) {
+                try {
+                    bot._client.removeAllListeners();
+                    bot._client.on('error', () => {}); // 兜底吞掉关闭后的残余套接字错误
+                } catch (_e) { /* ignore */ }
+            }
         }
 
         logger.info(`[${this.config.username}] 资源已清理`);
+        } finally {
+            this._cleaningUp = false;
+        }
     }
 
     stop() {
@@ -560,8 +678,8 @@ class BotInstance {
         try { this.toggleFollow?.(false, {}); } catch (_e) { /* ignore */ }
         try { this.toggleTrashCleaner?.(false, []); } catch (_e) { /* ignore */ }
         try { this.toggleAutoUse?.(false, {}); } catch (_e) { /* ignore */ }
-        // 3. 移动 / 操控：立刻停下，不再寻路/按键
-        try { if (b?.pathfinder) b.pathfinder.setGoal(null); } catch (_e) { /* ignore */ }
+        // 3. 移动 / 操控：立刻停下，不再寻路/按键（未加载 pathfinder 时不无故唤醒）
+        try { this.clearPathfinderGoal(); } catch (_e) { /* ignore */ }
         try { b?.clearControlStates?.(); } catch (_e) { /* ignore */ }
         // rawMove（直发坐标包）不走 pathfinder/控制键，_rawTick 每 100ms 按 _raw 状态直发 position 包，
         // 不显式停的话「一键停止」按不住它——bot 以 4.3m/s 继续走且物理保持关闭

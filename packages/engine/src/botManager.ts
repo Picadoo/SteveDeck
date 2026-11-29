@@ -23,6 +23,7 @@ import type { BotInstance, BotInstanceCtor } from "./types/botInstance";
 // 方法/字段名强校验（拼错编译期报错），签名从宽（逐步收紧）。
 const BotInstanceClass = require("./BotInstance") as BotInstanceCtor;
 const logger = require("./utils/logger");
+const { getServerAdapter } = require("./adapters");
 
 // 透传事件白名单 = UI（packages/ui/src/lib/engine.ts）实际监听的模块专属事件。
 // 引擎新增推送事件时必须同步：UI 加监听 + 此处加名单；只加引擎侧=死推送（历史上积累过 5 个）。
@@ -135,8 +136,14 @@ class BotManager {
   private io!: IOServer;
   private bots = new Map<string, BotInstance>(); // id -> BotInstance
   private configs: BotConfig[] = [];
+  private configById = new Map<string, BotConfig>(); // id -> BotConfig（O(1) 热路径查找）
   private recentChat = new Map<string, string[]>(); // id -> 服务器聊天
   private recentOps = new Map<string, string[]>(); // id -> 机器人操作日志
+
+  private hasClients(): boolean {
+    const count = this.io?.engine?.clientsCount;
+    return typeof count === "number" ? count > 0 : true;
+  }
 
   private pushLine(map: Map<string, string[]>, id: string, text?: string): void {
     if (!id || !text) return;
@@ -156,12 +163,13 @@ class BotManager {
     this.recentOps.delete(id);
   }
   getConfig(id: string): BotConfig | undefined {
-    return this.configs.find((c) => c.id === id);
+    return this.configById.get(id);
   }
 
   init(io: IOServer): void {
     this.io = io;
     this.configs = loadBots();
+    this.configById = new Map(this.configs.map((c) => [c.id, c]));
     logger.info(`[BotManager] 已加载 ${this.configs.length} 个机器人配置`);
   }
 
@@ -173,6 +181,19 @@ class BotManager {
     const chain: EmitChain = {
       to: () => chain,
       emit(event: string, payload: any) {
+        const hasWatchers = self.hasClients();
+        // 无人连接时的无损短路：仅需对 log 更新 recentChat/recentOps（供 AI 观测），
+        // 其余事件跳过构造 BotSummary 与 Socket.IO 序列化/派发。
+        if (!hasWatchers) {
+          if (event === "log") {
+            const cfg = (botId ? self.findById(botId) : undefined) ?? self.findById(payload?._bid) ?? self.findByUsername(payload?.user);
+            if (cfg) {
+              const isMsg = !!payload?.chat || !!payload?.actionbar;
+              self.pushLine(isMsg ? self.recentChat : self.recentOps, cfg.id, payload?.msg);
+            }
+          }
+          return;
+        }
         const p =
           botId && payload && typeof payload === "object" ? { ...payload, _bid: botId } : payload;
         const t = self.translate(event, p);
@@ -244,7 +265,7 @@ class BotManager {
   }
   private findById(id?: string): BotConfig | undefined {
     if (!id) return undefined;
-    return this.configs.find((c) => c.id === id);
+    return this.configById.get(id);
   }
 
   buildSnapshot(): BotSummary[] {
@@ -261,7 +282,7 @@ class BotManager {
       id: cfg.id,
       username: cfg.username,
       host: cfg.host,
-      serverAdapter: require('./adapters').getServerAdapter(cfg)?.summary?.(cfg),
+      serverAdapter: getServerAdapter(cfg)?.summary?.(cfg),
       // 在线时报真实协商版本（auto 模式下 cfg.version 只是 "auto"，贴图地址等要用真版本）
       version: (online && bot.version) || (cfg.version !== "auto" ? cfg.version : undefined),
       note: cfg.note ?? null,
@@ -389,6 +410,7 @@ class BotManager {
           settings: { combat: false, fishing: false, reconnectDelay: 5, schedules: [], ...sanitizeSettingsPatch(b.settings) },
         };
         this.configs.push(cfg);
+        this.configById.set(cfg.id, cfg);
         this.spawn(cfg);
         bots++;
       }
@@ -475,6 +497,7 @@ class BotManager {
       settings: { combat: false, fishing: false, reconnectDelay: 5, schedules: [], ...sanitizeSettingsPatch(input.settings) },
     };
     this.configs.push(cfg);
+    this.configById.set(cfg.id, cfg);
     this.persist();
     this.spawn(cfg);
     return cfg;
@@ -493,6 +516,7 @@ class BotManager {
     this.dropLogs(id); // CORE-2/API-8: 回收 per-bot 聊天/操作日志缓冲，避免删后残留键
     const before = this.configs.length;
     this.configs = this.configs.filter((c) => c.id !== id);
+    this.configById.delete(id);
     if (this.configs.length === before) return false;
     this.persist();
     this.io.emit(ServerEvents.BOT_DELETED, { id });

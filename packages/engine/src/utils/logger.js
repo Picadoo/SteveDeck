@@ -23,6 +23,21 @@ class Logger {
         if (!fs.existsSync(this.logDir)) {
             fs.mkdirSync(this.logDir, { recursive: true });
         }
+
+        // 批量缓冲落盘：避免每条日志都 open/write/close 一次磁盘文件（减少 Windows Defender 扫描与 Android 闪存 I/O）
+        this._fileBuffers = new Map();
+        this._flushTimer = null;
+        this._cachedDate = '';
+        this._cachedDateDay = -1;
+    }
+
+    _todayStr() {
+        const day = Math.floor(Date.now() / 86_400_000);
+        if (day !== this._cachedDateDay) {
+            this._cachedDateDay = day;
+            this._cachedDate = new Date().toISOString().slice(0, 10);
+        }
+        return this._cachedDate;
     }
 
     _getTimestamp() {
@@ -42,18 +57,54 @@ class Logger {
         return formatted;
     }
 
-    _writeToFile(level, formattedMessage) {
-        const date = new Date().toISOString().split('T')[0];
-        const logFile = path.join(this.logDir, `${date}.log`);
+    _enqueueFile(filePath, line) {
+        const prev = this._fileBuffers.get(filePath) || '';
+        const next = `${prev}${line}\n`;
+        this._fileBuffers.set(filePath, next);
+        if (next.length >= 4096) {
+            this.flush();
+            return;
+        }
+        if (!this._flushTimer) {
+            this._flushTimer = setTimeout(() => {
+                this._flushTimer = null;
+                this.flush();
+            }, 500);
+            if (this._flushTimer.unref) this._flushTimer.unref();
+        }
+    }
 
-        fs.appendFile(logFile, `${formattedMessage}\n`, (err) => {
-            if (err) console.error('日志写入失败:', err);
-        });
+    flush(sync = false) {
+        if (this._flushTimer) {
+            clearTimeout(this._flushTimer);
+            this._flushTimer = null;
+        }
+        if (this._fileBuffers.size === 0) return;
+        const entries = Array.from(this._fileBuffers.entries());
+        this._fileBuffers.clear();
+        for (const [filePath, chunk] of entries) {
+            if (!chunk) continue;
+            if (sync) {
+                try {
+                    fs.appendFileSync(filePath, chunk);
+                } catch (_err) { /* ignore */ }
+            } else {
+                fs.appendFile(filePath, chunk, (err) => {
+                    if (err) console.error('日志写入失败:', err);
+                });
+            }
+        }
+    }
+
+    _writeToFile(level, formattedMessage) {
+        const date = this._todayStr();
+        const logFile = path.join(this.logDir, `${date}.log`);
+        this._enqueueFile(logFile, formattedMessage);
 
         // 错误单独记录
         if (level === 'ERROR') {
             const errorFile = path.join(this.logDir, `${date}-error.log`);
-            fs.appendFile(errorFile, `${formattedMessage}\n`, () => {});
+            this._enqueueFile(errorFile, formattedMessage);
         }
     }
 
@@ -117,5 +168,8 @@ const _rotateTimer = setInterval(() => {
     logger.rotateLogs();
 }, 24 * 60 * 60 * 1000);
 if (_rotateTimer.unref) _rotateTimer.unref();
+
+process.once('beforeExit', () => logger.flush(true));
+process.once('exit', () => logger.flush(true));
 
 module.exports = logger;

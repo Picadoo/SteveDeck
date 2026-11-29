@@ -24,6 +24,7 @@ module.exports = (botInstance) => {
   botInstance._monitorRules = loadRules();
 
   let compiled = [];
+  let hasEnabledRules = false;
   const compile = () => {
     compiled = botInstance._monitorRules.map((rule) => {
       let re = null;
@@ -37,6 +38,7 @@ module.exports = (botInstance) => {
       }
       return { rule, re };
     });
+    hasEnabledRules = compiled.some(({ rule, re }) => !!(rule.enabled && re));
   };
   compile();
 
@@ -62,6 +64,8 @@ module.exports = (botInstance) => {
   };
 
   const onMessage = (jsonMsg) => {
+    // 快路径：既无启用规则也无适配器扩展监听时，直接跳过 toString + 去色码正则
+    if (!hasEnabledRules && !extension?.onMessage) return;
     let text;
     try {
       text = stripColor(jsonMsg.toString());
@@ -71,7 +75,8 @@ module.exports = (botInstance) => {
     if (!text) return;
     if (text.length > 1000) text = text.slice(0, 1000); // 限输入长度，缩小回溯最坏开销(API-3 纵深)
     const now = Date.now();
-    if (extension?.onMessage?.(jsonMsg, text, now)) dirty = true;
+    let changed = false;
+    if (extension?.onMessage?.(jsonMsg, text, now)) changed = true;
     for (const { rule, re } of compiled) {
       if (!rule.enabled || !re) continue;
       re.lastIndex = 0;
@@ -111,7 +116,11 @@ module.exports = (botInstance) => {
       } catch (_e) {
         continue;
       }
-      if (hit) dirty = true;
+      if (hit) changed = true;
+    }
+    if (changed) {
+      dirty = true;
+      schedulePush();
     }
   };
   bot.on("message", onMessage);
@@ -157,17 +166,31 @@ module.exports = (botInstance) => {
     });
   };
 
-  // 节流推送（1.5s 内有匹配才推一次）。
-  // MODB-11：无人观看时跳过这一拍的「构造 payload + 广播」重活——统计仍在 onMessage 里照常累计(_monitorStats，
-  // 跨重连保留)，dirty 保持置位，待有人看时下一拍即把最新累计值补推；getMonitor() 也随时按需返回当前值。
-  const pushTimer = setInterval(() => {
-    if ((dirty || (extension?.periodic && Date.now() - lastIncomePush >= 10000)) && botInstance.hasWatchers()) {
-      dirty = false;
-      pushStats();
-    }
-  }, 1500);
-  botInstance.timers = botInstance.timers || [];
-  botInstance.timers.push(pushTimer);
+  // 按需节流推送（1.5s 合并窗）：有匹配才挂一次性定时器，无规则/无命中时零常驻 interval。
+  // 仅当适配器显式声明 extension.periodic 时保留 10s 周期心跳。
+  // MODB-11：无人观看时跳过「构造 payload + 广播」重活——统计照常累计，UI 回连后 getMonitor() 即拿最新值。
+  let pushDebounce = null;
+  const schedulePush = () => {
+    if (pushDebounce) return;
+    pushDebounce = setTimeout(() => {
+      pushDebounce = null;
+      if (dirty && botInstance.hasWatchers()) {
+        dirty = false;
+        pushStats();
+      }
+    }, 1500);
+  };
+  let periodicTimer = null;
+  if (extension?.periodic) {
+    periodicTimer = setInterval(() => {
+      if ((dirty || Date.now() - lastIncomePush >= 10000) && botInstance.hasWatchers()) {
+        dirty = false;
+        pushStats();
+      }
+    }, 10000);
+    botInstance.timers = botInstance.timers || [];
+    botInstance.timers.push(periodicTimer);
+  }
 
   // ===== 对外 API =====
   botInstance.getMonitor = () => ({ rules: botInstance._monitorRules, stats: buildStatsPayload() });
@@ -222,6 +245,7 @@ module.exports = (botInstance) => {
     saveStats();
     extension?.close?.();
     bot.removeListener("message", onMessage);
-    clearInterval(pushTimer);
+    if (pushDebounce) { clearTimeout(pushDebounce); pushDebounce = null; }
+    if (periodicTimer) { clearInterval(periodicTimer); periodicTimer = null; }
   });
 };

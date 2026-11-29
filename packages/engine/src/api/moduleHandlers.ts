@@ -449,7 +449,7 @@ function dispatchAction(
     }
     case "move:stop":
       try {
-        inst.bot?.pathfinder?.setGoal(null);
+        inst.clearPathfinderGoal?.();
         inst.bot?.clearControlStates?.();
         inst.stopRawMove?.(); // 直接移动模式：停掉坐标包循环、恢复物理
       } catch {
@@ -462,7 +462,7 @@ function dispatchAction(
       const b = inst.bot;
       if (!b?.entity) return fail("机器人离线");
       try {
-        b.pathfinder?.setGoal(null); // 手动控制时停掉寻路，避免互相打架
+        inst.clearPathfinderGoal?.(); // 手动控制时停掉寻路，避免互相打架（未加载时不唤醒 pathfinder）
       } catch {
         /* ignore */
       }

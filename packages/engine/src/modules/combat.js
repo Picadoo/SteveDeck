@@ -34,8 +34,11 @@ module.exports = (botInstance) => {
     };
 
     let attacking = false;
-    const attackInterval = setInterval(async () => {
-        if (attacking) return;
+    let attackInterval = null;
+    let disposed = false;
+
+    const runAttackTick = async () => {
+        if (attacking || disposed) return;
         if (!bot?.entity || !botInstance.combatConfig.enabled) return;
         const policy = combatPolicy();
         if (policy && !policy.ready()) return;
@@ -91,11 +94,60 @@ module.exports = (botInstance) => {
         }
         stats.lastBatch = batch;
         } finally { attacking = false; }
-    }, 400);
+    };
 
-    // 保存定时器ID
-    botInstance.timers = botInstance.timers || [];
-    botInstance.timers.push(attackInterval);
+    // 按需启停 400ms 攻击定时器：关闭战斗时零空转唤醒（多 bot 挂机时省去全部闲置 interval）
+    const syncAttackTimer = () => {
+        const want = !disposed && !!botInstance.combatConfig?.enabled;
+        if (want && !attackInterval) {
+            attackInterval = setInterval(runAttackTick, 400);
+            botInstance.timers = botInstance.timers || [];
+            botInstance.timers.push(attackInterval);
+        } else if (!want && attackInterval) {
+            clearInterval(attackInterval);
+            if (Array.isArray(botInstance.timers)) {
+                const i = botInstance.timers.indexOf(attackInterval);
+                if (i >= 0) botInstance.timers.splice(i, 1);
+            }
+            attackInterval = null;
+        }
+    };
+
+    // 监听 combatConfig.enabled 赋值与整个 combatConfig 替换（兼容所有现有调用点：moduleHandlers/restore/mob_hunter/stopAllActions）
+    const wrapCombatConfig = (raw) => {
+        const cfg = {
+            enabled: false,
+            range: 4.5,
+            maxTargets: 2,
+            antiKb: true,
+            attackPlayers: false,
+            attackMobs: true,
+            ...(raw || {}),
+        };
+        let enabledVal = !!cfg.enabled;
+        Object.defineProperty(cfg, 'enabled', {
+            configurable: true,
+            enumerable: true,
+            get() { return enabledVal; },
+            set(v) {
+                enabledVal = !!v;
+                syncAttackTimer();
+            },
+        });
+        return cfg;
+    };
+
+    let wrappedCombatConfig = wrapCombatConfig(botInstance.combatConfig);
+    Object.defineProperty(botInstance, 'combatConfig', {
+        configurable: true,
+        enumerable: true,
+        get() { return wrappedCombatConfig; },
+        set(next) {
+            wrappedCombatConfig = wrapCombatConfig(next);
+            syncAttackTimer();
+        },
+    });
+    syncAttackTimer();
 
     // 防击退：mineflayer 4.x 不再发 'velocity' 事件（旧实现是死代码，从不触发）。
     // 正确做法：直接拦截服务器对「机器人自身实体」下发的 entity_velocity 包，开启时清掉水平击退
@@ -115,7 +167,19 @@ module.exports = (botInstance) => {
     // 清理钩子
     botInstance.cleanupHooks = botInstance.cleanupHooks || [];
     botInstance.cleanupHooks.push(() => {
-        clearInterval(attackInterval);
+        disposed = true;
+        if (attackInterval) {
+            clearInterval(attackInterval);
+            attackInterval = null;
+        }
+        // 还原为普通对象，避免跨重连保留旧闭包引用
+        const snapshot = { ...wrappedCombatConfig };
+        Object.defineProperty(botInstance, 'combatConfig', {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value: snapshot,
+        });
         if (bot._client) bot._client.removeListener('entity_velocity', onEntityVelocity);
     });
 };

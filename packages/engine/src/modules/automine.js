@@ -347,7 +347,7 @@ module.exports = (botInstance) => {
             if (botInstance._runningScript) { await waitScriptDone((task.config.onFull.scriptTimeout || 120) * 1000); }
             emitLog(`调用回收脚本: ${sname}`);
             task.waitingScript = true;
-            try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (_e) {}
+            try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
             botInstance.startScript(sname);
             const res = await waitScriptDone((task.config.onFull.scriptTimeout || 120) * 1000);
             task.waitingScript = false;
@@ -418,7 +418,7 @@ module.exports = (botInstance) => {
         task.active = false;
         setState('IDLE');
         if (task._tickTimer) { clearTimeout(task._tickTimer); task._tickTimer = null; }
-        try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (_e) {}
+        try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
         if (botInstance.config.settings?.autoMine) {
             botInstance.config.settings.autoMine.active = false;
             if (typeof botInstance.saveConfig === 'function') botInstance.saveConfig();
@@ -487,7 +487,7 @@ module.exports = (botInstance) => {
     botInstance.cleanupHooks.push(() => {
         task.active = false; task.state = 'IDLE'; task.waitingScript = false;
         if (task._tickTimer) { clearTimeout(task._tickTimer); task._tickTimer = null; }
-        try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (_e) {}
+        try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
     });
 
     // 测试钩子：仅在测试环境暴露内部

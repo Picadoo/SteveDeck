@@ -30,6 +30,7 @@ apps/desktop/engine-bundle.tmp/
 
 # 安卓独立挂机版构建产物与缓存（体积大/含签名密钥，不入库）
 apps/android/.gradle/
+apps/android/.kotlin/
 apps/android/.cache/
 apps/android/build/
 apps/android/app/build/

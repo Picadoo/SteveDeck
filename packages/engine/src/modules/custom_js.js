@@ -156,7 +156,8 @@ module.exports = (botInstance) => {
     emitLog(`停止「${state.name}」`);
     disposeRun(state); // MODB-1：解绑脚本经 api 注册的监听/定时器
     try {
-      bot.pathfinder.setGoal(null);
+      if (botInstance.clearPathfinderGoal) botInstance.clearPathfinderGoal();
+      else bot.pathfinder?.setGoal(null);
     } catch {
       /* ignore */
     }

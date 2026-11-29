@@ -22,6 +22,45 @@ import { useStore } from "@/store/useStore";
 let socket: Socket | null = null;
 const LS_KEY = "mcbot.connection";
 
+// 日志高频批处理缓冲：刷屏服每秒数十条 BOT_LOG 时合并为单次 Zustand 更新与单次 React 渲染；
+// 页面切后台/最小化到托盘时拉长至 1s 刷一次，省后台 WebView CPU，同时系统通知仍即时触发。
+let pendingLogBatch: Array<{ id: string; line: LogLine }> = [];
+let logFlushTimer: ReturnType<typeof setTimeout> | null = null;
+function flushPendingLogs(): void {
+  if (logFlushTimer !== null) {
+    clearTimeout(logFlushTimer);
+    logFlushTimer = null;
+  }
+  if (pendingLogBatch.length === 0) return;
+  const batch = pendingLogBatch;
+  pendingLogBatch = [];
+  useStore.getState().appendLogsBatch(batch);
+}
+function enqueueLogLine(id: string, line: LogLine): void {
+  pendingLogBatch.push({ id, line });
+  // 单批超过 200 条直接落库，避免极端日志风暴下队列积压
+  if (pendingLogBatch.length >= 200) {
+    flushPendingLogs();
+    return;
+  }
+  if (logFlushTimer === null) {
+    const hidden = typeof document !== "undefined" && document.hidden;
+    logFlushTimer = setTimeout(flushPendingLogs, hidden ? 1000 : 80);
+  }
+}
+function clearPendingLogs(): void {
+  if (logFlushTimer !== null) {
+    clearTimeout(logFlushTimer);
+    logFlushTimer = null;
+  }
+  pendingLogBatch = [];
+}
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && pendingLogBatch.length > 0) flushPendingLogs();
+  });
+}
+
 function now(): string {
   return new Date().toLocaleTimeString();
 }
@@ -356,7 +395,7 @@ export function connect(url: string, token: string): void {
   socket.on(ServerEvents.BOT_DELETED, (p: { id: string }) => useStore.getState().removeBot(p.id));
   socket.on(ServerEvents.BOT_LOG, (p: { id: string; line: LogLine }) => {
     if (!p.id) return;
-    useStore.getState().appendLog(p.id, p.line);
+    enqueueLogLine(p.id, p.line);
     // 桌面壳 + 窗口收进托盘时：死亡/被踢这类关键事件发系统通知（窗口可见时 UI 内日志/toast 已足够）。
     // 首选结构化 kind（引擎 ≥0.1.4 的日志自带，文案随便改都不影响识别）；
     // 老引擎日志无 kind → 回退文案匹配（勿删：兼容旧引擎，直到不再支持时一并移除）
@@ -369,7 +408,7 @@ export function connect(url: string, token: string): void {
   });
   socket.on(ServerEvents.BOT_ERROR, (p: { id: string; error: string }) => {
     if (!p.id) return;
-    useStore.getState().appendLog(p.id, { time: now(), text: p.error, level: "error" });
+    enqueueLogLine(p.id, { time: now(), text: p.error, level: "error" });
     notifyDesktop(`err:${p.id}`, botName(p.id), p.error);
   });
   // 按实例 ID(_bid) 归档，避免同名机器人（不同服务器）串台；老引擎无 _bid 时回退用户名
@@ -440,6 +479,7 @@ export function connect(url: string, token: string): void {
 
 export function disconnect(): void {
   connectEpoch++; // UICORE-2：打断在途的自动连接
+  clearPendingLogs();
   if (socket) {
     socket.removeAllListeners();
     socket.disconnect();

@@ -116,6 +116,7 @@ class EngineService : Service() {
 
             val envList = mutableListOf(
                 "NODE_ENV=production",
+                "MCBOT_LOW_MEMORY=1",
                 "PORT=${cfg.port}",
                 "ENGINE_HOST=${if (cfg.lanEnabled) "0.0.0.0" else "127.0.0.1"}",
                 "ENGINE_TOKEN=${cfg.token}",
@@ -133,6 +134,8 @@ class EngineService : Service() {
             val argv = arrayOf(
                 "node",
                 "--max-old-space-size=${cfg.maxHeapMb}",
+                "--max-semi-space-size=4",
+                "--optimize-for-size",
                 entryScript.absolutePath,
             )
 

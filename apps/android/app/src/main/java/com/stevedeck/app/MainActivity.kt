@@ -66,10 +66,36 @@ class MainActivity : Activity() {
         startAndConnectEngine()
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (this::webView.isInitialized) {
+            // 回到前台恢复 WebView 渲染与 JS 定时器（后台挂机期间被冻结以省电/省 CPU）
+            webView.resumeTimers()
+            webView.onResume()
+        }
+    }
+
+    override fun onStop() {
+        if (this::webView.isInitialized) {
+            // 退到后台冻结 WebView 渲染/定时器，不占用前台 CPU；独立 :engine 进程不受影响继续 7x24 挂机
+            webView.onPause()
+            webView.pauseTimers()
+        }
+        super.onStop()
+    }
+
     override fun onDestroy() {
         bootGeneration.incrementAndGet()
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
+        if (this::webView.isInitialized) {
+            try {
+                webView.stopLoading()
+                webView.loadUrl("about:blank")
+                webView.destroy()
+            } catch (_: Throwable) {
+            }
+        }
         super.onDestroy()
     }
 

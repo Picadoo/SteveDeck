@@ -13,10 +13,13 @@ export default function TopBar({
   navOpen: boolean;
   onToggleNav: () => void;
 }) {
-  const conn = useStore((s) => s.conn);
+  const connStatus = useStore((s) => s.conn.status);
   const theme = useStore((s) => s.theme);
   const toggleTheme = useStore((s) => s.toggleTheme);
-  const selected = useStore((s) => s.bots.find((b) => b.id === s.selectedId));
+  // 订阅原始字段，避免每 2s 的 BOT_STATUS 导致 TopBar 与其子树反复重渲
+  const selectedUsername = useStore((s) => s.bots.find((b) => b.id === s.selectedId)?.username ?? null);
+  const selectedHost = useStore((s) => s.bots.find((b) => b.id === s.selectedId)?.host ?? null);
+  const selectedOnline = useStore((s) => s.bots.find((b) => b.id === s.selectedId)?.online ?? false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   return (
@@ -29,11 +32,11 @@ export default function TopBar({
           <IconButton onClick={onToggleNav} title={navOpen ? "收起侧栏" : "展开侧栏"}>
             {navOpen ? <PanelLeftClose className="h-4 w-4" /> : <PanelLeft className="h-4 w-4" />}
           </IconButton>
-          {selected ? (
+          {selectedUsername ? (
             <>
-              <StatusDot online={selected.online} />
-              <span className="truncate text-sm font-medium">{selected.username}</span>
-              <span className="truncate text-xs text-muted">@{selected.host}</span>
+              <StatusDot online={selectedOnline} />
+              <span className="truncate text-sm font-medium">{selectedUsername}</span>
+              <span className="truncate text-xs text-muted">@{selectedHost}</span>
             </>
           ) : (
             <span className="text-sm text-muted">未选择机器人</span>
@@ -41,11 +44,11 @@ export default function TopBar({
         </div>
         <div className="no-drag flex items-center gap-2">
           <UpdateBadge />
-          {conn.status === "connecting" ? (
+          {connStatus === "connecting" ? (
             <Badge tone="warning">
               <Loader2 className="h-3 w-3 animate-spin" /> 连接中
             </Badge>
-          ) : conn.status === "online" ? (
+          ) : connStatus === "online" ? (
             <Badge tone="success">
               <Wifi className="h-3 w-3" /> 已连接
             </Badge>

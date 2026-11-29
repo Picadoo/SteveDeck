@@ -70,7 +70,9 @@ export interface BotInstance {
   move(x: number, y: number, z: number, range?: number): any;
   makeMovements(): any;
   applyMovements(): void;
+  clearPathfinderGoal?(): void;
   stopAllActions(): { stopped: string[] } | any;
+  _signScanCache?: { key: string; at: number; signs: any[] } | null;
   rawMoveEnabled: boolean;
   setRawControl(states: Record<string, boolean>): void;
   stopRawMove(): void;

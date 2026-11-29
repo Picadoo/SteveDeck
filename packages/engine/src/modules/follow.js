@@ -107,7 +107,7 @@ module.exports = (botInstance) => {
             } else {
                 if (task.targetId != null) {
                     task.targetId = null;
-                    try { bot.pathfinder.setGoal(null); } catch (_e) { /* ignore */ }
+                    try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) { /* ignore */ }
                 }
                 if (!lostSince) lostSince = Date.now();
                 // 丢失提示限流：每 15s 一条，避免刷日志
@@ -148,7 +148,7 @@ module.exports = (botInstance) => {
             task.targetId = null;
             task.targetName = null;
             if (task.timer) { clearInterval(task.timer); task.timer = null; }
-            try { bot.pathfinder.setGoal(null); } catch (_e) { /* ignore */ }
+            try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) { /* ignore */ }
             emitLog('跟随已停止');
         }
     };

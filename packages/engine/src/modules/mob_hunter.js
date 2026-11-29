@@ -792,7 +792,7 @@ module.exports = (botInstance) => {
         } else {
             if (task.timer) { clearInterval(task.timer); dropTimer(task.timer); task.timer = null; }
             if (task.safetyCheckTimer) { clearInterval(task.safetyCheckTimer); dropTimer(task.safetyCheckTimer); task.safetyCheckTimer = null; }
-            try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (_e) {}
+            try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
             try { bot.clearControlStates(); } catch (_e) {}
             if (hunterListenersAttached) {
                 bot.removeListener('death', handleDeath);
@@ -882,7 +882,7 @@ module.exports = (botInstance) => {
         task.active = false;
         if (task.timer) { clearInterval(task.timer); task.timer = null; }
         if (task.safetyCheckTimer) { clearInterval(task.safetyCheckTimer); task.safetyCheckTimer = null; }
-        try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (_e) {}
+        try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
         try { bot.clearControlStates(); } catch (_e) {}
         if (hunterListenersAttached) {
             bot.removeListener('death', handleDeath);

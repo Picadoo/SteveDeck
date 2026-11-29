@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { BotStatus, BotSummary, LogLine, InventoryItem, WindowState, MonitorStat } from "@mcbot/protocol";
-import { pushLogLine } from "@/lib/logBuffer";
+import { MAX_LITE_LOG_LINES, MAX_LOG_LINES, pushLogLine, pushLogLines } from "@/lib/logBuffer";
 
 export type ConnStatus = "disconnected" | "connecting" | "online" | "error";
 
@@ -81,6 +81,7 @@ interface AppState {
   /** 清空所有 per-bot 映射与选中项（切换引擎/断开时调用，防陈旧数据串引擎） */
   resetSession: () => void;
   appendLog: (id: string, line: LogLine) => void;
+  appendLogsBatch: (entries: Array<{ id: string; line: LogLine }>) => void;
   clearLog: (id: string) => void;
   setSelected: (id: string | null) => void;
 }
@@ -302,9 +303,34 @@ export const useStore = create<AppState>((set, get) => ({
       moduleConfigs: {},
       selectedId: null,
     }),
-  // seq 赋值/plain 缓存/滑动窗口在 lib/logBuffer.ts（纯逻辑，有单测）
+  // seq 赋值/plain 缓存/滑动窗口在 lib/logBuffer.ts（纯逻辑，有单测）；lite 假人用更小上限防多开撑爆内存
   appendLog: (id, line) =>
-    set((s) => ({ logs: { ...s.logs, [id]: pushLogLine(s.logs[id] ?? [], line) } })),
+    set((s) => {
+      const isLite = s.bots.some((b) => b.id === id && b.lite);
+      const cap = isLite ? MAX_LITE_LOG_LINES : MAX_LOG_LINES;
+      return { logs: { ...s.logs, [id]: pushLogLine(s.logs[id] ?? [], line, cap) } };
+    }),
+  appendLogsBatch: (entries) => {
+    if (entries.length === 0) return;
+    set((s) => {
+      const grouped = new Map<string, LogLine[]>();
+      for (const { id, line } of entries) {
+        let bucket = grouped.get(id);
+        if (!bucket) {
+          bucket = [];
+          grouped.set(id, bucket);
+        }
+        bucket.push(line);
+      }
+      const nextLogs = { ...s.logs };
+      for (const [id, lines] of grouped) {
+        const isLite = s.bots.some((b) => b.id === id && b.lite);
+        const cap = isLite ? MAX_LITE_LOG_LINES : MAX_LOG_LINES;
+        nextLogs[id] = pushLogLines(nextLogs[id] ?? [], lines, cap);
+      }
+      return { logs: nextLogs };
+    });
+  },
   clearLog: (id) => set((s) => ({ logs: { ...s.logs, [id]: [] } })),
   setSelected: (id) => set({ selectedId: id }),
 }));

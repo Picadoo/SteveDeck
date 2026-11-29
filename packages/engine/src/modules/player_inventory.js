@@ -49,6 +49,15 @@ module.exports = (botInstance) => {
     const syncInventory = (force = false) => {
         if (!bot?.inventory) return;
 
+        // 无人观看快路径：挂机时拾取/消耗触发的 updateSlot 频繁发生；无 UI 客户端连接时
+        // 跳过 46 槽完整 NBT/Lore/附魔解析与 10-30KB JSON.stringify，只做轻量物品流向记账。
+        // 清空 lastSentSig 保证前端下次连上或强制同步时一定会推最新全量。
+        if (!force && !botInstance.hasWatchers()) {
+            lastSentSig = '';
+            trackItemFlow();
+            return;
+        }
+
         // 主手 = 当前选中的快捷栏槽位（窗口槽位 36 + quickBarSlot）。供前端在快捷栏前单独显示「手持」。
         const heldSlot = 36 + (typeof bot.quickBarSlot === 'number' ? bot.quickBarSlot : 0);
 

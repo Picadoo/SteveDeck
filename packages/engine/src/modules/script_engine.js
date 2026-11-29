@@ -404,15 +404,44 @@ module.exports = (botInstance) => {
         return sharedShouldTrigger(trigger, name, { now: new Date(), state: botInstance, probe: triggerProbe });
     }
 
+    // 触发器索引：仅当存在自动触发脚本时才开启 2s 轮询定时器；仅当存在 chat_match 脚本时才在每条聊天中解析字符串。
+    let hasAutoTriggers = false;
+    let chatTriggerPatterns = [];
+    const refreshTriggerIndex = () => {
+        let auto = false;
+        const chatPats = [];
+        for (const script of Object.values(botInstance._scripts || {})) {
+            const trig = script?.trigger;
+            if (!trig || trig.type === 'manual') continue;
+            auto = true;
+            if (trig.type === 'chat_match') {
+                const pat = trig.pattern || trig.value;
+                if (pat) chatPats.push(pat);
+            }
+        }
+        hasAutoTriggers = auto;
+        chatTriggerPatterns = chatPats;
+        if (hasAutoTriggers && !botInstance._triggerTimer) {
+            botInstance._triggerTimer = setInterval(() => checkTriggers(), 2000);
+            botInstance.timers = botInstance.timers || [];
+            botInstance.timers.push(botInstance._triggerTimer);
+        } else if (!hasAutoTriggers && botInstance._triggerTimer) {
+            clearInterval(botInstance._triggerTimer);
+            if (Array.isArray(botInstance.timers)) {
+                const idx = botInstance.timers.indexOf(botInstance._triggerTimer);
+                if (idx >= 0) botInstance.timers.splice(idx, 1);
+            }
+            botInstance._triggerTimer = null;
+        }
+    };
+
     const onChatForTrigger = (jsonMsg) => {
+        if (chatTriggerPatterns.length === 0) return;
         try {
             const raw = jsonMsg.toString().replace(/§./gi, '');
-            for (const [_name, script] of Object.entries(botInstance._scripts)) {
-                const pat = script.trigger?.pattern || script.trigger?.value; // 编辑器存 value
-                if (script.trigger?.type === 'chat_match' && pat) {
-                    if (raw.includes(pat)) {
-                        botInstance._lastChatTrigger = { pattern: pat, time: Date.now() };
-                    }
+            for (const pat of chatTriggerPatterns) {
+                if (raw.includes(pat)) {
+                    botInstance._lastChatTrigger = { pattern: pat, time: Date.now() };
                 }
             }
         } catch (_e) {}
@@ -436,6 +465,7 @@ module.exports = (botInstance) => {
         if (!script?.name) return { success: false, error: '脚本缺少名称' };
         if (!script.steps || !Array.isArray(script.steps)) return { success: false, error: '脚本缺少 steps' };
         botInstance._scripts[script.name] = script;
+        refreshTriggerIndex();
         if (!silent) emitLog(`脚本已保存: ${script.name}`);
         return { success: true };
     };
@@ -449,6 +479,7 @@ module.exports = (botInstance) => {
                 botInstance._scripts[name] = { ...s, name };
             }
         }
+        refreshTriggerIndex();
     };
 
     botInstance.startScript = (name) => {
@@ -466,7 +497,7 @@ module.exports = (botInstance) => {
         if (botInstance._runningScript) {
             const name = botInstance._runningScript.name;
             botInstance._runningScript.aborted = true;
-            try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (_e) {}
+            try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
             try { bot.clearControlStates(); } catch (_e) {}
             emitLog(`手动停止脚本: ${name}`);
         }
@@ -482,6 +513,7 @@ module.exports = (botInstance) => {
             botInstance.stopScript();
         }
         delete botInstance._scripts[name];
+        refreshTriggerIndex();
         emitLog(`脚本已删除: ${name}`);
         return { success: true };
     };
@@ -524,14 +556,13 @@ module.exports = (botInstance) => {
     };
 
     // ==================== 启动 ====================
-    botInstance._triggerTimer = setInterval(() => checkTriggers(), 2000);
-    botInstance.timers = botInstance.timers || [];
-    botInstance.timers.push(botInstance._triggerTimer);
+    // 按需启动触发器定时器：无自动触发脚本时不挂 2s interval
+    refreshTriggerIndex();
 
     botInstance.cleanupHooks = botInstance.cleanupHooks || [];
     botInstance.cleanupHooks.push(() => {
         if (botInstance._runningScript) botInstance._runningScript.aborted = true;
-        if (botInstance._triggerTimer) clearInterval(botInstance._triggerTimer);
+        if (botInstance._triggerTimer) { clearInterval(botInstance._triggerTimer); botInstance._triggerTimer = null; }
         if (botInstance._varsEmitTimer) { clearTimeout(botInstance._varsEmitTimer); botInstance._varsEmitTimer = null; }
         bot.removeListener('message', onChatForTrigger);
         bot.removeListener('respawn', onRespawnForTrigger);

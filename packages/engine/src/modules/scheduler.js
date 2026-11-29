@@ -8,6 +8,10 @@ module.exports = (botInstance) => {
         // 只有机器人在线且已进入世界才执行
         if (!bot?.entity) return;
 
+        // 获取当前账号的定时配置：空表直接返回，避免无任务时每 10s 分配 Date 与字符串
+        const schedules = botInstance.config.settings?.schedules;
+        if (!schedules || schedules.length === 0) return;
+
         const now = new Date();
         const currentTime = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
 
@@ -16,9 +20,6 @@ module.exports = (botInstance) => {
 
         // 无条件更新 lastMinute，避免没有任务匹配时反复检查
         lastMinute = currentTime;
-
-        // 获取当前账号的定时配置
-        const schedules = (botInstance.config.settings?.schedules) || [];
 
         schedules.forEach(s => {
             if (s.time === currentTime) {

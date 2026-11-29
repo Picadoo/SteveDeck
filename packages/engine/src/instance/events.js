@@ -8,9 +8,10 @@ const { extractChatSegments } = require('../utils/chatSegments');
 module.exports.mixin = {
     setupEvents() {
         if (!this.bot) return;
+        const bot = this.bot;
 
         // 优化消息处理逻辑
-        this.bot.on('message', (jsonMsg, position) => {
+        const onMessage = (jsonMsg, position) => {
             // 保留 §/§x 颜色与格式码（前端渲染彩色）；尾部 ANSI 清洗对 §motd 无副作用
             const raw = (typeof jsonMsg.toMotd === "function" ? jsonMsg.toMotd() : jsonMsg.toString()).replace(/\u001b\[[0-9;]*m/g, '');
             if (!raw.trim()) return;
@@ -70,9 +71,10 @@ module.exports.mixin = {
                     this.msgBuffer = "";
                 }, flushDelay);
             }
-        });
+        };
+        bot.on('message', onMessage);
 
-        this.bot.on('end', () => {
+        const onEnd = () => {
             logger.warn(`[${this.config.username}] 连接已断开`);
             this.io.to(this._room).to('admin').emit('status', {
                 user: this.config.username,
@@ -81,7 +83,8 @@ module.exports.mixin = {
             });
             this.cleanup();
             this.handleReconnect();
-        });
+        };
+        bot.on('end', onEnd);
 
         // 解析失败不一定断线，但会使世界数据不完整，影响移动、寻路和交互。
         // 限频提示以避免刷屏；不能把「在线」当作功能正常，也不能承诺无影响。
@@ -91,7 +94,7 @@ module.exports.mixin = {
         let benignLogWindowStart = 0;
         let benignSuppressed = 0;
         const BENIGN_PARSE_ERR = /varint is too big|PartialReadError|Chunk size is|Read error for|unexpected buffer end/i;
-        this.bot.on('error', (err) => {
+        const onError = (err) => {
             const msg = err?.message ? err.message : String(err);
             if (BENIGN_PARSE_ERR.test(msg)) {
                 const now = Date.now();
@@ -113,10 +116,11 @@ module.exports.mixin = {
             }
             logger.error(`[${this.config.username}] 核心错误:`, msg);
             this.uiLog(`连接出错: ${msg}`);
-        });
+        };
+        bot.on('error', onError);
 
         // 解析踢出原因：命中"不可恢复"关键词则标记，handleReconnect 据此停止重连（避免无意义重连）
-        this.bot.on('kicked', (reason) => {
+        const onKicked = (reason) => {
             const text = extractText(reason).replace(/§./gi, '').trim();
             logger.warn(`[${this.config.username}] 被踢出: ${text || '(无原因)'}`);
             // kind 是结构化事件标记：UI 桌面通知按它识别（不再靠匹配中文文案——改文案曾会静默弄哑通知）
@@ -140,11 +144,12 @@ module.exports.mixin = {
             } else if (isFatalKick(reason)) {
                 this._fatalReason = text || '不可恢复的断开';
             }
-        });
+        };
+        bot.on('kicked', onKicked);
 
         // 自动复活：mineflayer 默认死亡即自动重生（无需手动）。此处仅记录可见日志，
         // 并在复活后按需执行回点指令（多世界 RPG 服死亡会回主城，用 /back、/spawn 等返回）。
-        this.bot.on('death', () => {
+        const onDeath = () => {
             this.io.to(this._room).to('admin').emit('log', {
                 user: this.config.username, ownerId: this.config.ownerId,
                 msg: '机器人死亡，正在自动复活…', time: new Date().toLocaleTimeString(),
@@ -204,6 +209,17 @@ module.exports.mixin = {
                     this.move(dp.x, dp.y, dp.z);
                 }, 3500); // 等重生 + respawnCommand(1.5s) + 服务器传送
             }
-        });
+        };
+        bot.on('death', onDeath);
+
+        // 提供给 cleanup()：先摘掉我们自己的核心监听（尤其是 onEnd），再让 mineflayer 触发内部 'end' 清理
+        // （清除 physics 20Hz 定时器等），避免 removeAllListeners() 误杀 mineflayer 内部清理回调。
+        this._detachCoreEvents = () => {
+            bot.removeListener('message', onMessage);
+            bot.removeListener('end', onEnd);
+            bot.removeListener('error', onError);
+            bot.removeListener('kicked', onKicked);
+            bot.removeListener('death', onDeath);
+        };
     },
 };

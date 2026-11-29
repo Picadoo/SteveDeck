@@ -137,6 +137,29 @@ function isHostile(kind: any): boolean {
   return /hostile/i.test(String(kind || ""));
 }
 
+// 按 MC 版本缓存所有告示牌方块的数值 ID 数组：
+// bot.findBlocks 传入数值 ID 数组时可走 chunk palette 快速跳过整段 16×16×16 区块；
+// 传函数谓词会为 16 格半径内上万个方块逐个 new Block() + 正则测试，每 3.5s 轮询一次极度烧 CPU 与 GC。
+const signBlockIdsByVersion = new Map<string, number[]>();
+const SIGN_SCAN_TTL_MS = 15_000;
+
+function getSignBlockIds(bot: any, mcData: any): number[] | null {
+  const version = String(bot?.version || "");
+  if (version && signBlockIdsByVersion.has(version)) {
+    return signBlockIdsByVersion.get(version)!;
+  }
+  const blocks = mcData?.blocksArray || bot?.registry?.blocksArray;
+  if (!Array.isArray(blocks) || blocks.length === 0) return null;
+  const ids: number[] = [];
+  for (const b of blocks) {
+    if (b && typeof b.id === "number" && /sign/i.test(String(b.name || ""))) {
+      ids.push(b.id);
+    }
+  }
+  if (version) signBlockIdsByVersion.set(version, ids);
+  return ids;
+}
+
 /** 告示牌文字：优先新 API getSignText（兼容多版本），回退旧属性/方块实体 NBT（1.12.2 Text1-4 JSON） */
 function signTextOf(block: any): string | null {
   if (!block) return null;
@@ -389,21 +412,37 @@ export function buildObservation(id: string): any {
     holograms.sort((a, b) => a.distance - b.distance);
     obs.holograms = holograms.slice(0, 12);
 
-    // 附近告示牌：16 格内扫 sign 方块读文字（路牌/规则牌/传送说明是 RPG 服的重要信息源）
+    // 附近告示牌：16 格内扫 sign 方块读文字（路牌/规则牌/传送说明是 RPG 服的重要信息源）。
+    // 性能优化：① 用预计算的数值 ID 数组走 palette 快路径；② 同整数坐标 15s 内复用缓存，静止挂机 0 开销。
     try {
-      const signPosList = bot.findBlocks({
-        matching: (b: any) => /sign/i.test(String(b?.name || "")),
-        maxDistance: 16,
-        count: 10,
-      });
-      const signs: any[] = [];
-      for (const sp of signPosList) {
-        const blk = bot.blockAt(sp);
-        const text = signTextOf(blk);
-        if (text) signs.push({ text, distance: r1(sp.distanceTo(pos)), pos: floorPos(sp) });
+      const fp = floorPos(pos);
+      const posKey = `${fp.x},${fp.y},${fp.z}`;
+      const nowMs = Date.now();
+      const cached = inst._signScanCache;
+      if (cached && cached.key === posKey && nowMs - cached.at < SIGN_SCAN_TTL_MS) {
+        obs.signs = cached.signs;
+      } else {
+        const signIds = getSignBlockIds(bot, inst?.getMcData?.() ?? null);
+        const signPosList =
+          signIds && signIds.length > 0
+            ? bot.findBlocks({ matching: signIds, maxDistance: 16, count: 10 })
+            : signIds
+              ? []
+              : bot.findBlocks({
+                  matching: (b: any) => /sign/i.test(String(b?.name || "")),
+                  maxDistance: 16,
+                  count: 10,
+                });
+        const signs: any[] = [];
+        for (const sp of signPosList) {
+          const blk = bot.blockAt(sp);
+          const text = signTextOf(blk);
+          if (text) signs.push({ text, distance: r1(sp.distanceTo(pos)), pos: floorPos(sp) });
+        }
+        signs.sort((a, b) => a.distance - b.distance);
+        obs.signs = signs.slice(0, 8);
+        inst._signScanCache = { key: posKey, at: nowMs, signs: obs.signs };
       }
-      signs.sort((a, b) => a.distance - b.distance);
-      obs.signs = signs.slice(0, 8);
     } catch {
       obs.signs = [];
     }

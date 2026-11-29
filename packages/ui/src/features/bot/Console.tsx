@@ -23,7 +23,10 @@ function savedView(botId: string): LogView | undefined {
 
 function Console({ botId }: { botId: string }) {
   const logs = useStore((s) => s.logs[botId]) ?? EMPTY_LOGS;
-  const bot = useStore((s) => s.bots.find((b) => b.id === botId));
+  // 只订阅原始字段，避免每 2s 的 BOT_STATUS（uptime/pos/ping 变化）击穿 memo(Console) 导致整页重渲
+  const botUsername = useStore((s) => s.bots.find((b) => b.id === botId)?.username ?? "");
+  const adapterId = useStore((s) => s.bots.find((b) => b.id === botId)?.serverAdapter?.id ?? "");
+  const defaultLogFilter = useStore((s) => s.bots.find((b) => b.id === botId)?.serverAdapter?.defaultLogFilter ?? "");
   const clearLog = useStore((s) => s.clearLog);
   const pushToast = useStore((s) => s.pushToast);
   const clickableChat = useStore((s) => s.clickableChat);
@@ -31,7 +34,7 @@ function Console({ botId }: { botId: string }) {
   const [filter, setFilter] = useState("");
   const [fishingDetail, setFishingDetail] = useState(false);
   const [views, setViews] = useState<Record<string, LogView>>({});
-  const defaultFishing = bot?.serverAdapter?.defaultLogFilter === 'fishing';
+  const defaultFishing = defaultLogFilter === 'fishing';
   const level = views[botId] ?? savedView(botId) ?? (defaultFishing ? "fishing" : "all");
   const setLevel = (value: LogView) => {
     setViews((prev) => ({ ...prev, [botId]: value }));
@@ -51,7 +54,11 @@ function Console({ botId }: { botId: string }) {
     // actionbar 与聊天同归「消息」类（一起显示），「操作」里排除它俩
     const isMsg = (lv?: string) => lv === "chat" || lv === "actionbar";
     const scoped = level === "fishing"
-      ? serverFishingLogs(bot, logs, fishingDetail)
+      ? serverFishingLogs(
+          adapterId ? ({ username: botUsername, serverAdapter: { id: adapterId } } as any) : undefined,
+          logs,
+          fishingDetail,
+        )
       : logs;
     const byLevel = scoped.filter(
       (l) => !(level === "chat" && !isMsg(l.level)) && !(level === "op" && isMsg(l.level)),
@@ -63,7 +70,7 @@ function Console({ botId }: { botId: string }) {
       return incl.every((w) => t.includes(w)) && !excl.some((w) => t.includes(w));
     });
     return { byLevel, shown };
-  }, [logs, level, terms, bot?.username, fishingDetail]);
+  }, [logs, level, terms, botUsername, adapterId, fishingDetail]);
 
   useEffect(() => {
     if (!autoScroll) return;

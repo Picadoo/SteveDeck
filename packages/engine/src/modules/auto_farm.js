@@ -340,6 +340,6 @@ module.exports = (botInstance) => {
             clearInterval(botInstance.farmTask.timer);
             botInstance.farmTask.timer = null;
         }
-        try { if (bot.pathfinder) bot.pathfinder.setGoal(null); } catch (_e) {}
+        try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
     });
 };
