@@ -9,6 +9,8 @@ const {
     pruneDistantChunks,
     unloadAllChunks,
 } = require('./utils/perfPolicy');
+const { attachIdlePhysics } = require('./instance/idlePhysics');
+const { attachPacketFilter } = require('./utils/packetFilter');
 
 
 class BotInstance {
@@ -198,6 +200,9 @@ class BotInstance {
                 status => { this._proxyStatus = status; this.uiLog(`SOCKS5 隧道已连接：${status.endpoint}`); }));
             this.bot = mineflayer.createBot(botOpts);
 
+            // 底层封包降噪：阻断未加载区块的孤立 update_light 幽灵块；lite 假人过滤主城高频他者实体包
+            attachPacketFilter(this);
+
             // 龙核心底层只被动收包；是否发送按键由当前服务器适配配置决定。
             require('./modules/dragoncore/runtime').attachDragonCore(this, this.bot._client);
 
@@ -243,6 +248,9 @@ class BotInstance {
                 if (!this.config.settings?.lite) {
                     this._installLazyPlugins(this.bot);
                 }
+
+                // 1.6 静止物理休眠：落地静止 ≥3s 自动暂停 20Hz 物理仿真，击退/传送/按键/寻路/方块变动 0ms 唤醒
+                attachIdlePhysics(this);
 
                 // 2. 模块挂载：逐个 try/catch 隔离——单个模块构造抛错不再连累后续模块与状态推送
                 // lite 假人（氛围组）：防挂机踢 + 视角/背包（这两个只挂函数/轻监听，重活都在用户点开时才发生），
@@ -318,10 +326,14 @@ class BotInstance {
                 // 状态同步必须启动（即便上面出错），否则前端会一直显示离线
                 if (this.statusTimer) clearInterval(this.statusTimer);
                 this.statusTimer = setInterval(() => this.updateStatus(), 2000);
-                // 定期裁剪超距残留区块（每 60s）：传送/切图服有时漏发 unload_chunk，防长跑内存慢涨
+                // 定期裁剪超距残留区块（每 30s）：部分服忽略客户端 viewDistance 或传送后漏发 unload_chunk，及时释放内存
                 const pruneTimer = setInterval(() => {
-                    pruneDistantChunks(this.bot, (this._viewDistanceRadius || 4) + 3);
-                }, 60000);
+                    const radius = this._viewDistanceRadius || 4;
+                    const limit = (this.config.settings?.lite && !this._viewerPort)
+                        ? Math.max(2, radius + 1)
+                        : radius + 2;
+                    pruneDistantChunks(this.bot, limit);
+                }, 30000);
                 this.timers.push(pruneTimer);
               }
             });
@@ -430,6 +442,14 @@ class BotInstance {
                     delete bot.pathfinder;
                     bot.loadPlugin(pathfinder);
                     self._pathfinderLoaded = true;
+                    // 寻路设新目标时立即唤醒物理休眠（0ms 响应）
+                    if (bot.pathfinder && typeof bot.pathfinder.setGoal === 'function') {
+                        const origSetGoal = bot.pathfinder.setGoal;
+                        bot.pathfinder.setGoal = function wrappedSetGoal(goal, ...rest) {
+                            if (goal) self.wakePhysics?.();
+                            return origSetGoal.call(this, goal, ...rest);
+                        };
+                    }
                     try {
                         if (bot.pathfinder) bot.pathfinder.setMovements(self.makeMovements());
                     } catch (e) {

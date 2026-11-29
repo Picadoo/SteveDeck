@@ -27,6 +27,8 @@ module.exports.mixin = {
             logger.info(`[${this.config.username}] ${m}`);
             this.uiLog(m);
         } catch (_e) { /* ignore */ }
+        // 若当前处于静止物理休眠，先唤醒再记录原始开关，避免停止 rawMove 时误恢复为 false
+        try { this.wakePhysics?.(); } catch (_e) { /* ignore */ }
         this._rawPhysicsEnabled = bot.physicsEnabled;
         try { bot.physicsEnabled = false; } catch (_e) { /* ignore */ }
         this._rawTimer = setInterval(() => this._rawTick(), 100);
