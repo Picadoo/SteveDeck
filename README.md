@@ -109,7 +109,8 @@ Minecraft 挂机机器人控制台，引擎 24/7 跑在 Docker 上，Windows / A
 | 方式 | 说明 |
 |---|---|
 | **Windows 桌面** | Tauri 2 原生应用，内置引擎开箱即用，支持静默自动更新 |
-| **Android** | Tauri 2 客户端 |
+| **Android 独立挂机版** | 自包含 APK（内置精简引擎 + 前台服务，不含 3D 视角），专为云手机/闲置挂机机设计，安装即可直接挂机 |
+| **Android 遥控壳** | Tauri 2 轻量客户端（纯远程遥控） |
 | **手机浏览器** | 引擎内置网页客户端 `http://<IP>:8723/`，支持 PWA |
 | **扫码** | 引擎启动打印二维码 + 连接串 `mcbot://host:port?token=xxx` |
 
@@ -134,7 +135,8 @@ SteveDeck/
 │   └── ui/          # React + Vite + Tailwind 共享界面
 ├── apps/
 │   ├── desktop/     # Tauri 2 → Windows
-│   └── mobile/      # Tauri 2 → Android
+│   ├── android/     # 自包含挂机 APK（内置 Node 精简引擎 + 前台服务，面向云手机）
+│   └── mobile/      # Tauri 2 → Android 远程遥控壳
 └── docker/          # Docker 镜像与 compose
 ```
 

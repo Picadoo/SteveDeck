@@ -1,0 +1,11 @@
+{
+  "name": "@mcbot/android",
+  "version": "0.1.4",
+  "private": true,
+  "description": "SteveDeck 安卓挂机独立版 APK（内置 Node 18 精简挂机引擎 + 前台服务 + WebView，面向云手机/闲置挂机机）",
+  "scripts": {
+    "prepare:node": "node scripts/prepare-node-mobile.mjs",
+    "prepare:bundle": "node scripts/prepare-bundle.mjs",
+    "prepare:all": "node scripts/prepare-node-mobile.mjs && node scripts/prepare-bundle.mjs"
+  }
+}

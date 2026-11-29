@@ -11,6 +11,7 @@ COPY packages/engine/package.json ./packages/engine/
 COPY packages/ui/package.json ./packages/ui/
 COPY apps/desktop/package.json ./apps/desktop/
 COPY apps/mobile/package.json ./apps/mobile/
+COPY apps/android/package.json ./apps/android/
 
 # 补丁文件（pnpm patchedDependencies 需要，否则 install 报 ENOENT）
 COPY patches ./patches/

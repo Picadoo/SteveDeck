@@ -5,11 +5,15 @@ import { type ConnectionInfo, PROTOCOL_VERSION } from "@mcbot/protocol";
 /** 列出可达的 IPv4 地址候选（外网/内网优先，回环兜底）。 */
 export function listAddresses(): string[] {
   const addrs: string[] = [];
-  const nets = os.networkInterfaces();
-  for (const name of Object.keys(nets)) {
-    for (const ni of nets[name] || []) {
-      if (ni.family === "IPv4" && !ni.internal) addrs.push(ni.address);
+  try {
+    const nets = os.networkInterfaces();
+    for (const name of Object.keys(nets)) {
+      for (const ni of nets[name] || []) {
+        if (ni.family === "IPv4" && !ni.internal) addrs.push(ni.address);
+      }
     }
+  } catch {
+    /* Android 11+ SELinux 等受限环境可能拒绝 getifaddrs，回退到回环/ENGINE_PUBLIC_HOST */
   }
   addrs.push("127.0.0.1");
   return addrs;

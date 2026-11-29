@@ -1,0 +1,382 @@
+package com.stevedeck.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.Process
+import android.util.Log
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipInputStream
+
+class EngineService : Service() {
+
+    companion object {
+        private const val TAG = "SteveDeckService"
+        private const val CHANNEL_ID = "stevedeck_engine_channel"
+        private const val NOTIF_ID = 1001
+
+        const val ACTION_START = "com.stevedeck.app.ACTION_START_ENGINE"
+        const val ACTION_STOP = "com.stevedeck.app.ACTION_STOP_ENGINE"
+
+        fun start(context: Context) {
+            val intent = Intent(context, EngineService::class.java).setAction(ACTION_START)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, EngineService::class.java).setAction(ACTION_STOP)
+            try {
+                context.startService(intent)
+            } catch (_: Throwable) {
+                context.stopService(Intent(context, EngineService::class.java))
+            }
+        }
+    }
+
+    private val started = AtomicBoolean(false)
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    @Volatile
+    private var stopping = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopping = true
+            AppConfig.writeState(this, "stopped", "引擎已停止")
+            releaseLocks()
+            stopForegroundCompat()
+            stopSelf()
+            // 结束独立 :engine 进程，下次启动可干净重建 V8 实例
+            Handler(Looper.getMainLooper()).postDelayed({
+                Process.killProcess(Process.myPid())
+            }, 150)
+            return START_NOT_STICKY
+        }
+
+        startForegroundCompat(buildNotification("正在初始化挂机引擎…"))
+
+        if (started.compareAndSet(false, true)) {
+            acquireLocks()
+            Thread({ runEngineLoop() }, "stevedeck-node-main").start()
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        releaseLocks()
+        super.onDestroy()
+    }
+
+    private fun runEngineLoop() {
+        try {
+            val cfg = AppConfig.load(this)
+            val engineDir = ensureBundleExtracted()
+            val entryScript = File(engineDir, "dist/bin/serve.js")
+            val uiDistDir = File(engineDir, "ui-dist")
+            val dataDir = AppConfig.dataDir(this)
+            val logFile = AppConfig.logFile(this)
+
+            if (!entryScript.exists()) {
+                throw IllegalStateException("引擎入口缺失：${entryScript.absolutePath}")
+            }
+
+            AppConfig.writeState(this, "starting", "正在启动本地挂机引擎（端口 ${cfg.port}）…")
+            updateNotification("正在启动挂机引擎（端口 ${cfg.port}）…")
+
+            // 后台监测 /health，就绪后刷新通知状态
+            Thread({ watchHealthReady(cfg) }, "stevedeck-health-watch").start()
+
+            val envList = mutableListOf(
+                "NODE_ENV=production",
+                "PORT=${cfg.port}",
+                "ENGINE_HOST=${if (cfg.lanEnabled) "0.0.0.0" else "127.0.0.1"}",
+                "ENGINE_TOKEN=${cfg.token}",
+                "MCBOT_DATA_DIR=${dataDir.absolutePath}",
+                "MCBOT_UI_DIST=${uiDistDir.absolutePath}",
+                "HOME=${dataDir.absolutePath}",
+                "TMPDIR=${cacheDir.absolutePath}",
+            )
+            if (cfg.lanEnabled) {
+                AppConfig.getLanIpv4()?.let { ip ->
+                    envList.add("ENGINE_PUBLIC_HOST=$ip")
+                }
+            }
+
+            val argv = arrayOf(
+                "node",
+                "--max-old-space-size=${cfg.maxHeapMb}",
+                entryScript.absolutePath,
+            )
+
+            val rc = NodeBridge.startNode(
+                argv = argv,
+                envPairs = envList.toTypedArray(),
+                cwd = engineDir.absolutePath,
+                logPath = logFile.absolutePath,
+            )
+
+            if (!stopping) {
+                val msg = "引擎异常退出（exit=$rc），请点右上角「日志」排查"
+                Log.e(TAG, msg)
+                AppConfig.writeState(this, "error", msg)
+                updateNotification(msg)
+            }
+        } catch (t: Throwable) {
+            val msg = "引擎启动失败：${t.message ?: t.javaClass.simpleName}"
+            Log.e(TAG, msg, t)
+            AppConfig.writeState(this, "error", msg)
+            updateNotification(msg)
+        } finally {
+            releaseLocks()
+            stopForegroundCompat()
+            stopSelf()
+            // 确保下次启动 Service 拿到全新进程和 V8 实例
+            Handler(Looper.getMainLooper()).postDelayed({
+                Process.killProcess(Process.myPid())
+            }, 250)
+        }
+    }
+
+    private fun watchHealthReady(cfg: AndroidEngineConfig) {
+        val url = URL("http://127.0.0.1:${cfg.port}/health")
+        for (i in 0 until 120) {
+            if (stopping) return
+            try {
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 800
+                    readTimeout = 800
+                    requestMethod = "GET"
+                }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code == 200) {
+                    val lanIp = if (cfg.lanEnabled) AppConfig.getLanIpv4() else null
+                    val label = if (lanIp != null) {
+                        "运行中 · 局域网 http://$lanIp:${cfg.port}"
+                    } else {
+                        "运行中 · 本机端口 ${cfg.port}"
+                    }
+                    AppConfig.writeState(this, "running", label)
+                    updateNotification(label)
+                    return
+                }
+            } catch (_: Throwable) {
+            }
+            try {
+                Thread.sleep(500)
+            } catch (_: InterruptedException) {
+                return
+            }
+        }
+    }
+
+    private fun ensureBundleExtracted(): File {
+        val metaRaw = assets.open("engine-bundle.meta.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val meta = JSONObject(metaRaw)
+        val expectedHash = meta.getString("sha256")
+        val targetDir = AppConfig.engineDir(this)
+        val hashFile = File(targetDir, ".bundle-hash")
+
+        if (hashFile.exists() && hashFile.readText(Charsets.UTF_8).trim() == expectedHash &&
+            File(targetDir, "dist/bin/serve.js").exists()
+        ) {
+            return targetDir
+        }
+
+        AppConfig.writeState(this, "extracting", "首次运行，正在解压内置挂机引擎…")
+        updateNotification("正在解压内置引擎资源…")
+
+        val tmpDir = File(filesDir, "engine.tmp")
+        if (tmpDir.exists()) tmpDir.deleteRecursively()
+        tmpDir.mkdirs()
+
+        val canonicalRoot = tmpDir.canonicalPath + File.separator
+        val buffer = ByteArray(32 * 1024)
+        var count = 0
+
+        assets.open("engine-bundle.zip").use { rawIn ->
+            ZipInputStream(BufferedInputStream(rawIn, 64 * 1024)).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    val outFile = File(tmpDir, entry.name)
+                    val canonicalDest = outFile.canonicalPath
+                    if (!canonicalDest.startsWith(canonicalRoot)) {
+                        throw SecurityException("检测到非法压缩包路径：${entry.name}")
+                    }
+                    if (entry.isDirectory) {
+                        outFile.mkdirs()
+                    } else {
+                        outFile.parentFile?.mkdirs()
+                        FileOutputStream(outFile).use { fos ->
+                            while (true) {
+                                val read = zis.read(buffer)
+                                if (read <= 0) break
+                                fos.write(buffer, 0, read)
+                            }
+                        }
+                        count++
+                        if (count % 400 == 0) {
+                            AppConfig.writeState(this, "extracting", "正在解压内置引擎（已解压 $count 个文件）…")
+                        }
+                    }
+                    zis.closeEntry()
+                }
+            }
+        }
+
+        File(tmpDir, ".bundle-hash").writeText(expectedHash, Charsets.UTF_8)
+
+        val backupDir = File(filesDir, "engine.old")
+        if (backupDir.exists()) backupDir.deleteRecursively()
+        if (targetDir.exists() && !targetDir.renameTo(backupDir)) {
+            targetDir.deleteRecursively()
+        }
+        if (!tmpDir.renameTo(targetDir)) {
+            throw IllegalStateException("替换引擎目录失败")
+        }
+        if (backupDir.exists()) backupDir.deleteRecursively()
+        Log.i(TAG, "Extracted engine bundle ($count files, sha256=${expectedHash.take(12)})")
+        return targetDir
+    }
+
+    private fun acquireLocks() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SteveDeck::EngineWakeLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "WakeLock acquire skipped: ${t.message}")
+        }
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "SteveDeck::EngineWifiLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "WifiLock acquire skipped: ${t.message}")
+        }
+    }
+
+    private fun releaseLocks() {
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {
+        }
+        wakeLock = null
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {
+        }
+        wifiLock = null
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "SteveDeck 挂机引擎",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "保持本地 Minecraft 挂机引擎在前台运行"
+                setShowBadge(false)
+            }
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, EngineService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+
+        return builder
+            .setContentTitle("SteveDeck 挂机引擎")
+            .setContentText(text)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(Notification.Action.Builder(null, "停止引擎", stopIntent).build())
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, buildNotification(text))
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+    }
+
+    private fun stopForegroundCompat() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+    }
+}

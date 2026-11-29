@@ -1,0 +1,297 @@
+// 生成安卓自包含精简引擎包（engine-bundle.zip + engine-bundle.meta.json）：
+//   pnpm deploy（hoisted 扁平无符号链接）→ 删 bedrock 各版本数据 → 删 3D 视角（prismarine-viewer/canvas/three）
+//   → 裁开发产物（src/test/@types/.d.ts/.map）→ 打入 packages/ui/dist → 压缩为单文件 assets/engine-bundle.zip。
+//
+// 为什么压成单文件 zip 而不是散放 assets/：
+//   node_modules 有数千个小文件，Android AssetManager 逐个解压耗时 20-40s；
+//   单文件 engine-bundle.zip 配合 ZipInputStream 只需 ~1.5s，且首启/版本变更后才解压一次。
+import { execSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const appRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(appRoot, "../..");
+const staging = path.join(appRoot, "engine-staging");
+const assetsDir = path.join(appRoot, "app/src/main/assets");
+const outZip = path.join(assetsDir, "engine-bundle.zip");
+const outMeta = path.join(assetsDir, "engine-bundle.meta.json");
+
+const log = (m) => console.log(`[android-bundle] ${m}`);
+
+function pkgDir(rootDir, name) {
+  const flat = path.join(rootDir, "node_modules", name);
+  if (fs.existsSync(path.join(flat, "package.json"))) return flat;
+  const pnpmDir = path.join(rootDir, "node_modules", ".pnpm");
+  if (fs.existsSync(pnpmDir)) {
+    const hit = fs.readdirSync(pnpmDir).find((n) => n.startsWith(`${name}@`));
+    if (hit) {
+      const p = path.join(pnpmDir, hit, "node_modules", name);
+      if (fs.existsSync(p)) return p;
+    }
+  }
+  return null;
+}
+
+function countSymlinks(nmDir) {
+  if (!fs.existsSync(nmDir)) return -1;
+  let total = 0;
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fp = path.join(dir, e.name);
+      if (e.isSymbolicLink()) total++;
+      else if (e.isDirectory()) walk(fp);
+    }
+  };
+  walk(nmDir);
+  return total;
+}
+
+function copyDirSync(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, e.name);
+    const d = path.join(dest, e.name);
+    if (e.isDirectory()) copyDirSync(s, d);
+    else fs.copyFileSync(s, d);
+  }
+}
+
+// ===== 零依赖纯 Node.js ZIP 写入器（跨 Windows/Linux/macOS，兼容 Java ZipInputStream）=====
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function createZipFromDir(srcDir, zipPath) {
+  const files = [];
+  const walk = (dir, prefix) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      const rel = prefix ? `${prefix}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(full, rel);
+      else if (e.isFile()) files.push({ full, rel });
+    }
+  };
+  walk(srcDir, "");
+
+  fs.mkdirSync(path.dirname(zipPath), { recursive: true });
+  const fd = fs.openSync(zipPath, "w");
+  const central = [];
+  let offset = 0;
+  let uncompressedTotal = 0;
+
+  try {
+    for (const { full, rel } of files) {
+      const raw = fs.readFileSync(full);
+      uncompressedTotal += raw.length;
+      const crc = crc32(raw);
+      const deflated = zlib.deflateRawSync(raw, { level: 6 });
+      const useDeflate = deflated.length < raw.length;
+      const payload = useDeflate ? deflated : raw;
+      const method = useDeflate ? 8 : 0;
+      const nameBuf = Buffer.from(rel, "utf8");
+
+      const localHdr = Buffer.alloc(30);
+      localHdr.writeUInt32LE(0x04034b50, 0); // local file header sig
+      localHdr.writeUInt16LE(20, 4); // version needed
+      localHdr.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+      localHdr.writeUInt16LE(method, 8);
+      localHdr.writeUInt16LE(0, 10); // mod time
+      localHdr.writeUInt16LE(0x5421, 12); // fixed mod date (deterministic)
+      localHdr.writeUInt32LE(crc, 14);
+      localHdr.writeUInt32LE(payload.length, 18);
+      localHdr.writeUInt32LE(raw.length, 22);
+      localHdr.writeUInt16LE(nameBuf.length, 26);
+      localHdr.writeUInt16LE(0, 28);
+
+      fs.writeSync(fd, localHdr);
+      fs.writeSync(fd, nameBuf);
+      fs.writeSync(fd, payload);
+
+      const cdHdr = Buffer.alloc(46);
+      cdHdr.writeUInt32LE(0x02014b50, 0);
+      cdHdr.writeUInt16LE(20, 4);
+      cdHdr.writeUInt16LE(20, 6);
+      cdHdr.writeUInt16LE(0x0800, 8);
+      cdHdr.writeUInt16LE(method, 10);
+      cdHdr.writeUInt16LE(0, 12);
+      cdHdr.writeUInt16LE(0x5421, 14);
+      cdHdr.writeUInt32LE(crc, 16);
+      cdHdr.writeUInt32LE(payload.length, 20);
+      cdHdr.writeUInt32LE(raw.length, 24);
+      cdHdr.writeUInt16LE(nameBuf.length, 28);
+      cdHdr.writeUInt16LE(0, 30);
+      cdHdr.writeUInt16LE(0, 32);
+      cdHdr.writeUInt16LE(0, 34);
+      cdHdr.writeUInt16LE(0, 36);
+      cdHdr.writeUInt32LE(0, 38);
+      cdHdr.writeUInt32LE(offset, 42);
+      central.push(cdHdr, nameBuf);
+
+      offset += localHdr.length + nameBuf.length + payload.length;
+    }
+
+    const cdOffset = offset;
+    let cdSize = 0;
+    for (const chunk of central) {
+      fs.writeSync(fd, chunk);
+      cdSize += chunk.length;
+    }
+
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(files.length, 8);
+    eocd.writeUInt16LE(files.length, 10);
+    eocd.writeUInt32LE(cdSize, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+    eocd.writeUInt16LE(0, 20);
+    fs.writeSync(fd, eocd);
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  return { fileCount: files.length, uncompressedBytes: uncompressedTotal };
+}
+
+// ===== 主流程 =====
+const uiDistSrc = path.join(repoRoot, "packages/ui/dist");
+if (!fs.existsSync(path.join(uiDistSrc, "index.html"))) {
+  console.error(`[android-bundle] ❌ 缺少前端构建产物 ${uiDistSrc}/index.html，请先运行 pnpm build`);
+  process.exit(1);
+}
+if (!fs.existsSync(path.join(repoRoot, "packages/engine/dist/bin/serve.js"))) {
+  console.error("[android-bundle] ❌ 缺少引擎构建产物 packages/engine/dist/bin/serve.js，请先运行 pnpm build");
+  process.exit(1);
+}
+
+const tmpStaging = `${staging}.tmp`;
+fs.rmSync(tmpStaging, { recursive: true, force: true });
+const deployCmd = `pnpm -C "${repoRoot}" --filter=@mcbot/engine deploy --prod --legacy --config.node-linker=hoisted "${tmpStaging}"`;
+log("pnpm deploy（node-linker=hoisted）…");
+try {
+  execSync(deployCmd, { stdio: "inherit" });
+} catch (e) {
+  fs.rmSync(tmpStaging, { recursive: true, force: true });
+  console.error(`[android-bundle] ❌ pnpm deploy 失败: ${e.message}`);
+  process.exit(1);
+}
+fs.rmSync(staging, { recursive: true, force: true });
+fs.renameSync(tmpStaging, staging);
+
+// 1. 移除开发态 .env
+for (const f of [".env", ".env.local", ".env.development", ".env.production"]) {
+  fs.rmSync(path.join(staging, f), { force: true });
+}
+
+// 2. 移除 bedrock 版本数据（保留 bedrock/common）
+const mdDir = pkgDir(staging, "minecraft-data");
+const dataDir = mdDir && path.join(mdDir, "minecraft-data", "data");
+if (dataDir && fs.existsSync(path.join(dataDir, "bedrock"))) {
+  for (const d of fs.readdirSync(path.join(dataDir, "bedrock"))) {
+    if (d !== "common") fs.rmSync(path.join(dataDir, "bedrock", d), { recursive: true, force: true });
+  }
+  log("已删 bedrock 各版本数据（保留 common）");
+}
+
+// 3. 精简挂机版：移除 3D 视角相关重型依赖
+const heavy = ["prismarine-viewer", "canvas", "three"];
+const pnpmDir = path.join(staging, "node_modules", ".pnpm");
+for (const h of heavy) {
+  fs.rmSync(path.join(staging, "node_modules", h), { recursive: true, force: true });
+  if (fs.existsSync(pnpmDir)) {
+    for (const name of fs.readdirSync(pnpmDir)) {
+      if (heavy.some((x) => name.startsWith(`${x}@`))) {
+        fs.rmSync(path.join(pnpmDir, name), { recursive: true, force: true });
+      }
+    }
+  }
+}
+log("已移除 prismarine-viewer / canvas / three（云手机纯挂机精简版）");
+
+// 4. 裁剪开发态文件（src/test/@types/.d.ts/.map）
+for (const p of [
+  path.join(staging, "src"),
+  path.join(staging, "test"),
+  path.join(staging, "tsconfig.json"),
+  path.join(staging, "node_modules", "@types"),
+  path.join(staging, "node_modules", "@mcbot", "protocol", "src"),
+  path.join(staging, "node_modules", "@mcbot", "protocol", "tsconfig.json"),
+  path.join(staging, "node_modules", "@mcbot", "protocol", "tsup.config.ts"),
+]) {
+  fs.rmSync(p, { recursive: true, force: true });
+}
+const isDevArtifact = (name) =>
+  name.endsWith(".d.ts") ||
+  name.endsWith(".d.ts.map") ||
+  name.endsWith(".js.map") ||
+  name.endsWith(".cjs.map") ||
+  name.endsWith(".mjs.map");
+let trimmed = 0;
+const walkTrim = (dir) => {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fp = path.join(dir, e.name);
+    if (e.isDirectory()) walkTrim(fp);
+    else if (isDevArtifact(e.name)) {
+      fs.rmSync(fp, { force: true });
+      trimmed++;
+    }
+  }
+};
+walkTrim(path.join(staging, "node_modules"));
+log(`已裁剪开发态产物（${trimmed} 个 .d.ts/.map）`);
+
+// 5. 拷入 Web UI 静态资源 -> ui-dist/
+copyDirSync(uiDistSrc, path.join(staging, "ui-dist"));
+log("已打入 Web UI -> ui-dist/");
+
+// 6. 自检：0 符号链接 + 关键文件存在
+const links = countSymlinks(path.join(staging, "node_modules"));
+if (links !== 0) {
+  console.error(`[android-bundle] ❌ 符号链接校验失败（links=${links}）`);
+  process.exit(1);
+}
+for (const req of ["dist/bin/serve.js", "ui-dist/index.html"]) {
+  if (!fs.existsSync(path.join(staging, req))) {
+    console.error(`[android-bundle] ❌ 缺少关键文件: ${req}`);
+    process.exit(1);
+  }
+}
+
+// 7. 压缩为 assets/engine-bundle.zip + 写元信息
+log("正在压缩 engine-bundle.zip …");
+const { fileCount, uncompressedBytes } = createZipFromDir(staging, outZip);
+const zipBytes = fs.statSync(outZip).size;
+const sha256 = crypto.createHash("sha256").update(fs.readFileSync(outZip)).digest("hex");
+const enginePkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "packages/engine/package.json"), "utf8"));
+const meta = {
+  version: enginePkg.version,
+  sha256,
+  fileCount,
+  uncompressedMB: Number((uncompressedBytes / 1048576).toFixed(2)),
+  zipMB: Number((zipBytes / 1048576).toFixed(2)),
+};
+fs.writeFileSync(outMeta, `${JSON.stringify(meta, null, 2)}\n`);
+
+// 清理 staging，避免占磁盘
+fs.rmSync(staging, { recursive: true, force: true });
+log(
+  `完成：${fileCount} 个文件，原始 ${meta.uncompressedMB} MB -> engine-bundle.zip ${meta.zipMB} MB (sha256:${sha256.slice(0, 12)})`,
+);

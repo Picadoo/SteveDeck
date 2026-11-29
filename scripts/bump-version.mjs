@@ -19,11 +19,14 @@ const JSON_SPOTS = [
   "packages/engine/package.json",
   "apps/desktop/package.json",
   "apps/mobile/package.json",
+  "apps/android/package.json",
   "apps/desktop/src-tauri/tauri.conf.json",
   "apps/mobile/src-tauri/tauri.conf.json",
 ];
 // Cargo.toml 的 [package] version（首个行首 version= 即是；依赖表里的 version 都在行中）
 const CARGO_SPOTS = ["apps/desktop/src-tauri/Cargo.toml", "apps/mobile/src-tauri/Cargo.toml"];
+// Android Gradle versionName（以及按 major*10000+minor*100+patch 派生的 versionCode）
+const GRADLE_SPOTS = ["apps/android/app/build.gradle.kts"];
 
 const read = (p) => readFileSync(join(ROOT, p), "utf8");
 const write = (p, s) => writeFileSync(join(ROOT, p), s);
@@ -73,6 +76,24 @@ function collect() {
         });
       }
     }
+  }
+  for (const f of GRADLE_SPOTS) {
+    if (!existsSync(join(ROOT, f))) continue;
+    const raw = read(f);
+    const m = raw.match(/versionName\s*=\s*"([^"]*)"/);
+    if (!m) throw new Error(`${f} 里找不到 versionName 字段`);
+    spots.push({
+      file: f,
+      version: m[1],
+      apply(v) {
+        const nums = v.split("-")[0].split(".").map((n) => parseInt(n, 10) || 0);
+        const code = (nums[0] || 0) * 10000 + (nums[1] || 0) * 100 + (nums[2] || 0);
+        const next = raw
+          .replace(/(versionName\s*=\s*")[^"]*(")/, `$1${v}$2`)
+          .replace(/(versionCode\s*=\s*)\d+/, `$1${Math.max(1, code)}`);
+        write(f, next);
+      },
+    });
   }
   return spots;
 }

@@ -57,7 +57,23 @@ pnpm -C apps/desktop tauri dev
 pnpm -C apps/desktop run icon
 ```
 
-## 安卓客户端（Android）
+## 安卓独立挂机版（Android AFK APK，`apps/android`）
+
+> 面向云手机与闲置挂机机：内置 `nodejs-mobile`（Node 18.20.4）+ 精简挂机引擎（不含 3D 视角）+ Web UI，安装即可独立挂机，无需电脑/Docker。
+> 需要：JDK 17/21 + Android SDK（`ndk;26.3.11579264`、`cmake;3.22.1`）。
+
+```bash
+pnpm build
+node apps/android/scripts/prepare-node-mobile.mjs --abis=arm64-v8a
+node apps/android/scripts/prepare-bundle.mjs
+pnpm install --frozen-lockfile
+cd apps/android && ./gradlew :app:assembleRelease
+# 产物：apps/android/app/build/outputs/apk/release/app-release.apk
+```
+
+详见 [`apps/android/README.md`](../apps/android/README.md)。
+
+## 安卓远程遥控壳（Tauri Android，纯遥控不带引擎）
 
 > Tauri 2 的移动端与桌面端共用同一个 `apps/desktop/src-tauri` 工程。
 > 需要：Rust + Android SDK + NDK + JDK 17（本机已具备 JDK 17）。

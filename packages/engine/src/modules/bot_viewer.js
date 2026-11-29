@@ -106,7 +106,15 @@ module.exports = (botInstance) => {
 
     // 直取子模块入口，不走根 index.js：根入口饿加载 headless/viewer 渲染链，
     // 会把 node-canvas（我们已不装的原生包）拽进来——服务端只需要 web 模式这一个函数。
-    const mineflayerViewer = require('prismarine-viewer/lib/mineflayer');
+    let mineflayerViewer;
+    try {
+      mineflayerViewer = require('prismarine-viewer/lib/mineflayer');
+    } catch (e) {
+      if (e?.code === 'MODULE_NOT_FOUND') {
+        throw new Error('当前引擎为精简挂机版（不含 3D 视角组件）');
+      }
+      throw e;
+    }
     // 绑定地址跟随引擎主端口的暴露模型（CORE-6 同款）：默认只绑回环。此前视角服务无鉴权还绑全网卡，
     // 桌面场景等于把 bot 实时画面开给整个局域网。Docker/远程部署已设 ENGINE_HOST=0.0.0.0，行为不变。
     const host = process.env.ENGINE_HOST || '127.0.0.1';

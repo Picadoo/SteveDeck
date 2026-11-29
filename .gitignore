@@ -28,6 +28,22 @@ tools/live-smoke/.run/
 apps/desktop/engine-bundle/
 apps/desktop/engine-bundle.tmp/
 
+# 安卓独立挂机版构建产物与缓存（体积大/含签名密钥，不入库）
+apps/android/.gradle/
+apps/android/.cache/
+apps/android/build/
+apps/android/app/build/
+apps/android/app/.cxx/
+apps/android/local.properties
+apps/android/app/src/main/jniLibs/
+apps/android/app/src/main/cpp/node-include/
+apps/android/app/src/main/assets/engine-bundle.zip
+apps/android/app/src/main/assets/engine-bundle.meta.json
+apps/android/engine-staging/
+apps/android/engine-staging.tmp/
+apps/android/*.jks
+apps/android/*.keystore
+
 # 环境变量
 .env
 .env.*

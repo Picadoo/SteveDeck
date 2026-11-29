@@ -18,6 +18,8 @@ importers:
         specifier: ^5.6.3
         version: 5.6.3
 
+  apps/android: {}
+
   apps/desktop:
     dependencies:
       '@tauri-apps/api':
