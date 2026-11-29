@@ -127,14 +127,33 @@ class BotInstance {
         }
         if (this._connectionProxy) this.uiLog(`本账号使用 SOCKS5 ${this._connectionProxy.host}:${this._connectionProxy.port}，故障不回退直连`);
 
-        // Forge 模组服：首次连接前 ping 探测服务器模组表（正确 modid），缓存供 ModList 声明。
-        // 任何 1.12.2 Forge 服开启「Forge 模式」即自动适配，无需手填模组。
-        if (this.config.settings?.forge && this._forgeMods === undefined) {
-            this.uiLog('Forge：正在探测服务器模组…');
-            const detected = await this.pingForgeMods();
+        // 自动识别 Forge/FML 模组服：首次连接前快速 ping 探测（约 50–150ms），
+        // 命中 1.7–1.12 FML 服务器即自动启用 Forge 握手并读取服务器模组表，无需手动开关。
+        // 若代理服在 ping 阶段隐藏 modinfo，则首次连接被 Forge 拒收后由 kicked 回退自动切换。
+        const forceForge = !!this.config.settings?.forge;
+        if (this._forgeProbe === undefined) {
+            if (forceForge) this.uiLog('Forge：正在探测服务器模组…');
+            const probe = await this.probeForgeServer();
             if (this._epoch !== epoch || this.destroyed) return; // ping 期间被停止/重连 → 放弃本次
-            this._forgeMods = (detected?.length) ? detected : (Array.isArray(this.config.settings?.forgeMods) ? this.config.settings.forgeMods : []);
-            this.uiLog(`Forge：模组 ${this._forgeMods.length} 个（${detected ? '自动探测 ✓' : '配置/空'}）`);
+            if (probe) {
+                this._forgeProbe = probe;
+                if (probe.isForge) {
+                    this._autoForge = true;
+                    this.uiLog(`🔍 自动识别到 Forge/FML 服务器（模组 ${probe.mods.length} 个）`);
+                }
+            }
+        }
+        const useForge = forceForge || !!this._autoForge;
+        this._usingForge = useForge;
+        if (useForge) {
+            const detectedMods = this._forgeProbe?.mods;
+            const cfgMods = Array.isArray(this.config.settings?.forgeMods) ? this.config.settings.forgeMods : [];
+            this._forgeMods = detectedMods?.length ? detectedMods : cfgMods;
+            if (forceForge && !this._forgeProbe?.isForge) {
+                this.uiLog(`Forge：模组 ${this._forgeMods.length} 个（${detectedMods?.length ? '自动探测 ✓' : '配置/空'}）`);
+            }
+        } else {
+            this._forgeMods = [];
         }
 
         try {
@@ -174,7 +193,7 @@ class BotInstance {
             require('./modules/dragoncore/runtime').attachDragonCore(this, this.bot._client);
 
             // Forge/FML 模组服：伪装 Forge 客户端 + FML 握手状态机（见 instance/forge.js）
-            if (this.config.settings?.forge && this.bot._client) {
+            if (useForge && this.bot._client) {
                 this.installFmlHandshake(this.bot._client);
             }
 
@@ -195,6 +214,10 @@ class BotInstance {
             this.bot.once('spawn', () => {
               try {
                 this.spawnedAt = Date.now(); // 本次在线起点（用于在线时长显示）
+                // 若服务器屏蔽了 SLP ping 但已成功进服，则缓存当前结果，避免后续断线重连再等 ping 超时
+                if (this._forgeProbe === undefined) {
+                    this._forgeProbe = { isForge: !!this._usingForge, fmlVersion: 0, mods: this._forgeMods || [] };
+                }
                 // 不立即清零：稳定在线 30 秒才认为连接健康，避免"登录即被踢"的抖动循环绕过重试上限
                 if (this.stableTimer) clearTimeout(this.stableTimer);
                 this.stableTimer = setTimeout(() => {
@@ -294,7 +317,15 @@ class BotInstance {
     // restoreModules（重连后自动续上各模块激活状态）：见 instance/restore.js
 
     handleReconnect() {
-        if (this.isExplicitlyQuitting) return;
+        if (this.isExplicitlyQuitting || this.destroyed) return;
+
+        // 自动识别 Forge 回退：原版直连被 Forge 拒收时快速切 Forge 模式重连一次（不计入重试次数/退避）
+        if (this._forgeRetry) {
+            this._forgeRetry = false;
+            logger.info(`[${this.config.username}] 自动切换为 Forge 模式，1.5 秒后重连`);
+            this.reconnectTimer = setTimeout(() => this.init(), 1500);
+            return;
+        }
 
         // 用户关闭了自动重连：断线后不再重连（fatal 之外的主动选择）
         if (this.config.settings?.autoReconnect === false) {
@@ -500,7 +531,12 @@ class BotInstance {
         this.isExplicitlyQuitting = false;
         this.destroyed = false;         // 手动重连：撤销 stop() 的销毁标记
         this._fatalReason = null;       // 手动重连：清除致命标记，重新尝试
-        this._forgeMods = undefined;    // 手动重连：重新探测 Forge 模组（服务器模组可能变化）
+        this._forgeProbe = undefined;   // 手动重连：重新探测服务器类型与 Forge 模组（服务器可能变更）
+        this._forgeMods = undefined;
+        this._autoForge = false;
+        this._forgeFallbackTried = false;
+        this._forgeRetry = false;
+        this._usingForge = false;
         this.reconnectAttempts = 0;
         this.reconnectBackoff = 1;
         this.cleanup();

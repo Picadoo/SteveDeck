@@ -1,7 +1,8 @@
 // Forge/FML 模组服支持（从 BotInstance.js 抽出）：
-// 1) pingForgeMods：连接前 ping 服务器拿模组表（正确 modid+version），供握手时声明「我有这些模组」。
+// 1) parseForgePing / probeForgeServer：连接前 ping 探测服务器是否为 Forge/FML 并提取模组表（正确 modid+version），
+//    用于自动识别模组服与 FML 握手声明，无需用户手动开关或手填模组。
 // 2) installFmlHandshake：FML1 握手状态机（1.7–1.12），把裸客户端伪装成 Forge 客户端。
-// 编解码（varint/字符串/ModList）为可导出纯函数，有单测。
+// 编解码与 ping 解析为可导出纯函数，有单测。
 const path = require('path');
 const logger = require('../utils/logger');
 const { installForgeWorld } = require('./forgeWorld');
@@ -41,35 +42,91 @@ function parseModList(data) {
     return names;
 }
 
-module.exports.fml = { vInt, vStr, buildModList, parseModList };
+/**
+ * 解析服务器 SLP ping 响应，判断是否为 Forge/FML1 服务器并提取模组表。
+ * - 1.7–1.12 FML1：`res.modinfo`（type 含 FML/Forge 且非 VANILLA，或 modList 非空）→ `{ isForge: true, fmlVersion: 1, mods }`
+ * - 1.13+ Forge：`res.forgeData`（FML2/3）→ `{ isForge: false, fmlVersion: 2|3, mods }`
+ *   （当前握手状态机为 FML1，1.13+ 默认先按原版直连，避免把兼容原版的 1.13+ Forge/Arclight/Mohist 服连坏；若确实被 Forge 踢出，再由踢出回退兜底）
+ * - 原版/Spigot/Paper/VANILLA 代理：`{ isForge: false, fmlVersion: 0, mods: [] }`
+ */
+function parseForgePing(res) {
+    if (!res || typeof res !== 'object') {
+        return { isForge: false, fmlVersion: 0, mods: [] };
+    }
+    if (res.modinfo && typeof res.modinfo === 'object') {
+        const type = typeof res.modinfo.type === 'string' ? res.modinfo.type.trim().toUpperCase() : '';
+        const rawList = Array.isArray(res.modinfo.modList) ? res.modinfo.modList : [];
+        const mods = rawList
+            .filter((m) => m && (m.modid || m.id))
+            .map((m) => ({ modid: String(m.modid || m.id), version: String(m.version || '') }));
+        const isFmlType = type !== '' && type !== 'VANILLA' && (type.includes('FML') || type.includes('FORGE'));
+        if (isFmlType || mods.length > 0) {
+            return { isForge: true, fmlVersion: 1, mods };
+        }
+        return { isForge: false, fmlVersion: 0, mods: [] };
+    }
+    if (res.forgeData && typeof res.forgeData === 'object') {
+        const rawList = Array.isArray(res.forgeData.mods) ? res.forgeData.mods : [];
+        const mods = rawList
+            .filter((m) => m && (m.modId || m.modid))
+            .map((m) => ({ modid: String(m.modId || m.modid), version: String(m.modmarker || m.version || '') }));
+        const fmlVersion = Number(res.forgeData.fmlNetworkVersion) || 2;
+        return { isForge: false, fmlVersion, mods };
+    }
+    return { isForge: false, fmlVersion: 0, mods: [] };
+}
+
+module.exports.fml = { vInt, vStr, buildModList, parseModList, parseForgePing };
 
 // ===== BotInstance mixin =====
 module.exports.mixin = {
-    // Forge 模组服：ping 一下服务器，从状态响应里拿到它的模组表（含正确 modid+version），
-    // 用于 FML 握手时声明「我有这些模组」骗过校验。任何 Forge 服都能自动适配，无需手填。失败返回 null。
-    pingForgeMods() {
+    // 连接前快速 SLP ping 探测服务器是否为 Forge/FML 并提取模组表；ping 失败/超时返回 null（不误判也不阻塞连接）。
+    probeForgeServer() {
         return new Promise((resolve) => {
             let done = false;
-            const finish = (v) => { if (!done) { done = true; resolve(v); } };
+            let timer = null;
+            const finish = (v) => {
+                if (done) return;
+                done = true;
+                if (timer) { clearTimeout(timer); timer = null; }
+                resolve(v);
+            };
             const mc = getMcp();
             if (!mc || typeof mc.ping !== 'function') return finish(null);
-            try {
-                const pingRequest = mc.ping({ host: this.config.host, port: this.config.port || 25565, version: this.config.version || '1.12.2', ...require('../utils/botProxy').proxyOptions(this._connectionProxy, this.config, () => !done) }, (err, res) => {
+            const wantVersion = this.config.version && this.config.version !== 'auto' ? this.config.version : undefined;
+            const baseOpts = {
+                host: this.config.host,
+                port: this.config.port || 25565,
+                closeTimeout: 4000,
+                noPongTimeout: 1000,
+                ...require('../utils/botProxy').proxyOptions(this._connectionProxy, this.config, () => !done),
+            };
+            const runPing = (withVersion) => {
+                const opts = withVersion && wantVersion ? { ...baseOpts, version: wantVersion } : { ...baseOpts };
+                const pingRequest = mc.ping(opts, (err, res) => {
                     if (err || !res) return finish(null);
-                    let list = null;
-                    if (res.modinfo && Array.isArray(res.modinfo.modList)) {
-                        // 1.7–1.12 FML：modinfo.modList = [{modid, version}]
-                        list = res.modinfo.modList.map((m) => ({ modid: m.modid, version: m.version }));
-                    } else if (res.forgeData && Array.isArray(res.forgeData.mods)) {
-                        // 1.13+ Forge：forgeData.mods = [{modId, modmarker}]
-                        list = res.forgeData.mods.map((m) => ({ modid: m.modId || m.modid, version: m.modmarker || m.version || '' }));
-                    }
-                    finish(list?.length ? list : null);
+                    finish(parseForgePing(res));
                 });
                 pingRequest?.catch?.(() => {});
-                setTimeout(() => finish(null), 8000); // 超时兜底
+            };
+            try {
+                timer = setTimeout(() => finish(null), 5000); // 超时兜底
+                timer.unref?.();
+                try {
+                    runPing(true);
+                } catch (_verErr) {
+                    // 用户填了 minecraft-data 不认识的版本串时回退默认协议版本再 ping
+                    if (wantVersion) runPing(false);
+                    else finish(null);
+                }
             } catch (_e) { finish(null); }
         });
+    },
+
+    // 兼容旧调用：仅返回探测到的模组表（无则 null）。
+    async pingForgeMods() {
+        const probe = await this.probeForgeServer();
+        return probe?.mods?.length ? probe.mods : null;
     },
 
     // Forge/FML 模组服（龙核 DragonCore 等）：在握手 serverHost 后附加 \0FML\0 标记，

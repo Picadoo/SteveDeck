@@ -86,7 +86,7 @@ export interface BotSettings {
   reconnectDelay?: number;
   /** 最大重连次数，0 或未设 = 无限（7×24 挂机默认无限；ban/白名单等不可恢复断开仍自动停）。 */
   maxReconnectAttempts?: number;
-  /** Forge/FML 模组服（如龙核 DragonCore 服）：开启后用 FML 握手 + 自动 ping 探测模组连接，绕过 "requires FML/Forge" 踢出。 */
+  /** Forge/FML 模组服：现已在连接时自动识别（ping 探测 + 被踢自动切换），此字段仅作旧配置/API 强制开启兼容保留。 */
   forge?: boolean;
   /** Forge 模组列表（modid+version）；通常自动探测，手填作为兜底。 */
   forgeMods?: { modid: string; version: string }[];

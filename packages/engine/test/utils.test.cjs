@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 const { isChatBlocked } = require('../src/utils/chatSafety.js');
-const { isFatalKick, isMaintenanceKick, extractText } = require('../src/utils/reconnectPolicy.js');
+const { isFatalKick, isForgeRequiredKick, isMaintenanceKick, extractText } = require('../src/utils/reconnectPolicy.js');
 const { slotText, findMatchingSlot } = require('../src/utils/guiMatch.js');
 const { stripMcCodes, flattenChatComponent, entityDisplayName, isArmorStand, hologramNameFor } = require('../src/utils/entityName.js');
 
@@ -47,6 +47,16 @@ test('reconnectPolicy：白名单类降级为维护型（低频重试而非永�
   assert.equal(isFatalKick('You are not white-listed on this server!'), false, '不再算永久致命');
   assert.equal(isMaintenanceKick('You are banned'), false, '封禁不算维护');
   assert.equal(isMaintenanceKick(null), false);
+});
+
+test('reconnectPolicy：需要 Forge/FML 踢出识别（自动切换 Forge 回退用）', () => {
+  assert.equal(isForgeRequiredKick({ text: 'This server requires FML/Forge to be installed on the client' }), true);
+  assert.equal(isForgeRequiredKick('This server has mods that require FML/Forge on the client'), true);
+  assert.equal(isForgeRequiredKick('Server requires Forge'), true);
+  assert.equal(isForgeRequiredKick('§c本服需要安装 Forge 客户端才能进入'), true);
+  assert.equal(isForgeRequiredKick('Welcome to Forge Craft!'), false, '服务器名含 forge 不误判');
+  assert.equal(isForgeRequiredKick('You are banned'), false);
+  assert.equal(isForgeRequiredKick(null), false);
 });
 
 test('reconnectPolicy：extractText 兼容字符串/组件/extra', () => {
@@ -122,5 +132,22 @@ test('botProxy：Windows 记事本带 UTF-8 BOM 的 proxies.json 可正常解析
     if (prevDir === undefined) delete process.env.MCBOT_DATA_DIR;
     else process.env.MCBOT_DATA_DIR = prevDir;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ===== connectionInfo (Android SELinux fallback) =====
+
+test('connectionInfo：os.networkInterfaces 抛错时安全回退到 127.0.0.1', () => {
+  const os = require('node:os');
+  const orig = os.networkInterfaces;
+  try {
+    os.networkInterfaces = () => {
+      throw new Error('EACCES: SELinux netlink blocked');
+    };
+    const { listAddresses } = require('../dist/net/connectionInfo.js');
+    const addrs = listAddresses();
+    assert.deepEqual(addrs, ['127.0.0.1']);
+  } finally {
+    os.networkInterfaces = orig;
   }
 });

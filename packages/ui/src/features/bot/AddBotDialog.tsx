@@ -50,7 +50,6 @@ export default function AddBotDialog({
   const [form, setForm] = useState({ ...EMPTY });
   const [auth, setAuth] = useState<McAuth>("offline");
   const [autoReconnect, setAutoReconnect] = useState(true);
-  const [forge, setForge] = useState(false);
   const [rawMove, setRawMove] = useState(false);
   // 编辑态：后端只告诉我们「是否已设密码」（不回明文）。据此给密码框占位提示并实现「留空＝不改」。
   const [hasSavedPassword, setHasSavedPassword] = useState(false);
@@ -58,7 +57,7 @@ export default function AddBotDialog({
   const [err, setErr] = useState<string | null>(null);
   const isEdit = !!editId;
   const bots = useStore((s) => (open ? s.bots : EMPTY_BOTS));
-  // 已有服务器去重（按 host）：加多个号时一键复用服务器信息，省得反复输地址/端口/版本/Forge 等
+  // 已有服务器去重（按 host）：加多个号时一键复用服务器信息，省得反复输地址/端口/版本等
   const servers = useMemo(() => {
     const seen = new Map<string, { id: string; label: string }>();
     for (const b of bots) {
@@ -80,7 +79,6 @@ export default function AddBotDialog({
       note: c.note || "",
     }));
     setAuth(c.auth === "microsoft" ? "microsoft" : "offline");
-    setForge(!!c.settings?.forge);
     setRawMove(!!c.settings?.rawMove);
     setAutoReconnect(c.settings?.autoReconnect !== false);
   }
@@ -104,14 +102,12 @@ export default function AddBotDialog({
       setAuth(initial.auth === "microsoft" ? "microsoft" : "offline");
       setHasSavedPassword(!!initial.hasLoginPassword);
       setAutoReconnect(s.autoReconnect !== false); // 未设/true → 开
-      setForge(!!s.forge);
       setRawMove(!!s.rawMove);
     } else {
       setForm({ ...EMPTY });
       setAuth("offline");
       setHasSavedPassword(false);
       setAutoReconnect(true);
-      setForge(false);
       setRawMove(false);
     }
     setErr(null);
@@ -140,12 +136,12 @@ export default function AddBotDialog({
       // 指令模板非敏感：编辑态空串=清掉回默认 /login（引擎契约），所以始终带上
       loginCommand: auth === "offline" ? form.loginCommand.trim() : "",
       note: form.note.trim() || undefined,
-      // 只传重连相关键；引擎侧 merge，不会覆盖模块配置/定时等其它设置
+      // 只传连接相关键；引擎侧 merge，不会覆盖模块配置/定时等其它设置
+      // Forge/FML 服务器由引擎自动识别，不再手传 forge 开关
       settings: {
         autoReconnect,
         maxReconnectAttempts: Math.max(0, Number(form.maxReconnectAttempts) || 0),
         reconnectDelay: Math.max(1, Number(form.reconnectDelay) || 5),
-        forge,
         rawMove,
       } as BotSettings,
     };
@@ -156,7 +152,6 @@ export default function AddBotDialog({
         setForm({ ...EMPTY });
         setAuth("offline");
         setAutoReconnect(true);
-        setForge(false);
         setRawMove(false);
       }
       onClose();
@@ -171,7 +166,7 @@ export default function AddBotDialog({
       <form onSubmit={submit} className="space-y-4">
         {!isEdit && servers.length > 0 && (
           <div className="rounded-lg border border-border/60 bg-surface-2/30 p-2.5">
-            <div className="mb-1.5 text-[11px] font-medium text-muted">复用已有服务器（点一下自动填好地址/版本/Forge 等，只需再填账号）</div>
+            <div className="mb-1.5 text-[11px] font-medium text-muted">复用已有服务器（点一下自动填好地址/版本等，只需再填账号）</div>
             <div className="flex flex-wrap gap-1.5">
               {servers.map((s) => (
                 <button
@@ -262,7 +257,7 @@ export default function AddBotDialog({
           )}
         </div>
 
-        {/* ③ 连接 / 重连 + Forge：宽弹窗下并排，窄屏自动落单列 */}
+        {/* ③ 连接 / 重连 + 移动兼容：宽弹窗下并排，窄屏自动落单列 */}
         <div className="grid gap-3 sm:grid-cols-2 sm:items-start">
         <div className="rounded-lg border border-border/60 p-3">
           <div className="flex items-center justify-between">
@@ -294,18 +289,9 @@ export default function AddBotDialog({
           )}
         </div>
 
-        {/* Forge 模组服 */}
+        {/* 模组服兼容：Forge 自动识别，直接移动按需开启 */}
         <div className="rounded-lg border border-border/60 p-3">
           <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="text-sm font-medium">Forge 模组服</div>
-              <p className="text-[11px] leading-relaxed text-muted">
-                登录被「requires FML/Forge」踢出的服才开（自动探测模组伪装 Forge 客户端）。可做原版操作，模组 GUI 用不了。
-              </p>
-            </div>
-            <Switch checked={forge} onChange={setForge} />
-          </div>
-          <div className="mt-2.5 flex items-center justify-between gap-3 border-t border-border/40 pt-2.5">
             <div className="min-w-0">
               <div className="text-sm font-medium">直接移动（走不动时开）</div>
               <p className="text-[11px] leading-relaxed text-muted">
@@ -314,6 +300,9 @@ export default function AddBotDialog({
             </div>
             <Switch checked={rawMove} onChange={setRawMove} />
           </div>
+          <p className="mt-2.5 border-t border-border/40 pt-2.5 text-[11px] leading-relaxed text-muted">
+            Forge/FML 模组服会在连接时自动识别并适配握手，无需手动开关。
+          </p>
         </div>
         </div>
 

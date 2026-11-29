@@ -39,3 +39,52 @@ test('buildModList: 空列表 = 判别符 + 数量 0', () => {
   assert.deepEqual([...buf], [0x02, 0]);
   assert.deepEqual(fml.parseModList(buf), []);
 });
+
+test('parseForgePing: 1.7–1.12 FML 响应自动识别并提取模组表', () => {
+  const res = fml.parseForgePing({
+    version: { name: '1.12.2', protocol: 340 },
+    modinfo: {
+      type: 'FML',
+      modList: [
+        { modid: 'minecraft', version: '1.12.2' },
+        { modid: 'forge', version: '14.23.5.2860' },
+        { modid: 'dragoncore', version: '2.6.2' },
+      ],
+    },
+  });
+  assert.equal(res.isForge, true);
+  assert.equal(res.fmlVersion, 1);
+  assert.equal(res.mods.length, 3);
+  assert.deepEqual(res.mods[2], { modid: 'dragoncore', version: '2.6.2' });
+
+  // 隐藏模组表但明确宣告 FML 类型：仍识别为 Forge
+  const emptyFml = fml.parseForgePing({ modinfo: { type: 'FML', modList: [] } });
+  assert.equal(emptyFml.isForge, true);
+  assert.deepEqual(emptyFml.mods, []);
+});
+
+test('parseForgePing: 原版 / VANILLA 代理 / 1.13+ forgeData 不误切 FML1', () => {
+  // 纯原版 / Spigot / Paper
+  assert.deepEqual(
+    fml.parseForgePing({ version: { name: 'Paper 1.20.4', protocol: 765 } }),
+    { isForge: false, fmlVersion: 0, mods: [] },
+  );
+  // 代理服宣告 VANILLA
+  assert.deepEqual(
+    fml.parseForgePing({ modinfo: { type: 'VANILLA', modList: [] } }),
+    { isForge: false, fmlVersion: 0, mods: [] },
+  );
+  // 1.13+ Forge（FML2）：保留 mods 但不盲目走 FML1 握手，避免连坏兼容原版的 1.13+ 模组服
+  const fml2 = fml.parseForgePing({
+    forgeData: {
+      fmlNetworkVersion: 2,
+      mods: [{ modId: 'minecraft', modmarker: '1.20.1' }, { modId: 'forge', modmarker: '47.2.0' }],
+    },
+  });
+  assert.equal(fml2.isForge, false);
+  assert.equal(fml2.fmlVersion, 2);
+  assert.equal(fml2.mods.length, 2);
+
+  // 空/非法输入
+  assert.deepEqual(fml.parseForgePing(null), { isForge: false, fmlVersion: 0, mods: [] });
+});

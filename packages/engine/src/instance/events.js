@@ -1,7 +1,7 @@
 // mineflayer 事件绑定（从 BotInstance.js 抽出）：消息流（actionbar 节流/可点击聊天/缓冲批量）、
 // 断线重连挂钩、良性解析错误降噪、踢出致命判定、死亡处理（死亡点/复活指令/死亡返回）。
 const logger = require('../utils/logger');
-const { isFatalKick, isMaintenanceKick, extractText } = require('../utils/reconnectPolicy');
+const { isFatalKick, isForgeRequiredKick, isMaintenanceKick, extractText } = require('../utils/reconnectPolicy');
 const { isChatBlocked } = require('../utils/chatSafety');
 const { extractChatSegments } = require('../utils/chatSegments');
 
@@ -127,9 +127,19 @@ module.exports.mixin = {
             });
             this.notifyEvent('kick', `被服务器踢出：${text || '(无原因)'}`);
             // 维护型（白名单类）优先：降级为低频重试而非永久停止——服务器维护重启时临时开
-            // 白名单极常见，维护结束 bot 应自己回来。其余致命关键词照旧停止重连。
-            if (isMaintenanceKick(reason)) this._maintenanceKick = true;
-            else if (isFatalKick(reason)) this._fatalReason = text || '不可恢复的断开';
+            // 白名单极常见，维护结束 bot 应自己回来。
+            // 其次：若原版直连被 Forge 拒收（例如代理服在 ping 阶段隐藏了 modinfo），自动切换为
+            // Forge 模式快速重连一次；若开启 Forge 后仍被踢出则按致命断开停止。
+            if (isMaintenanceKick(reason)) {
+                this._maintenanceKick = true;
+            } else if (isForgeRequiredKick(reason) && !this._usingForge && !this._forgeFallbackTried) {
+                this._forgeFallbackTried = true;
+                this._autoForge = true;
+                this._forgeRetry = true;
+                this.uiLog('🔍 检测到服务器需要 Forge/FML，正在自动切换为 Forge 模式重连…');
+            } else if (isFatalKick(reason)) {
+                this._fatalReason = text || '不可恢复的断开';
+            }
         });
 
         // 自动复活：mineflayer 默认死亡即自动重生（无需手动）。此处仅记录可见日志，
