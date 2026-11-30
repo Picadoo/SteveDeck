@@ -37,7 +37,8 @@ const installVanilla = (botInstance) => {
             return;
         }
 
-        // 检查鱼竿耐久（如果有 nbt 数据）
+        // 检查鱼竿耐久（如果有 nbt 数据），耐久不足时切换到备用鱼竿并用于本次抛竿
+        let activeRod = rod;
         try {
             if (rod.nbt) {
                 const damage = rod.nbt.value?.Damage?.value || 0;
@@ -45,14 +46,14 @@ const installVanilla = (botInstance) => {
                 // 用相对阈值，避免高耐久/附魔(Unbreaking)/自定义竿被误判低耐久换走
                 const maxDurability = rod.maxDurability || 65;
                 if (damage >= maxDurability - 5) {
-                    // 耐久快没了，尝试切换到另一根
+                    // 耐久快没了，尝试切换到另一根耐久更高的备用鱼竿
                     const otherRod = bot.inventory.items().find(item =>
                         (item.name.includes('fishing_rod') || item.name === 'fishing_rod') &&
                         item.slot !== rod.slot
                     );
                     if (otherRod) {
                         emitLog("鱼竿耐久不足，切换备用鱼竿");
-                        await bot.equip(otherRod, 'hand');
+                        activeRod = otherRod;
                     }
                 }
             }
@@ -61,7 +62,7 @@ const installVanilla = (botInstance) => {
         }
 
         try {
-            await bot.equip(rod, 'hand');
+            await bot.equip(activeRod, 'hand');
             if (!botInstance.fishingActive || run !== generation) return;
 
             // 超时保护：60秒无鱼上钩自动重试。成功/失败都 clearTimeout，避免每轮遗留一个 60s 计时器
@@ -122,6 +123,7 @@ const installVanilla = (botInstance) => {
             generation++;
             try { bot.activateItem(); } catch (_e) {}
             if (loopTimer) { clearTimeout(loopTimer); loopTimer = null; }
+            if (fishTimeout) { clearTimeout(fishTimeout); fishTimeout = null; }
         }
     };
 

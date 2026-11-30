@@ -34,23 +34,59 @@ function readJson<T>(file: string, fallback: T): T {
   }
 }
 
+// Windows NTFS 下杀毒/索引可能在 writeFileSync 与 renameSync 之间短暂锁文件，做毫秒级同步退避避免误失败
+const SLEEP_BUF = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+function sleepSyncMs(ms: number): void {
+  if (SLEEP_BUF) {
+    try {
+      Atomics.wait(SLEEP_BUF, 0, 0, ms);
+      return;
+    } catch {
+      /* fallback */
+    }
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    /* busy-wait fallback */
+  }
+}
+
 /**
  * 原子写盘（临时文件 + rename）+ 滚动备份：
  * 覆盖前，把现有文件复制为 .bak —— **但仅当现有文件是有效 JSON 时**，
  * 否则会用损坏内容把上一份好备份覆盖掉。这样即便主文件被写空/写坏，.bak 仍保留上一份好数据。
+ * 所有持久化文件默认 0o600（bots.json 含明文登录密码），减少同机多用户泄漏面。
  */
 function writeJsonAtomic(file: string, data: unknown): void {
   const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
   try {
     if (fs.existsSync(file)) {
       JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")); // 解析通过才认为是好数据，值得备份
       fs.copyFileSync(file, `${file}.bak`);
+      try {
+        fs.chmodSync(`${file}.bak`, 0o600);
+      } catch {
+        /* Windows 等不支持 POSIX chmod 时忽略 */
+      }
     }
   } catch {
     /* 现有文件损坏/不可读 → 跳过备份，保留既有好 .bak */
   }
-  fs.renameSync(tmp, file);
+  const delays = [20, 50, 100];
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (e: any) {
+      const code = e?.code;
+      if ((code === "EPERM" || code === "EBUSY") && i < delays.length) {
+        sleepSyncMs(delays[i]);
+        continue;
+      }
+      throw e;
+    }
+  }
 }
 
 function botsFile(): string {

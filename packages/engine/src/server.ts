@@ -60,7 +60,7 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
 
   const app = express();
   app.use(cors());
-  app.use(express.json());
+  app.use(express.json({ limit: "2mb" }));
 
   // 鉴权限流(CORE-6)：挂在所有「需要令牌」的 HTTP 路由前，按来源 IP 限速令牌尝试，
   // 给暴力猜令牌设上界。阈值放宽到 120/min——正常前端轮询(快照/感知/视角)远低于此，
@@ -120,23 +120,31 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
   });
 
   // 引擎自身资源占用（前端侧栏定时展示）。CPU% = 两次调用间 user+system 增量 / 墙钟（单核 100 制）；
-  // 首次调用窗口 = 进程启动至今的平均。只算本引擎进程，不看宿主机其他程序。
+  // 1s 结果缓存：避免多客户端（桌面+手机）交错轮询把采样窗口切碎导致 CPU% 剧烈跳变。
   let statsLastCpu = process.cpuUsage();
   let statsLastAt = Date.now();
+  let statsCachedAt = 0;
+  let statsCachedPayload: { cpuPct: number; rssMB: number; heapMB: number; uptimeSec: number } | null = null;
   app.get("/api/engine-stats", authGuard, (_req: Request, res: Response): void => {
     const nowMs = Date.now();
+    if (statsCachedPayload && nowMs - statsCachedAt < 1000) {
+      res.json(statsCachedPayload);
+      return;
+    }
     const cu = process.cpuUsage();
     const elapsedMs = Math.max(1, nowMs - statsLastAt);
     const cpuPct = Math.round(((cu.user - statsLastCpu.user + cu.system - statsLastCpu.system) / 1000 / elapsedMs) * 100);
     statsLastCpu = cu;
     statsLastAt = nowMs;
     const mem = process.memoryUsage();
-    res.json({
+    statsCachedPayload = {
       cpuPct: Math.max(0, Math.min(999, cpuPct)),
       rssMB: Math.round(mem.rss / 1048576),
       heapMB: Math.round(mem.heapUsed / 1048576),
       uptimeSec: Math.floor(process.uptime()),
-    });
+    };
+    statsCachedAt = nowMs;
+    res.json(statsCachedPayload);
   });
 
   // 物品/方块贴图：静态服务 + 图标解析端点。逻辑在 textures/icons.ts——
@@ -234,8 +242,10 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
   app.post("/api/ai/agent/:id", authGuard, async (req: Request, res: Response): Promise<void> => {
     const id = String(req.params.id);
     const goal = String(req.body?.goal ?? "");
-    const maxRounds = Number(req.body?.maxRounds) || 3;
-    const waitSec = Number(req.body?.waitSec) || 15;
+    const rawRounds = Number(req.body?.maxRounds);
+    const rawWait = Number(req.body?.waitSec);
+    const maxRounds = Number.isFinite(rawRounds) ? Math.max(1, Math.min(10, Math.floor(rawRounds))) : 3;
+    const waitSec = Number.isFinite(rawWait) ? Math.max(3, Math.min(120, Math.floor(rawWait))) : 15;
 
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
@@ -249,7 +259,7 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
     });
 
     const send = (data: any) => {
-      if (!res.destroyed) res.write(`data: ${JSON.stringify(data)}\n\n`);
+      if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(data)}\n\n`);
     };
     try {
       const result = await runAgent(id, goal, {
@@ -262,19 +272,34 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
     } catch (e: any) {
       send({ type: "error", message: String(e?.message ?? e) });
     }
-    res.end();
+    if (!res.writableEnded) res.end();
   });
 
+  const FORBIDDEN_SCRIPT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
   app.post("/api/ai/script/:id", authGuard, (req: Request, res: Response): void => {
     const id = String(req.params.id);
     const body = req.body || {};
     const script = body.script ?? body;
-    if (!script?.name || !Array.isArray(script.steps)) {
+    if (!script || typeof script.name !== "string" || !script.name.trim() || !Array.isArray(script.steps)) {
       res.status(400).json({ error: "invalid script: need { name, steps[] }" });
       return;
     }
+    const name = script.name.trim();
+    if (name.length > 80 || FORBIDDEN_SCRIPT_KEYS.has(name)) {
+      res.status(400).json({ error: "invalid script name" });
+      return;
+    }
+    if (script.steps.length > 2000) {
+      res.status(400).json({ error: "too many script steps (>2000)" });
+      return;
+    }
+    if (!script.steps.every((s: any) => s && typeof s === "object" && typeof s.do === "string")) {
+      res.status(400).json({ error: "invalid step: each step must have string 'do'" });
+      return;
+    }
+    const normalized = { ...script, name };
     const lib = botManager.loadScripts();
-    lib[script.name] = script;
+    lib[name] = normalized;
     botManager.saveScripts(lib);
     botManager.eachInstance((inst) => inst.preloadScripts?.(lib));
     let started = false;
@@ -283,22 +308,28 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
       if (inst?.startScript) {
         try {
           inst.preloadScripts?.(lib);
-          inst.startScript(script.name);
+          inst.startScript(name);
           started = true;
         } catch {
           /* ignore */
         }
       }
     }
-    res.json({ ok: true, saved: script.name, started });
+    res.json({ ok: true, saved: name, started });
   });
 
   // ===== 网页客户端：UI 构建产物直接从引擎端口送出（注册在所有 API 路由之后，不抢路径）=====
   if (uiDist) {
     app.use(express.static(uiDist, { maxAge: "1h", index: "index.html" }));
     // SPA 回退：非 API/socket/贴图 的 GET+期望 HTML 请求一律回 index.html（刷新/深链不 404）。
-    // 用 readFile 而非 sendFile：express5 的 sendFile 对绝对路径有怪异 NotFound（同贴图路由的教训）。
-    const indexHtml = path.join(uiDist, "index.html");
+    // 启动时读入内存缓存，避免每次页面刷新同步读盘（express5 sendFile 对绝对路径有怪异 NotFound）。
+    const indexHtmlPath = path.join(uiDist, "index.html");
+    let cachedIndexHtml: Buffer | null = null;
+    try {
+      cachedIndexHtml = fs.readFileSync(indexHtmlPath);
+    } catch {
+      cachedIndexHtml = null;
+    }
     app.use((req: Request, res: Response, next: NextFunction) => {
       if (req.method !== "GET") return next();
       const p = req.path;
@@ -306,7 +337,8 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
         return next();
       if (!String(req.headers.accept || "").includes("text/html")) return next();
       try {
-        res.type("html").send(fs.readFileSync(indexHtml));
+        const html = cachedIndexHtml ?? fs.readFileSync(indexHtmlPath);
+        res.type("html").send(html);
       } catch {
         next();
       }
@@ -315,7 +347,7 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
   }
 
   const server = http.createServer(app);
-  const io = new IOServer(server, { cors: { origin: "*" } });
+  const io = new IOServer(server, { cors: { origin: "*" }, maxHttpBufferSize: 4 * 1024 * 1024 });
 
   // socket 握手失败限流(CORE-6)：express-rate-limit 只管 HTTP，握手得自己挡爆破。
   // 按来源 IP 计「失败」次数的滑动窗口；成功握手不计数，故正常配对/重连不受影响。

@@ -27,7 +27,12 @@ export default function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         const r = await fetch(`${conn.url.replace(/\/+$/, "")}/api/engine-stats`, {
           headers: { Authorization: `Bearer ${conn.token}` },
         });
-        if (alive() && r.ok) setEngineStats(await r.json());
+        if (alive() && r.ok) {
+          const next = (await r.json()) as { cpuPct: number; rssMB: number };
+          setEngineStats((prev) =>
+            prev && prev.cpuPct === next.cpuPct && prev.rssMB === next.rssMB ? prev : next,
+          );
+        }
       } catch {
         /* 引擎暂不可达：保留上次值 */
       }

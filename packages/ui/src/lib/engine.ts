@@ -285,6 +285,10 @@ function notifyDesktop(key: string, title: string, body: string): void {
   const nowMs = Date.now();
   if (nowMs - (lastNotifyAt[key] ?? 0) < 60000) return;
   lastNotifyAt[key] = nowMs;
+  const keys = Object.keys(lastNotifyAt);
+  if (keys.length > 256) {
+    for (const k of keys) if (nowMs - lastNotifyAt[k] > 300000) delete lastNotifyAt[k];
+  }
   inv("notify_user", { title, body }).catch(() => {
     /* 旧壳无此命令：静默忽略 */
   });

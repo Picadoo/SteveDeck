@@ -147,7 +147,14 @@ module.exports = (botInstance) => {
             task.active = false;
             task.targetId = null;
             task.targetName = null;
-            if (task.timer) { clearInterval(task.timer); task.timer = null; }
+            if (task.timer) {
+                clearInterval(task.timer);
+                if (Array.isArray(botInstance.timers)) {
+                    const i = botInstance.timers.indexOf(task.timer);
+                    if (i >= 0) botInstance.timers.splice(i, 1);
+                }
+                task.timer = null;
+            }
             try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) { /* ignore */ }
             emitLog('跟随已停止');
         }

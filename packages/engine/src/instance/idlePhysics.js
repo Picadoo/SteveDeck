@@ -64,10 +64,11 @@ function canSleepPhysicsNow(inst) {
     const pos = bot.entity.position;
     if (!Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return false;
 
-    // 必须在实心地面且不在水/岩浆/蛛网/载具/滑翔状态
+    // 必须在实心地面且不在水/岩浆/蛛网/载具/滑翔/挖掘/持续使用物品状态
     if (!bot.entity.onGround) return false;
     if (bot.entity.isInWater || bot.entity.isInLava || bot.entity.isInWeb) return false;
     if (bot.vehicle || bot.entity.elytraFlying) return false;
+    if (bot.targetDigBlock || bot.usingHeldItem) return false;
     if (!isVelocityResting(bot.entity.velocity)) return false;
     if (hasActiveControl(bot)) return false;
 
@@ -86,9 +87,12 @@ function canSleepPhysicsNow(inst) {
     if (inst._pathfinderLoaded && bot.pathfinder?.goal) return false;
 
     // 存在外部 physicsTick / physicTick 监听者（如 bot.waitForTicks、自定义脚本）时不休眠；
-    // pathfinder 加载后本身会挂 1 个 monitorMovement 监听，无 goal 时允许跳过。
+    // pathfinder 加载后本身会挂监控监听，优先使用加载前后实测增量，缺省按 1 兜底。
     if (typeof bot.listenerCount === 'function') {
-        const allowedPhysicsListeners = inst._pathfinderLoaded ? 1 : 0;
+        const pfListeners = Number.isInteger(inst._pathfinderPhysicsListeners)
+            ? inst._pathfinderPhysicsListeners
+            : 1;
+        const allowedPhysicsListeners = inst._pathfinderLoaded ? pfListeners : 0;
         if (bot.listenerCount('physicsTick') > allowedPhysicsListeners) return false;
         if (bot.listenerCount('physicTick') > 0) return false;
     }
@@ -146,6 +150,7 @@ function attachIdlePhysics(inst) {
     // 3. 生命周期/外部力事件唤醒
     const onWakeEvent = () => wake();
     bot.on('respawn', onWakeEvent);
+    bot.on('mount', onWakeEvent);
     bot.on('dismount', onWakeEvent);
     bot.on('forcedMove', onWakeEvent);
 
@@ -227,6 +232,7 @@ function attachIdlePhysics(inst) {
         }
         bot.removeListener('newListener', onNewListener);
         bot.removeListener('respawn', onWakeEvent);
+        bot.removeListener('mount', onWakeEvent);
         bot.removeListener('dismount', onWakeEvent);
         bot.removeListener('forcedMove', onWakeEvent);
         if (client) {

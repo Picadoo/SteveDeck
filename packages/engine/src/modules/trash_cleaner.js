@@ -24,41 +24,55 @@ module.exports = (botInstance) => {
         };
     };
 
-    // 执行清理的函数
+    // 执行清理的函数（带防重入锁 + 过滤空黑名单项防误清空整个背包）
+    let cleaning = false;
     const cleanInventory = async () => {
-        if (!botInstance.trashCleanerTask.active || !bot.inventory) return;
+        if (cleaning || !botInstance.trashCleanerTask.active || !bot.inventory || !bot.entity) return;
+        if (botInstance.isBodyBusy?.()) return;
+        const patterns = (botInstance.trashCleanerTask.trashItems || [])
+            .map((t) => String(t ?? '').toLowerCase().trim())
+            .filter(Boolean);
+        if (patterns.length === 0) return;
 
-        // 获取当前背包所有物品
-        const items = bot.inventory.items();
-        
-        for (const item of items) {
-            // 检查物品名是否在黑名单中
-            const isTrash = botInstance.trashCleanerTask.trashItems.some(trashName => 
-                item.name.includes(trashName.toLowerCase().trim())
-            );
+        cleaning = true;
+        try {
+            // 获取当前背包所有物品
+            const items = bot.inventory.items();
 
-            if (isTrash) {
-                try {
-                    // 打印日志并丢弃整叠物品
-                    emitLog(`自动清理: 丢弃 ${item.name} x${item.count}`);
+            for (const item of items) {
+                if (!botInstance.trashCleanerTask.active || !bot.entity) break;
+                // 检查物品名是否在黑名单中（已过滤空串，杜绝 "".includes("") 误丢全背包）
+                const itemName = String(item.name || '').toLowerCase();
+                const isTrash = patterns.some((p) => itemName.includes(p));
 
-                    await bot.tossStack(item);
-                    stats.cleanedStacks++;
-                    stats.lastCleanAt = Date.now();
-                    stats.lastItem = `${item.name} x${item.count}`;
-                    // 稍微等待一下，防止丢弃动作太快导致封号或出错
-                    await new Promise(resolve => setTimeout(resolve, 500));
-                } catch (err) {
-                    console.error(`[清理失败] ${item.name}:`, err.message);
+                if (isTrash) {
+                    try {
+                        // 打印日志并丢弃整叠物品
+                        emitLog(`自动清理: 丢弃 ${item.name} x${item.count}`);
+
+                        await bot.tossStack(item);
+                        stats.cleanedStacks++;
+                        stats.lastCleanAt = Date.now();
+                        stats.lastItem = `${item.name} x${item.count}`;
+                        // 稍微等待一下，防止丢弃动作太快导致封号或出错
+                        await new Promise(resolve => setTimeout(resolve, 500));
+                    } catch (err) {
+                        console.error(`[清理失败] ${item.name}:`, err.message);
+                    }
                 }
             }
+        } finally {
+            cleaning = false;
         }
     };
 
     // 开关控制
     botInstance.toggleTrashCleaner = (active, items = []) => {
+        const cleanedItems = (Array.isArray(items) ? items : [])
+            .map((raw) => String(raw ?? '').trim())
+            .filter(Boolean);
         botInstance.trashCleanerTask.active = active;
-        botInstance.trashCleanerTask.trashItems = items;
+        botInstance.trashCleanerTask.trashItems = cleanedItems;
 
         if (active) {
             // 拼写体检：items 走子串匹配，拼错（如 rotten_flsh）只会永远匹配不到、静默不干活——
@@ -111,6 +125,7 @@ module.exports = (botInstance) => {
     // 添加清理钩子
     botInstance.cleanupHooks = botInstance.cleanupHooks || [];
     botInstance.cleanupHooks.push(() => {
+        botInstance.trashCleanerTask.active = false;
         if (botInstance.trashCleanerTask.timer) {
             clearInterval(botInstance.trashCleanerTask.timer);
             botInstance.trashCleanerTask.timer = null;

@@ -47,8 +47,40 @@ module.exports = (botInstance) => {
   if (botInstance._viewerGen === undefined) botInstance._viewerGen = 0;
   botInstance._viewerStopTimer = botInstance._viewerStopTimer || null;
 
+  // 按需启停的空闲自停定时器：仅当 3D 视角实际开启时挂 30s 检查，
+  // 几十只从未开过视角的纯挂机/lite 假人 0 额外常驻定时器。
+  let viewerIdleSince = null;
+  let idleTimer = null;
+  function stopIdleTimer() {
+    viewerIdleSince = null;
+    if (idleTimer) {
+      clearInterval(idleTimer);
+      if (Array.isArray(botInstance.timers)) {
+        const idx = botInstance.timers.indexOf(idleTimer);
+        if (idx >= 0) botInstance.timers.splice(idx, 1);
+      }
+      idleTimer = null;
+    }
+  }
+  function startIdleTimer() {
+    if (idleTimer) return;
+    viewerIdleSince = null;
+    idleTimer = setInterval(() => {
+      if (!botInstance._viewerPort) { stopIdleTimer(); return; }
+      if (botInstance.hasWatchers()) { viewerIdleSince = null; return; }
+      if (viewerIdleSince == null) { viewerIdleSince = Date.now(); return; }
+      if (Date.now() - viewerIdleSince >= 5 * 60 * 1000) {
+        cancelPendingStop();
+        closeViewerNow();
+      }
+    }, 30000);
+    botInstance.timers = botInstance.timers || [];
+    botInstance.timers.push(idleTimer);
+  }
+
   // 立即关闭当前视角服务（内部用）；端口延迟回收，避免紧接着的重启在同端口 rebind 触发 EADDRINUSE
   function closeViewerNow() {
+    stopIdleTimer();
     try {
       if (bot.viewer?.close) bot.viewer.close();
     } catch {
@@ -132,6 +164,7 @@ module.exports = (botInstance) => {
         botInstance._viewerDistance = vd;
         botInstance._viewerPort = port;
         portOwners.set(port, botInstance); // 记录端口归属(MODB-6)
+        startIdleTimer();
         return { port, firstPerson, viewDistance: vd };
       } catch (e) {
         lastErr = e;
@@ -141,22 +174,6 @@ module.exports = (botInstance) => {
     }
     throw new Error(`视角启动失败：${lastErr?.message ? lastErr.message : lastErr}`);
   };
-
-  // 空闲自停：前端异常退出（崩溃/强杀/断网）不会发 viewer:stop，渲染服务会常驻到引擎重启，
-  // 白耗 CPU/内存。兜底：引擎完全没有 UI 客户端（hasWatchers=false）持续 5 分钟 → 自动关闭视角；前端回来会自动重启。
-  let viewerIdleSince = null;
-  const idleTimer = setInterval(() => {
-    if (!botInstance._viewerPort) { viewerIdleSince = null; return; }
-    if (botInstance.hasWatchers()) { viewerIdleSince = null; return; }
-    if (viewerIdleSince == null) { viewerIdleSince = Date.now(); return; }
-    if (Date.now() - viewerIdleSince >= 5 * 60 * 1000) {
-      viewerIdleSince = null;
-      cancelPendingStop();
-      closeViewerNow();
-    }
-  }, 30000);
-  botInstance.timers = botInstance.timers || [];
-  botInstance.timers.push(idleTimer);
 
   // 实例销毁（断线/清理）：无条件立即关闭并释放端口，不走代际化延迟（此时不会再有新 start）
   botInstance.cleanupHooks = botInstance.cleanupHooks || [];

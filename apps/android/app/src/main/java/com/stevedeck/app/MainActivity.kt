@@ -86,6 +86,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         bootGeneration.incrementAndGet()
+        mainHandler.removeCallbacksAndMessages(null)
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
         if (this::webView.isInitialized) {
@@ -352,9 +353,13 @@ class MainActivity : Activity() {
 
     private fun startAndConnectEngine() {
         val gen = bootGeneration.incrementAndGet()
+        val startAt = System.currentTimeMillis()
         uiLoaded = false
         val cfg = AppConfig.load(this)
         refreshLanButtonStyle()
+
+        // 覆盖上次可能残留的 error 状态，避免新 :engine 进程尚未写入状态前轮询误判为本次启动失败
+        AppConfig.writeState(this, "starting", "正在启动本地挂机引擎…")
 
         statusDot.background = circleDrawable("#E3B341")
         statusLabel.text = "引擎启动中…"
@@ -371,7 +376,7 @@ class MainActivity : Activity() {
 
             while (bootGeneration.get() == gen && System.currentTimeMillis() < deadline) {
                 val state = AppConfig.readState(this)
-                if (state.phase == "error") {
+                if (state.phase == "error" && state.updatedAt >= startAt) {
                     mainHandler.post {
                         if (bootGeneration.get() != gen) return@post
                         statusDot.background = circleDrawable("#F85149")

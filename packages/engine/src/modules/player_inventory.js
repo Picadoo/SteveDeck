@@ -197,7 +197,7 @@ module.exports = (botInstance) => {
         if (!Number.isInteger(from) || !Number.isInteger(to)) throw new Error('槽位无效');
         if (from === to) return;
         const inv = bot.inventory;
-        if (from < 0 || to < 0 || from >= inv.slots.length + 1 || to >= inv.slots.length + 1) throw new Error('槽位超出范围');
+        if (from < 0 || to < 0 || from >= inv.slots.length || to >= inv.slots.length) throw new Error('槽位超出范围');
         if (!inv.slots[from]) throw new Error('源格为空');
         try {
             await bot.moveSlotItem(from, to);
@@ -285,6 +285,7 @@ module.exports = (botInstance) => {
         const prevHeld = slot === heldWindowSlot ? null : bot.inventory.slots[heldWindowSlot];
         const prevKey = prevHeld ? (customName(prevHeld) || prevHeld.name) : null;
         const restoreHand = async () => {
+            if (botInstance.bot !== bot || !bot.entity) return;
             try {
                 if (slot === heldWindowSlot) return; // 用的就是手上这格，没动过别的
                 if (prevKey) {

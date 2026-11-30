@@ -105,9 +105,19 @@ fn set_engine_config(app: tauri::AppHandle, mode: String, url: String, token: St
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; // 不再静默忽略目录创建失败
     }
-    let v = serde_json::json!({ "mode": mode, "url": url, "token": token });
+    let v = serde_json::json!({
+        "mode": mode,
+        "url": url.trim(),
+        "token": token.trim()
+    });
     let body = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?; // 序列化失败上抛，不写空串
-    std::fs::write(&p, body).map_err(|e| e.to_string())
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, &body).map_err(|e| e.to_string())?;
+    if std::fs::rename(&tmp, &p).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&p, &body).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 // 重启应用（切换引擎来源或更新后调用以生效）
@@ -250,7 +260,9 @@ fn spawn_engine(app: &tauri::AppHandle) -> EngineState {
 
     let mut cmd = std::process::Command::new(&bin);
     cmd.current_dir(&bundle)
+        .arg("--max-semi-space-size=8")
         .arg("dist/bin/serve.js")
+        .env("NODE_ENV", "production")
         .env("PORT", port.to_string())
         .env("ENGINE_TOKEN", &token)
         .env("ENGINE_HOST", "127.0.0.1") // 仅本机回环，不暴露局域网

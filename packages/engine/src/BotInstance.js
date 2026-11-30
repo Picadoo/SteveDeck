@@ -166,8 +166,10 @@ class BotInstance {
 
         try {
             const auth = this.config.auth || 'offline';
-            // 版本 "auto"/未填：不传 version，mineflayer 连接前会先 ping 服务器自动识别协议版本
-            const wantVersion = this.config.version && this.config.version !== 'auto' ? this.config.version : undefined;
+            // 版本 "auto"/未填：优先复用 probeForgeServer() 刚拿到的 SLP 协议版本（省掉 mineflayer 第二次 ping）；
+            // 若未探测到受支持版本则留 undefined 交给 mineflayer 自行协商。
+            const explicitVersion = this.config.version && this.config.version !== 'auto' ? this.config.version : undefined;
+            const wantVersion = explicitVersion || this._forgeProbe?.detectedVersion || undefined;
             const viewDistance = resolveViewDistance(this.config.settings);
             this._viewDistanceRadius = effectiveChunkRadius(viewDistance);
             const botOpts = {
@@ -349,6 +351,11 @@ class BotInstance {
 
     handleReconnect() {
         if (this.isExplicitlyQuitting || this.destroyed) return;
+        // 先清理旧重连定时器，杜绝异常路径连续触发两次 handleReconnect 留下孤儿定时器把新会话踢掉
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
 
         // 自动识别 Forge 回退：原版直连被 Forge 拒收时快速切 Forge 模式重连一次（不计入重试次数/退避）
         if (this._forgeRetry) {
@@ -440,7 +447,10 @@ class BotInstance {
                 get() {
                     if (self.destroyed || self._cleaningUp || self.bot !== bot) return undefined;
                     delete bot.pathfinder;
+                    const beforePhysicsListeners = typeof bot.listenerCount === 'function' ? bot.listenerCount('physicsTick') : 0;
                     bot.loadPlugin(pathfinder);
+                    const afterPhysicsListeners = typeof bot.listenerCount === 'function' ? bot.listenerCount('physicsTick') : beforePhysicsListeners + 1;
+                    self._pathfinderPhysicsListeners = Math.max(0, afterPhysicsListeners - beforePhysicsListeners);
                     self._pathfinderLoaded = true;
                     // 寻路设新目标时立即唤醒物理休眠（0ms 响应）
                     if (bot.pathfinder && typeof bot.pathfinder.setGoal === 'function') {
@@ -485,10 +495,12 @@ class BotInstance {
     // 构建寻路移动策略（按版本+allowDig 缓存，避免每次 move() 重扫全部 ~1000 个方块表）。
     // 默认「无破坏模式」：不挖方块、不搭脚手架、不搭柱子——多数服务器地图受保护，
     // 挖/搭都会失败并让寻路反复卡死。设 settings.allowDig=true 可恢复破坏式寻路（自建/创造服适用）。
-    makeMovements() {
+    // fresh=true 时返回独立实例，供需要局部覆写 allowParkour/scafoldingBlocks/canDig 的模块使用，避免污染共享缓存。
+    makeMovements(fresh = false) {
         const allowDig = !!this.config.settings?.allowDig;
         const v = this.bot?.version;
         if (
+            !fresh &&
             this._cachedMovements &&
             this._cachedMovementsBot === this.bot &&
             this._cachedMovementsVer === v &&
@@ -503,10 +515,12 @@ class BotInstance {
             m.scafoldingBlocks = []; // 不放置脚手架方块
             m.allow1by1towers = false; // 不搭柱子
         }
-        this._cachedMovements = m;
-        this._cachedMovementsBot = this.bot;
-        this._cachedMovementsVer = v;
-        this._cachedMovementsDig = allowDig;
+        if (!fresh) {
+            this._cachedMovements = m;
+            this._cachedMovementsBot = this.bot;
+            this._cachedMovementsVer = v;
+            this._cachedMovementsDig = allowDig;
+        }
         return m;
     }
 
@@ -601,6 +615,7 @@ class BotInstance {
         this._raw = null;
         this._rawPhysicsEnabled = undefined;
         this._pathfinderLoaded = false;
+        this._pathfinderPhysicsListeners = undefined;
         this._collectBlockLoaded = false;
         this._cachedMovements = null;
         this._cachedMovementsBot = null;

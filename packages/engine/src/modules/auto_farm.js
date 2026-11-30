@@ -1,4 +1,5 @@
 const Vec3 = require('vec3');
+const gotoWithTimeout = require('../utils/gotoWithTimeout');
 
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
@@ -49,10 +50,53 @@ module.exports = (botInstance) => {
         return Number.isFinite(age) && age >= cropInfo.matureAge;
     };
 
-    // 合并扫描：一次遍历匹配所有作物类型
+    // 按作物类型列表预解析数字方块 ID 数组，走 mineflayer findBlocks 调色板快路径（比函数谓词快 ~50–100 倍）
+    const resolveCropBlockIds = (types) => {
+        try {
+            const mc = botInstance.getMcData?.();
+            if (!mc?.blocksByName) return null;
+            const ids = [];
+            const idToCrop = new Map();
+            for (const cropType of types) {
+                const info = CROP_DATABASE[cropType];
+                if (!info) continue;
+                const blockName = info.isStemCrop ? info.dropName : cropType;
+                const b = mc.blocksByName[blockName];
+                if (b && Number.isInteger(b.id)) {
+                    ids.push(b.id);
+                    idToCrop.set(b.id, cropType);
+                }
+            }
+            return ids.length > 0 ? { ids, idToCrop } : null;
+        } catch (_e) {
+            return null;
+        }
+    };
+
+    // 合并扫描：优先按数字方块 ID 调色板快路径初筛，再校验生长阶段（避免半径 32 格全量实例化 Block）
     const findAllMatureCrops = () => {
         const types = botInstance.farmTask.cropTypes;
         const allCrops = [];
+        const fast = resolveCropBlockIds(types);
+
+        if (fast) {
+            // 先拿足够多的同类型作物坐标（含未成熟），再过滤出已成熟的最多 64 棵
+            const candidates = bot.findBlocks({
+                matching: fast.ids,
+                maxDistance: botInstance.farmTask.scanRadius,
+                count: 256,
+            });
+            for (const pos of candidates) {
+                if (allCrops.length >= 64) break;
+                const block = bot.blockAt(pos);
+                if (!block) continue;
+                const cropType = fast.idToCrop.get(block.type);
+                if (cropType && isMatureCrop(block, cropType)) {
+                    allCrops.push({ position: pos, cropType });
+                }
+            }
+            return allCrops;
+        }
 
         const positions = bot.findBlocks({
             matching: (block) => {
@@ -84,13 +128,14 @@ module.exports = (botInstance) => {
             const block = bot.blockAt(position);
             if (!block || !isMatureCrop(block, cropType)) return false;
 
-            // 只用 goto，不要同时调 setGoal；加超时：某棵不可达时不挂死整轮（10s 后放弃这棵）
+            // 带清晰超时清理：某棵不可达时不挂死整轮也不泄漏 10s 定时器
             const goal = new goals.GoalNear(position.x, position.y, position.z, 4);
-            await Promise.race([
-                bot.pathfinder.goto(goal).catch(() => {}),
-                new Promise((r) => setTimeout(r, 10000)),
-            ]);
-            try { bot.pathfinder.setGoal(null); } catch (_e) { /* 停下，别再推进 */ }
+            try {
+                await gotoWithTimeout(bot, goal, 10000);
+            } catch (_e) {
+                /* 超时或不可达，下方重查方块位置决定是否可收割 */
+            }
+            try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) { /* 停下，别再推进 */ }
             // 中途停了/断线 → 安全退出
             if (!botInstance.farmTask.active || !bot.entity) return false;
 
@@ -173,15 +218,32 @@ module.exports = (botInstance) => {
         const cropInfo = CROP_DATABASE[cropType];
         if (!cropInfo?.canUseBoneMeal) return;
 
-        const immatureCrops = bot.findBlocks({
-            matching: (block) => {
-                if (block.name !== cropType) return false;
+        let immatureCrops = [];
+        const fast = resolveCropBlockIds([cropType]);
+        if (fast) {
+            const candidates = bot.findBlocks({
+                matching: fast.ids,
+                maxDistance: botInstance.farmTask.scanRadius,
+                count: 64,
+            });
+            for (const pos of candidates) {
+                if (immatureCrops.length >= 10) break;
+                const block = bot.blockAt(pos);
+                if (!block) continue;
                 const age = cropAge(block);
-                return Number.isFinite(age) && age < cropInfo.matureAge;
-            },
-            maxDistance: botInstance.farmTask.scanRadius,
-            count: 10
-        });
+                if (Number.isFinite(age) && age < cropInfo.matureAge) immatureCrops.push(pos);
+            }
+        } else {
+            immatureCrops = bot.findBlocks({
+                matching: (block) => {
+                    if (block.name !== cropType) return false;
+                    const age = cropAge(block);
+                    return Number.isFinite(age) && age < cropInfo.matureAge;
+                },
+                maxDistance: botInstance.farmTask.scanRadius,
+                count: 10
+            });
+        }
 
         for (const pos of immatureCrops) {
             if (!botInstance.farmTask.active) break;
@@ -296,6 +358,7 @@ module.exports = (botInstance) => {
                 }
                 botInstance.farmTask.timer = null;
             }
+            try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
 
             const stats = botInstance.getFarmStats();
             if (stats) {
@@ -310,8 +373,16 @@ module.exports = (botInstance) => {
     };
 
     botInstance.scanFarmland = () => {
+        let farmlandIds = null;
+        try {
+            const mc = botInstance.getMcData?.();
+            if (mc?.blocksArray) {
+                const ids = mc.blocksArray.filter((b) => b.name.includes('farmland')).map((b) => b.id);
+                if (ids.length > 0) farmlandIds = ids;
+            }
+        } catch (_e) { /* 回退函数谓词 */ }
         const farmlandBlocks = bot.findBlocks({
-            matching: (block) => block.name.includes('farmland'),
+            matching: farmlandIds || ((block) => block.name.includes('farmland')),
             maxDistance: botInstance.farmTask.scanRadius,
             count: 512 // MODA-7：上限，避免近无界分配
         });

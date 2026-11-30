@@ -20,10 +20,11 @@ const ALLOWED_PREFIXES = [
 function isChatBlocked(msg) {
     if (!msg || typeof msg !== 'string') return true;
     if (msg.length > 256) return true;
-    // 注入防护(API-2)：换行/回车/控制字符可在一条 chat 里夹带第二行命令（如 "hello\n/op me"），一律拒绝。
+    // 注入防护(API-2)：换行/回车/控制字符（含 DEL 0x7F）可在一条 chat 里夹带第二行命令（如 "hello\n/op me"），一律拒绝。
     // 用 charCode 逐字符判断而非内嵌控制字符的正则，避免源码里出现裸控制字节。
     for (let i = 0; i < msg.length; i++) {
-        if (msg.charCodeAt(i) < 0x20) return true; // \n \r \t 及其它 C0 控制字符
+        const code = msg.charCodeAt(i);
+        if (code < 0x20 || code === 0x7f) return true; // \n \r \t / DEL 及其它 C0 控制字符
     }
     const lower = msg.toLowerCase().trim();
     if (lower.startsWith('/')) {
@@ -32,10 +33,12 @@ function isChatBlocked(msg) {
         // 注意：未知 / 命令仍默认放行——RPG 服大量自定义命令(/job /skill 等)需可用；这里只拦已知危险命令，
         // 不做白名单(default-deny)以免误伤通用场景；危险面靠黑名单 + 去命名空间 + 去注入覆盖。
         // 前缀字符集含 - 和 .（Bukkit 插件 fallback 前缀如 /multiverse-core:tp），漏掉即被绕过。
+        // 精确按命令词边界匹配（等于 c 或以 "c " 开头），避免 /ban 误杀 /bank、/op 误杀 /openmenu、/tp 误杀 /tpahere。
         const norm = lower.replace(/^\/[a-z0-9_.-]+:/, '/');
         return BLOCKED_COMMANDS.some((cmd) => {
             const c = cmd.trim();
-            return lower.startsWith(c) || norm.startsWith(c);
+            const withSpace = `${c} `;
+            return lower === c || lower.startsWith(withSpace) || norm === c || norm.startsWith(withSpace);
         });
     }
     return false;

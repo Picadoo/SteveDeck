@@ -62,7 +62,8 @@ module.exports = (botInstance) => {
 
     async function tick() {
         if (!task.active || !bot.entity) return;
-        if (botInstance.isBodyBusy?.()) return; // 用东西时让位一拍(auto_use)
+        // 用东西时让位一拍(auto_use)：必须重新排程，否则滚动状态机断链永久停摆
+        if (botInstance.isBodyBusy?.()) return schedule(500);
         switch (task.state) {
             case 'SCAN': return doScan();
             case 'APPROACH': return doApproach();
@@ -387,8 +388,8 @@ module.exports = (botInstance) => {
 
             // 保守 Movements：不开极限跑酷，更像玩家（best-effort，失败不影响）
             try {
-                // 统一「无破坏模式」策略（受保护服不挖不搭，避免寻路卡死）；再关掉极限跑酷
-                const m = botInstance.makeMovements();
+                // 使用 fresh=true 独立副本，避免原地修改污染 botInstance._cachedMovements 共享缓存
+                const m = botInstance.makeMovements(true);
                 m.allowParkour = false;
                 if (task.config.allowPlace) {
                     // 搭方块脱困（Baritone 式垫脚）：背包有这些方块时，pathfinder 可搭柱/搭桥——挖到坑底也上得来
@@ -401,7 +402,11 @@ module.exports = (botInstance) => {
             } catch (_e) {}
 
             botInstance.config.settings = botInstance.config.settings || {};
-            botInstance.config.settings.autoMine = { active: true, config: task.config };
+            botInstance.config.settings.autoMine = {
+                active: true,
+                config: task.config,
+                ...(task.area ? { area: task.area } : {}),
+            };
             if (typeof botInstance.saveConfig === 'function') botInstance.saveConfig();
             const areaText = task.area
                 ? `(${task.area.x1},${task.area.y1},${task.area.z1})~(${task.area.x2},${task.area.y2},${task.area.z2})`

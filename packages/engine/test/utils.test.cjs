@@ -20,12 +20,22 @@ test('chatSafety：危险命令拦截、白名单放行、未知命令默认放�
   assert.equal(isChatBlocked('大家好'), false, '普通聊天放行');
 });
 
-test('chatSafety：绕过手段——命名空间前缀、换行注入、超长', () => {
+test('chatSafety：绕过手段——命名空间前缀、换行/DEL 注入、超长；且不误杀合法相似前缀命令', () => {
   assert.equal(isChatBlocked('/minecraft:gamemode creative'), true, '去命名空间后仍命中黑名单');
+  assert.equal(isChatBlocked('/op'), true, '无参数危险命令仍拦截');
+  assert.equal(isChatBlocked('/minecraft:op'), true, '无参数带命名空间危险命令仍拦截');
   assert.equal(isChatBlocked('hello\n/op me'), true, '换行夹带第二条命令一律拒绝');
+  assert.equal(isChatBlocked('hello\x7fworld'), true, 'DEL 控制字符拒绝');
   assert.equal(isChatBlocked('a'.repeat(300)), true, '超长消息拒绝');
   assert.equal(isChatBlocked(''), true);
   assert.equal(isChatBlocked(null), true);
+  // 合法 RPG 常用指令不得被 /ban、/op、/tp、/give、/kill 误杀
+  assert.equal(isChatBlocked('/bank'), false, '/bank 不得被 /ban 误杀');
+  assert.equal(isChatBlocked('/bank deposit 100'), false);
+  assert.equal(isChatBlocked('/openmenu'), false, '/openmenu 不得被 /op 误杀');
+  assert.equal(isChatBlocked('/tpahere Steve'), false, '/tpahere 不得被 /tp 误杀');
+  assert.equal(isChatBlocked('/giveaway join'), false, '/giveaway 不得被 /give 误杀');
+  assert.equal(isChatBlocked('/kills'), false, '/kills 不得被 /kill 误杀');
 });
 
 // ===== reconnectPolicy =====

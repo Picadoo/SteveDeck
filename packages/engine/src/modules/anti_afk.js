@@ -4,14 +4,20 @@
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
     let timer = null;
+    let jumpTimer = null;
     let stopped = false;
 
     const act = () => {
         try {
-            if (!bot?.entity) return;
+            if (stopped || !bot?.entity) return;
             if (Math.random() < 0.5) {
                 bot.setControlState('jump', true);
-                setTimeout(() => { try { bot.setControlState('jump', false); } catch (_e) { /* ignore */ } }, 300);
+                if (jumpTimer) clearTimeout(jumpTimer);
+                jumpTimer = setTimeout(() => {
+                    jumpTimer = null;
+                    if (stopped) return;
+                    try { bot.setControlState('jump', false); } catch (_e) { /* ignore */ }
+                }, 300);
             } else {
                 const yaw = (bot.entity.yaw || 0) + (Math.random() - 0.5) * 1.2;
                 bot.look(yaw, bot.entity.pitch || 0, false).catch(() => {});
@@ -30,5 +36,6 @@ module.exports = (botInstance) => {
     botInstance.cleanupHooks.push(() => {
         stopped = true;
         if (timer) { clearTimeout(timer); timer = null; }
+        if (jumpTimer) { clearTimeout(jumpTimer); jumpTimer = null; }
     });
 };

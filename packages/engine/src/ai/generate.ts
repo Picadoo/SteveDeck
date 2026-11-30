@@ -14,18 +14,29 @@ export interface AiConfig {
   apiKey: string;
 }
 
-const FILE = dataPath("ai-config.json");
+const configFile = () => dataPath("ai-config.json");
 const DEFAULTS: Omit<AiConfig, "apiKey"> = {
   baseUrl: "https://api.deepseek.com",
   model: "deepseek-chat",
 };
 
+function sanitizeBaseUrl(raw: string): string {
+  const s = raw.trim();
+  if (!/^https?:\/\//i.test(s)) return DEFAULTS.baseUrl;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return DEFAULTS.baseUrl;
+  }
+  return s.slice(0, 300);
+}
+
 export function loadAiConfig(): AiConfig {
+  const file = configFile();
   try {
-    if (fs.existsSync(FILE)) {
-      const v = JSON.parse(fs.readFileSync(FILE, "utf8"));
+    if (fs.existsSync(file)) {
+      const v = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
       return {
-        baseUrl: String(v.baseUrl || DEFAULTS.baseUrl),
+        baseUrl: sanitizeBaseUrl(String(v.baseUrl || DEFAULTS.baseUrl)),
         model: String(v.model || DEFAULTS.model),
         apiKey: String(v.apiKey || ""),
       };
@@ -39,15 +50,16 @@ export function loadAiConfig(): AiConfig {
 export function saveAiConfig(patch: Partial<AiConfig>): AiConfig {
   const cur = loadAiConfig();
   const next: AiConfig = {
-    baseUrl: (patch.baseUrl ?? cur.baseUrl).trim() || DEFAULTS.baseUrl,
+    baseUrl: sanitizeBaseUrl(patch.baseUrl ?? cur.baseUrl),
     model: (patch.model ?? cur.model).trim() || DEFAULTS.model,
     // apiKey 传空串 = 不修改；传 "-" = 清除
     apiKey: patch.apiKey === "-" ? "" : patch.apiKey ? patch.apiKey.trim() : cur.apiKey,
   };
   // apiKey 明文落盘：0o600 收权限（Linux/Docker 下默认 644 全局可读）+ 原子写防写坏丢 Key
-  const tmp = `${FILE}.tmp`;
+  const file = configFile();
+  const tmp = `${file}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, FILE);
+  fs.renameSync(tmp, file);
   return next;
 }
 
@@ -329,9 +341,13 @@ export async function runAgent(
     }
     emit({ round, maxRounds, phase: "run", message: `运行脚本「${currentScript.name}」…`, script: currentScript });
 
-    // 3. 保存并运行脚本
+    // 3. 保存并运行脚本（先停旧脚本并短等旧脚本退出运行槽，避免 startScript 因旧槽未释放被拒）
     try {
       if (inst.stopScript) inst.stopScript();
+      const stopDeadline = Date.now() + 2000;
+      while (inst._runningScript && Date.now() < stopDeadline && !shouldStop()) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
       if (inst.saveScript) inst.saveScript(currentScript, true);
       if (inst.startScript) inst.startScript(currentScript.name);
     } catch (e: any) {

@@ -18,7 +18,10 @@ module.exports = (inst) => {
     for (const [name, data] of Object.entries(bot.registry?.particlesByName || {})) {
         if (data && Number.isInteger(data.id)) particleNames[data.id] = name;
     }
-    const write = () => {
+    let dirty = true;
+    const write = (force = false) => {
+        if (!force && !dirty) return;
+        dirty = false;
         try {
             fs.writeFileSync(file, JSON.stringify({
                 username: inst.config.username, startedAt, updatedAt: Date.now(), counts, channels,
@@ -29,18 +32,20 @@ module.exports = (inst) => {
     const onParticle = (p) => {
         const id = Number(p.particleId);
         counts[id] = (counts[id] || 0) + 1;
+        dirty = true;
         if (![p.x, p.y, p.z].every(Number.isFinite)) return;
         const self = bot.entity?.position;
         if (self && Math.hypot(p.x - self.x, p.y - self.y, p.z - self.z) > 32) return;
         samples.push({ at: Date.now(), id, name: particleNames[id] || `particle_${id}`, x: p.x, y: p.y, z: p.z, offsetX: p.offsetX, offsetY: p.offsetY, offsetZ: p.offsetZ, count: p.particles, data: p.particleData });
         if (samples.length > 200) samples.shift();
     };
-    const onPayload = (p) => { const channel = String(p.channel || ''); channels[channel] = (channels[channel] || 0) + 1; };
+    const onPayload = (p) => { const channel = String(p.channel || ''); channels[channel] = (channels[channel] || 0) + 1; dirty = true; };
     const onMessage = (text) => {
         const plain = String(text || '').replace(/§./g, '');
         if (!/火花|特效|鱼窝|水花|钓鱼|鱼钩|咬钩/.test(plain)) return;
         hints.push({ at: Date.now(), text: plain.slice(0, 300) });
         if (hints.length > 20) hints.shift();
+        dirty = true;
     };
     bot._client.on('world_particles', onParticle);
     bot._client.on('custom_payload', onPayload);
@@ -61,13 +66,14 @@ module.exports = (inst) => {
             try { detail = pick(p) || {}; } catch (_) { /* ignore malformed packet */ }
             eventSamples.push({ at: Date.now(), name, ...detail });
             if (eventSamples.length > 100) eventSamples.shift();
+            dirty = true;
         };
         bot._client.on(name, fn);
         return [name, fn];
     });
     bot.on('messagestr', onMessage);
-    const timer = setInterval(write, 1000);
-    write();
+    const timer = setInterval(() => write(false), 1000);
+    write(true);
     inst.getParticleObservation = () => ({ username: inst.config.username, counts: { ...counts }, channels: { ...channels }, events: { ...events }, hints: hints.slice(-20), samples: samples.slice(-30), eventSamples: eventSamples.slice(-30), file });
     inst.cleanupHooks.push(() => {
         clearInterval(timer);
@@ -75,7 +81,7 @@ module.exports = (inst) => {
         bot._client.removeListener('custom_payload', onPayload);
         for (const [name, fn] of extraListeners) bot._client.removeListener(name, fn);
         bot.removeListener('messagestr', onMessage);
-        write();
+        write(true);
         delete inst.getParticleObservation;
     });
 };

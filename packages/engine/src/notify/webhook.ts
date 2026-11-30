@@ -94,7 +94,12 @@ export function saveNotifyConfig(patch: Partial<NotifyConfig>): NotifyConfig {
 
 /** 入盘/入内存前收口：字段类型、预设白名单、URL 协议、冷却范围。 */
 function sanitize(obj: any): NotifyConfig {
-  const url = typeof obj?.url === "string" ? obj.url.trim() : "";
+  const rawUrl = typeof obj?.url === "string" ? obj.url.trim() : "";
+  const hasCtrl = [...rawUrl].some((ch) => {
+    const c = ch.charCodeAt(0);
+    return c < 0x20 || c === 0x7f;
+  });
+  const url = hasCtrl ? "" : rawUrl;
   // cooldownSec=0 是合法值（关闭冷却，publishBotEvent 按 >0 判断）——不能用 || 吞成默认 60；
   // 只有 null/undefined/非数值才回落默认。
   const rawCd = Number(obj?.cooldownSec);
@@ -213,6 +218,8 @@ export async function sendNotification(
   try {
     const { url, init } = buildRequest(cfg.preset, cfg.url, evt);
     const res = await fetch(url, { ...init, signal: AbortSignal.timeout(8000) });
+    // 主动释放响应体流，避免 Node undici 连接池长期占用底层 socket
+    await res.body?.cancel().catch(() => {});
     if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
     return { ok: true };
   } catch (e: any) {

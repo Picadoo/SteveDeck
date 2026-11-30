@@ -167,10 +167,14 @@ module.exports = (botInstance) => {
   // 拒绝交易后的服务器重同步必须覆盖 selectedItem，否则下一次放下会用旧的光标堆栈预测。
   const onCursorSlot = (packet) => {
     if (packet.windowId !== -1 || packet.slot !== -1) return;
-    const selected = decodeItem(packet.item);
-    bot.inventory.selectedItem = selected;
-    if (bot.currentWindow) bot.currentWindow.selectedItem = selected;
-    scheduleUpdate();
+    try {
+      const selected = decodeItem(packet.item);
+      bot.inventory.selectedItem = selected;
+      if (bot.currentWindow) bot.currentWindow.selectedItem = selected;
+      scheduleUpdate();
+    } catch {
+      /* 畸形 NBT 忽略，避免抛崩 client 事件流 */
+    }
   };
   bot._client.on("set_slot", onCursorSlot);
 
@@ -302,14 +306,24 @@ module.exports = (botInstance) => {
     }
     // openContainer 无内置超时（mineflayer 裸 await windowOpen 事件）：寻路失败后 bot 可能离容器
     // 几十格，右键包被服务器忽略，windowOpen 永不触发 → promise 永不落定，deposit 动作/前端请求
-    // 以及脚本运行槽全部永久挂死。用 race 兜一个 12 秒上限。
-    const win = await Promise.race([
-      bot.openContainer(block),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error("打开容器超时（12 秒）——可能距离过远或该方块不可交互")), 12000),
-      ),
-    ]);
-    return serialize(win);
+    // 以及脚本运行槽全部永久挂死。用 race 兜一个 12 秒上限，同时清理定时器并接住败者 rejection。
+    const openPromise = bot.openContainer(block);
+    openPromise.catch(() => {});
+    let openTimer = null;
+    try {
+      const win = await Promise.race([
+        openPromise,
+        new Promise((_, reject) => {
+          openTimer = setTimeout(
+            () => reject(new Error("打开容器超时（12 秒）——可能距离过远或该方块不可交互")),
+            12000,
+          );
+        }),
+      ]);
+      return serialize(win);
+    } finally {
+      if (openTimer) clearTimeout(openTimer);
+    }
   };
 
   // —— 自动刷新 —— 服务端原地更新槽位（菜单翻页/按钮切换，不重开窗口）时，前端跟着刷新。

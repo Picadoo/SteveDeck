@@ -36,57 +36,46 @@ module.exports.mixin = {
     },
 
     /**
-     * 核心修复：必须将 combatConfig 完整推送到前端，否则 UI 无法渲染配置界面
-     * 增加 ownerId 用于前端过滤
+     * 定期检查 bot 状态变化并触发广播；botManager.translate() 负责从 inst 实时构建 BotSummary，
+     * 因此此处不再构造丢弃式的大 payload 对象，仅计算紧凑标量签名并在变化或 30s 保活时发极简通知。
      */
     updateStatus() {
         if (!this.bot?.entity) return;
         const pos = this.bot.entity.position;
         // 持续记录存活时的最后坐标：死亡时 entity 可能已失效，用它当「死亡点」（死亡返回 / 脚本 {deathX/Y/Z}）
         this._lastAlivePos = { x: pos.x, y: pos.y, z: pos.z };
-        const modules = {
-            combat: this.combatConfig.enabled,
-            combatConfig: this.combatConfig,
-            fishing: this.fishingActive,
-            reconnectDelay: this.config.settings?.reconnectDelay || 5,
-            schedules: this.config.settings?.schedules || []
-        };
         // 网络延迟（tablist ping，毫秒）；取不到为 null
         const ping = typeof this.bot.player?.ping === 'number' ? this.bot.player.ping : null;
-        // 变化检测：坐标取整+生命+延迟(25ms 桶)+模块/存档作签名。静止挂机(钓鱼/待命)时避免每 2s 空推；
-        // 无变化时也最多 30s 保活推一次，不影响前端在线显示。
+        // 变化检测：坐标取整+生命+饥饿+等级+延迟(25ms 桶)+全模块激活态+地点数作签名。
+        // 静止挂机时避免每 2s 空推；无变化时最多 30s 保活推一次，不影响前端在线显示。
         const pingBucket = ping == null ? 'x' : Math.round(ping / 25);
-        // CORE-8：签名只取少量标量，不再每 2s 对完整 modules(含 combatConfig/schedules) 做 JSON.stringify。
-        //  · combatConfig 各关键标量直接拼接（5 个布尔/数字，配置变化时签名随之变化）；
-        //  · schedules 只在「数组引用变化」时重算指纹（编辑定时会经 updateBot 换成新数组，引用即变），
-        //    平时挂机直接复用缓存，避免每拍序列化整张定时表。
         const cc = this.combatConfig;
         const ccSig = `${cc.enabled ? 1 : 0}/${cc.range}/${cc.maxTargets}/${cc.antiKb ? 1 : 0}/${cc.attackPlayers ? 1 : 0}/${cc.attackMobs ? 1 : 0}`;
-        // 定时表很小（几条 {time,command}），直接序列化即可——之前用「数组引用变化」判断会漏掉
-        // scheduler:add/remove 的原地 push/splice（引用不变→状态不刷新），故改为每次 stringify（微秒级、必定正确）。
-        const schedules = this.config.settings?.schedules || [];
-        const schedulesSig = schedules.length ? JSON.stringify(schedules) : '0';
-        const modSig = `${ccSig}|${this.fishingActive ? 1 : 0}|${this.config.settings?.reconnectDelay || 5}|${schedulesSig}`;
-        const sig = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}|${this.bot.health}|${this.bot.food}|${this.bot.experience?.level || 0}|${pingBucket}|${this.savedLocations.length}|${modSig}`;
+        const modBits =
+            (this.fishingActive ? 1 : 0) |
+            (this.autoMineTask?.active ? 2 : 0) |
+            (this.farmTask?.active ? 4 : 0) |
+            (this.mobHunterTask?.active ? 8 : 0) |
+            (this.followTask?.active ? 16 : 0) |
+            (this.trashCleanerTask?.active ? 32 : 0) |
+            (this.autoChatTask?.active ? 64 : 0) |
+            (this.playerWatchTask?.active ? 128 : 0);
+        const scriptName = this._runningScript?.name || (this._customJs ? `JS:${this._customJs.name}` : '');
+        const schedules = this.config.settings?.schedules;
+        const schedulesLen = Array.isArray(schedules) ? schedules.length : 0;
+        const modSig = `${ccSig}|${modBits}|${scriptName}|${this.config.settings?.reconnectDelay || 5}|${schedulesLen}`;
+        const sig = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}|${Math.round(this.bot.health)}|${Math.round(this.bot.food)}|${this.bot.experience?.level || 0}|${pingBucket}|${this.savedLocations.length}|${modSig}`;
         const now = Date.now();
         if (sig === this._lastStatusSig && now - this._lastStatusEmitAt < 30000) return;
         this._lastStatusSig = sig;
         this._lastStatusEmitAt = now;
-        // 无人观看：签名照常推进（_lastAlivePos 等内部状态已更新），但省掉 构建摘要+广播。
+        // 无人观看：签名照常推进（_lastAlivePos 等内部状态已更新），但省掉构建摘要+广播。
         // 新前端连上时 handlers.ts 的 BOTS_SNAPSHOT 提供全量首帧，无回归面。
         if (!this.hasWatchers()) return;
         this.io.to(this._room).to('admin').emit('status', {
             user: this.config.username,
-            host: this.config.host,
             ownerId: this.config.ownerId,
             online: true,
-            pos,
-            health: this.bot.health,
-            food: this.bot.food,
-            level: this.bot.experience?.level || 0,
-            ping,
-            savedLocations: this.savedLocations,
-            modules
         });
     },
 };

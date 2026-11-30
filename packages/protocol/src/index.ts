@@ -121,6 +121,10 @@ export interface BotSettings {
   autoMine?: { active: boolean; config?: Record<string, unknown> };
   autoFarm?: Record<string, unknown>;
   mobHunter?: { active: boolean; config?: Record<string, unknown> };
+  follow?: { active: boolean; config?: Record<string, unknown> };
+  trash_cleaner?: { active: boolean; items?: string[] };
+  autoChat?: { active: boolean; config?: Record<string, unknown> };
+  playerWatch?: { active: boolean; config?: Record<string, unknown> };
   schedules?: Schedule[];
   savedLocations?: SavedLocation[];
   activeScript?: string | null;

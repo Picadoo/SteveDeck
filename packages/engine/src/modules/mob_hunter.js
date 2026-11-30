@@ -7,10 +7,10 @@ module.exports = (botInstance) => {
     // 缓存 mcData，兼容 1.12.2（无 bot.registry）和 1.13+
     const getMcData = () => botInstance.getMcData(); // 复用实例级单例缓存
 
-    // 创建 Movements：优先用实例统一的「无破坏模式」策略（受保护服不挖不搭，避免追怪寻路卡死）
+    // 创建 Movements：使用 fresh=true 独立实例，避免覆写 canDig/canPlace 污染 botInstance._cachedMovements 共享缓存
     const createMovements = () => {
         try {
-            if (typeof botInstance.makeMovements === 'function') return botInstance.makeMovements();
+            if (typeof botInstance.makeMovements === 'function') return botInstance.makeMovements(true);
         } catch (_e) { /* 回退到默认构造 */ }
         try {
             return new Movements(bot, bot.registry || getMcData());

@@ -48,12 +48,16 @@ export default function BotPanel() {
   const [sbLines, setSbLines] = useState<string[]>([]);
   const [busy, setBusy] = useState<null | "reconnect" | "stop">(null);
 
-  // 顶栏指标配置按 host 加载；钉了计分板指标（或正在配置）时轮询计分板取实时数字
+  // 顶栏指标配置按 host 加载；切换机器人立即清空旧计分板，防短暂串显上一个 bot 的金币/数字
   const host = bot?.host;
+  const botId = bot?.id;
   useEffect(() => {
     if (host) setMetricsCfg(loadCfg(host));
   }, [host]);
-  // 计分板轮询：钉了指标或正在配置时才拉；页面后台自动暂停（见 usePoll）
+  useEffect(() => {
+    setSbLines([]);
+  }, [botId]);
+  // 计分板轮询：钉了指标或正在配置时才拉；内容未变时复用旧数组引用，避免整棵 BotPanel 每 3s 空重渲染
   usePoll(
     async (alive) => {
       const id = bot?.id;
@@ -62,7 +66,9 @@ export default function BotPanel() {
       if (!alive() || !r.ok || !r.data) return;
       const sb = r.data as { items?: { raw?: string; name?: string }[]; sidebar?: { raw?: string; name?: string }[] };
       const lines = (sb.items || sb.sidebar || []).map((it) => it.raw || it.name || "").filter(Boolean);
-      setSbLines(lines);
+      setSbLines((prev) =>
+        prev.length === lines.length && prev.every((v, i) => v === lines[i]) ? prev : lines,
+      );
     },
     3000,
     {

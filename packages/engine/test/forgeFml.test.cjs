@@ -88,3 +88,20 @@ test('parseForgePing: 原版 / VANILLA 代理 / 1.13+ forgeData 不误切 FML1',
   // 空/非法输入
   assert.deepEqual(fml.parseForgePing(null), { isForge: false, fmlVersion: 0, mods: [] });
 });
+
+test('parseModList: 畸形/截断/超大数量封包安全抛错不卡死', () => {
+  assert.throws(() => fml.parseModList(Buffer.from([0x02])), /truncated/);
+  // 无限续位 varint（连续 0x80）
+  assert.throws(() => fml.parseModList(Buffer.from([0x02, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80])), /varint too big/);
+  // 超大 mod 数量（cnt = 10000 > 4096）
+  assert.throws(() => fml.parseModList(Buffer.concat([Buffer.from([0x02]), fml.vInt(10000)])), /too large/);
+  // 字符串长度越界
+  assert.throws(() => fml.parseModList(Buffer.from([0x02, 0x01, 0x10, 0x61, 0x62])), /truncated modid/);
+});
+
+test('detectPingVersion: 从 SLP 响应精准识别受支持的 MC 版本以省去二次 ping', () => {
+  assert.equal(fml.detectPingVersion({ version: { name: '1.12.2', protocol: 340 } }), '1.12.2');
+  assert.equal(fml.detectPingVersion({ version: { name: 'Paper 1.20.4', protocol: 765 } }), '1.20.4');
+  assert.equal(fml.detectPingVersion({ version: { name: 'Unknown', protocol: 999999 } }), undefined);
+  assert.equal(fml.detectPingVersion(null), undefined);
+});

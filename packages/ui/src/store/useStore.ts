@@ -295,6 +295,7 @@ export const useStore = create<AppState>((set, get) => ({
     }),
   resetSession: () =>
     set({
+      bots: [],
       logs: {},
       inventory: {},
       windows: {},

@@ -142,7 +142,12 @@ object AppConfig {
                 raf.seek(start)
                 val buf = ByteArray((len - start).toInt())
                 raf.readFully(buf)
-                String(buf, Charsets.UTF_8).ifBlank { "（日志为空）" }
+                var text = String(buf, Charsets.UTF_8)
+                if (start > 0) {
+                    val nl = text.indexOf('\n')
+                    if (nl in 0 until text.length - 1) text = text.substring(nl + 1)
+                }
+                text.ifBlank { "（日志为空）" }
             }
         } catch (t: Throwable) {
             "读取日志失败: ${t.message}"

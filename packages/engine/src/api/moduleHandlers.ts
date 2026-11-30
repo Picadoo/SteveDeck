@@ -6,11 +6,15 @@ import type { BotInstance } from "../types/botInstance";
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { isChatBlocked } = require("../utils/chatSafety"); // 命令安全过滤(API-1)：存储前即时拦截
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function persistSettings(id: string, mutate: (s: BotSettings) => void): void {
-  const cfg = botManager.getConfigs().find((c) => c.id === id);
+  const cfg = botManager.getConfig(id);
   if (cfg) {
     cfg.settings = cfg.settings || {};
     mutate(cfg.settings);
+    const live = botManager.getInstance(id);
+    if (live?.config) live.config.settings = cfg.settings;
     botManager.save();
   }
 }
@@ -61,7 +65,15 @@ export function registerModuleHandlers(_io: IOServer, socket: Socket): void {
             break;
           case "automine":
             inst.toggleAutoMine?.(active, config || {});
-            persistSettings(id, (s) => (s.autoMine = { active, config: inst.autoMineTask?.config || config || {} }));
+            persistSettings(id, (s) => {
+              const prevArea = (s.autoMine as any)?.area;
+              const area = inst.autoMineTask?.area ?? prevArea;
+              s.autoMine = {
+                active,
+                config: inst.autoMineTask?.config || config || {},
+                ...(area ? { area } : {}),
+              } as any;
+            });
             break;
           case "auto_farm":
             inst.toggleAutoFarm?.(active, config || {});
@@ -133,13 +145,17 @@ export function registerModuleHandlers(_io: IOServer, socket: Socket): void {
           inst.combatConfig = sanitizeCombatConfig(inst.combatConfig, config);
           persistSettings(id, (s) => (s.combatConfig = inst.combatConfig));
         } else if (module === "auto_farm") {
+          if (!config || typeof config !== "object" || Array.isArray(config)) return ack?.(fail("配置格式无效"));
           persistSettings(id, (s) => (s.autoFarm = { ...(s.autoFarm as object), ...config }));
         } else if (module === "mob_hunter") {
+          if (!config || typeof config !== "object" || Array.isArray(config)) return ack?.(fail("配置格式无效"));
           persistSettings(id, (s) => (s.mobHunter = { active: !!inst.mobHunterTask?.active, config }));
         } else if (module === "automine") {
+          if (!config || typeof config !== "object" || Array.isArray(config)) return ack?.(fail("配置格式无效"));
           persistSettings(id, (s) => (s.autoMine = { active: !!inst.autoMineTask?.active, config }));
         } else if (module === "auto_use") {
-          if (config && Array.isArray(config.rules) && inst.autoUseTask) inst.autoUseTask.rules = config.rules;
+          if (!config || typeof config !== "object" || Array.isArray(config)) return ack?.(fail("配置格式无效"));
+          if (Array.isArray(config.rules) && inst.autoUseTask) inst.autoUseTask.rules = config.rules;
           persistSettings(
             id,
             (s) => ((s as any).autoUse = { active: !!inst.autoUseTask?.active, rules: inst.autoUseTask?.rules || [] }),
@@ -196,6 +212,7 @@ function dispatchAction(
     case "window:get":
       return ok(inst.getWindow?.() ?? null);
     case "window:click":
+      if (typeof inst.clickWindowSlot !== "function") return fail("机器人离线或当前模式不支持容器操作");
       // 录制：按点中槽位的物品名录成 find_and_click_slot（趁界面还开着、槽位有物品）
       inst.recorder?.note?.("window_click", { slot: Number(args.slot), button: Number(args.button ?? 0) });
       return inst
@@ -207,12 +224,14 @@ function dispatchAction(
       inst.recorder?.note?.("window_close", {});
       return ok({ closed: inst.closeGui?.() ?? false });
     case "window:openAt":
+      if (typeof inst.openContainerAt !== "function") return fail("机器人离线或当前模式不支持容器操作");
       return inst
         .openContainerAt(Number(args.x), Number(args.y), Number(args.z))
         .then((w: any) => ok(w))
         .catch((e: any) => fail(String(e?.message ?? e)));
     // 主动探查：用背包物品开菜单→抓内容→关闭（玩家一键看清菜单里有什么）
     case "window:explore":
+      if (typeof inst.exploreMenuItem !== "function") return fail("机器人离线或当前模式不支持菜单探查");
       return inst
         .exploreMenuItem(String(args.item || ""), {
           clickPath: Array.isArray(args.clickPath) ? args.clickPath : undefined,
@@ -232,35 +251,44 @@ function dispatchAction(
           updatedAt: s.updatedAt || s.createdAt || null,
         })),
       );
-    case "js:get":
-      return ok(botManager.loadCustomScripts()[String(args.name)] ?? null);
+    case "js:get": {
+      const name = String(args.name || "");
+      const lib = botManager.loadCustomScripts();
+      return ok(name && !FORBIDDEN_KEYS.has(name) && Object.hasOwn(lib, name) ? lib[name] : null);
+    }
     case "js:save": {
       const name = String(args.name || "").trim();
-      if (!name) return fail("脚本名不能为空");
+      if (!name || name.length > 80 || FORBIDDEN_KEYS.has(name)) return fail("脚本名无效或过长");
       const lib = botManager.loadCustomScripts();
       const now = Date.now();
+      const prev = Object.hasOwn(lib, name) ? lib[name] : undefined;
       lib[name] = {
         name,
         code: String(args.code || ""),
-        pinned: !!lib[name]?.pinned,
-        createdAt: lib[name]?.createdAt || now,
+        pinned: !!prev?.pinned,
+        createdAt: prev?.createdAt || now,
         updatedAt: now,
       };
       botManager.saveCustomScripts(lib);
       return ok();
     }
     case "js:pin": {
+      const name = String(args.name || "");
       const lib = botManager.loadCustomScripts();
-      const s = lib[String(args.name)];
+      const s = name && !FORBIDDEN_KEYS.has(name) && Object.hasOwn(lib, name) ? lib[name] : null;
       if (!s) return fail("脚本不存在");
       s.pinned = !!args.pinned;
       botManager.saveCustomScripts(lib);
       return ok();
     }
     case "js:delete": {
+      const name = String(args.name || "");
+      if (!name || FORBIDDEN_KEYS.has(name)) return fail("脚本名非法");
       const lib = botManager.loadCustomScripts();
-      delete lib[String(args.name)];
-      botManager.saveCustomScripts(lib);
+      if (Object.hasOwn(lib, name)) {
+        delete lib[name];
+        botManager.saveCustomScripts(lib);
+      }
       return ok();
     }
     case "js:run": {
@@ -268,10 +296,10 @@ function dispatchAction(
       // 而移动端是带令牌的局域网配对——默认开放≈持令牌即可 RCE。需显式 ENGINE_ALLOW_JS=1 开启。
       if (process.env.ENGINE_ALLOW_JS !== "1")
         return fail("引擎已禁用自定义 JS（有主机代码执行风险）。需在引擎 .env 设 ENGINE_ALLOW_JS=1 开启");
-      const code =
-        args.code != null
-          ? String(args.code)
-          : String(botManager.loadCustomScripts()[String(args.name)]?.code || "");
+      const runName = String(args.name || "");
+      const lib = botManager.loadCustomScripts();
+      const saved = runName && !FORBIDDEN_KEYS.has(runName) && Object.hasOwn(lib, runName) ? lib[runName] : null;
+      const code = args.code != null ? String(args.code) : String(saved?.code || "");
       if (!code.trim()) return fail("脚本为空");
       if (!inst.runCustomJs) return fail("机器人需在线才能运行");
       const r = inst.runCustomJs(String(args.name || "临时脚本"), code);
@@ -527,7 +555,11 @@ function dispatchAction(
               .then(() => ok()).catch((e: any) => fail(String(e?.message ?? e)));
           }
           b.activateItem?.(); // 右键使用手持物
-          setTimeout(() => { try { b.deactivateItem?.(); } catch { /* ignore */ } }, 120);
+          if (typeof inst.pushOneShot === "function") {
+            inst.pushOneShot(() => { try { if (inst.bot === b) b.deactivateItem?.(); } catch { /* ignore */ } }, 120);
+          } else {
+            setTimeout(() => { try { if (inst.bot === b) b.deactivateItem?.(); } catch { /* ignore */ } }, 120);
+          }
         } else if (act === "swap") {
           if (typeof b.swapHandItems === "function") b.swapHandItems().catch(() => {}); // F 换手
         } else if (act === "drop") {
@@ -598,24 +630,28 @@ function dispatchAction(
       inst.syncInventory?.(true);
       return ok();
     case "inventory:drop":
+      if (typeof inst.dropSlot !== "function") return fail("机器人离线或背包模块未就绪");
       inst.recorder?.note?.("drop", { slot: Number(args.slot) });
       return inst
         .dropSlot(Number(args.slot))
         .then(() => ok())
         .catch((e: any) => fail(String(e?.message ?? e)));
     case "inventory:equip":
+      if (typeof inst.equipSlot !== "function") return fail("机器人离线或背包模块未就绪");
       inst.recorder?.note?.("equip", { slot: Number(args.slot) });
       return inst
         .equipSlot(Number(args.slot))
         .then(() => ok())
         .catch((e: any) => fail(String(e?.message ?? e)));
     case "inventory:hold":
+      if (typeof inst.holdSlot !== "function") return fail("机器人离线或背包模块未就绪");
       inst.recorder?.note?.("equip", { slot: Number(args.slot) });
       return inst
         .holdSlot(Number(args.slot))
         .then(() => ok())
         .catch((e: any) => fail(String(e?.message ?? e)));
     case "inventory:use":
+      if (typeof inst.useSlot !== "function") return fail("机器人离线或背包模块未就绪");
       // 录制要趁物品还在原槽位：先记录再执行（useSlot 会把物品移到手上）
       inst.recorder?.note?.("use", { slot: Number(args.slot), sneak: !!args.sneak });
       return inst
@@ -623,51 +659,85 @@ function dispatchAction(
         .then(() => ok())
         .catch((e: any) => fail(String(e?.message ?? e)));
     case "inventory:offhand":
+      if (typeof inst.offhandSlot !== "function") return fail("机器人离线或背包模块未就绪");
       inst.recorder?.note?.("equip", { slot: Number(args.slot), dest: "off-hand" });
       return inst
         .offhandSlot(Number(args.slot))
         .then(() => ok())
         .catch((e: any) => fail(String(e?.message ?? e)));
     case "inventory:move":
+      if (typeof inst.moveSlot !== "function") return fail("机器人离线或背包模块未就绪");
       inst.recorder?.note?.("move", { from: Number(args.from), to: Number(args.to) });
       return inst
         .moveSlot(Number(args.from), Number(args.to))
         .then(() => ok())
         .catch((e: any) => fail(String(e?.message ?? e)));
     case "inventory:readBook":
+      if (typeof inst.readBookSlot !== "function") return fail("机器人离线或背包模块未就绪");
       try {
         return ok(inst.readBookSlot(Number(args.slot)));
       } catch (e: any) {
         return fail(String(e?.message ?? e));
       }
     case "inventory:writeBook":
+      if (typeof inst.writeBookSlot !== "function") return fail("机器人离线或背包模块未就绪");
       return inst
         .writeBookSlot(Number(args.slot), Array.isArray(args.pages) ? args.pages : [])
         .then(() => ok())
         .catch((e: any) => fail(String(e?.message ?? e)));
     case "scheduler:add": {
-      ensureSchedules(inst);
       const sched = args.schedule;
-      // API-9：形状校验——必须是普通对象，且总数有上限，避免垃圾对象入盘 / 无界增长
+      // API-9：形状与安全校验——验证时间/指令字段并过 chatSafety，避免垃圾或危险指令入盘
       if (!sched || typeof sched !== "object" || Array.isArray(sched)) return fail("定时任务格式无效");
-      if (inst.config.settings.schedules.length >= 50) return fail("定时任务数量已达上限(50)");
-      inst.config.settings.schedules.push(sched);
-      botManager.save();
-      return ok(inst.config.settings.schedules);
+      const time = typeof sched.time === "string" ? sched.time.trim() : "";
+      const rawCmd = sched.command ?? sched.cmd;
+      const command = typeof rawCmd === "string" ? rawCmd.trim() : "";
+      const scriptName = typeof sched.script === "string" ? sched.script.trim() : "";
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return fail("定时时间格式无效（需 00:00-23:59）");
+      if (!command && !scriptName) return fail("定时任务需指定指令或脚本");
+      if (command && isChatBlocked(command)) return fail("定时指令被安全策略拦截，未保存");
+      let nextList: any[] = [];
+      let overflow = false;
+      persistSettings(id, (s) => {
+        if (!Array.isArray(s.schedules)) s.schedules = [];
+        if (s.schedules.length >= 50) {
+          overflow = true;
+          return;
+        }
+        const entry: any = { time };
+        if (command) entry.command = command;
+        if (scriptName) entry.script = scriptName;
+        s.schedules.push(entry);
+        nextList = s.schedules;
+      });
+      if (overflow) return fail("定时任务数量已达上限(50)");
+      return ok(nextList);
     }
     case "scheduler:remove": {
-      ensureSchedules(inst);
       const idx = Number(args.index);
-      // API-9：索引边界——NaN/负数/越界会让 splice 静默删错条目或无效
-      if (!Number.isInteger(idx) || idx < 0 || idx >= inst.config.settings.schedules.length)
-        return fail("定时任务索引无效");
-      inst.config.settings.schedules.splice(idx, 1);
-      botManager.save();
-      return ok(inst.config.settings.schedules);
+      let nextList: any[] = [];
+      let invalid = false;
+      persistSettings(id, (s) => {
+        if (!Array.isArray(s.schedules)) s.schedules = [];
+        if (!Number.isInteger(idx) || idx < 0 || idx >= s.schedules.length) {
+          invalid = true;
+          return;
+        }
+        s.schedules.splice(idx, 1);
+        nextList = s.schedules;
+      });
+      if (invalid) return fail("定时任务索引无效");
+      return ok(nextList);
     }
-    case "scheduler:list":
-      ensureSchedules(inst);
-      return ok(inst.config.settings.schedules);
+    case "scheduler:list": {
+      const cfg = botManager.getConfig(id);
+      const list = Array.isArray(cfg?.settings?.schedules)
+        ? cfg.settings.schedules
+        : Array.isArray(inst.config?.settings?.schedules)
+          ? inst.config.settings.schedules
+          : [];
+      return ok(list);
+    }
     // ===== 录制：把玩家操作录成脚本步骤 =====
     case "recording:start":
       return ok(inst.recorder?.start?.() ?? { active: false, count: 0 });
@@ -687,11 +757,6 @@ function dispatchAction(
     default:
       return fail(`未知操作 ${module}:${action}`);
   }
-}
-
-function ensureSchedules(inst: BotInstance): void {
-  inst.config.settings = inst.config.settings || {};
-  if (!Array.isArray(inst.config.settings.schedules)) inst.config.settings.schedules = [];
 }
 
 function persistLocations(id: string, inst: BotInstance): void {

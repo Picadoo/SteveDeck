@@ -88,6 +88,7 @@ const SETTINGS_SANITIZERS: Record<string, (v: unknown) => unknown | undefined> =
   // —— 假人（氛围组）——
   lite: (v) => (typeof v === "boolean" ? v : undefined),
   registerCommand: (v) => (typeof v === "string" && v.length <= 256 ? v : undefined),
+  registered: (v) => (typeof v === "boolean" ? v : undefined),
   // —— 模块开关 / 配置 ——（对象/数组按引用并入，元素形状由各模块自身防御）
   combat: (v) => (typeof v === "boolean" ? v : undefined),
   combatConfig: (v) => (v && typeof v === "object" ? v : undefined),
@@ -101,6 +102,8 @@ const SETTINGS_SANITIZERS: Record<string, (v: unknown) => unknown | undefined> =
   follow: (v) => (v && typeof v === "object" ? v : undefined),
   trash_cleaner: (v) => (v && typeof v === "object" ? v : undefined),
   autoUse: (v) => (v && typeof v === "object" ? v : undefined),
+  autoChat: (v) => (v && typeof v === "object" ? v : undefined),
+  playerWatch: (v) => (v && typeof v === "object" ? v : undefined),
   // —— 定时 / 脚本 / 地点 / 监听 ——
   schedules: (v) => (Array.isArray(v) ? v : undefined),
   savedLocations: (v) => (Array.isArray(v) ? v : undefined),
@@ -379,29 +382,42 @@ class BotManager {
     };
   }
 
-  /** 合并导入：按 用户名@host 去重加 bot、按名字加脚本，不删现有（无损）。返回各类新增数。 */
+  /** 合并导入：按 用户名@host:port 去重加 bot、按名字加脚本，不删现有（无损）。返回各类新增数。 */
   importData(bundle: DataBundle): { bots: number; scripts: number; customScripts: number } {
     let bots = 0;
     // 导入上限：一次最多新增 200 只（批量假人场景够用）。此前无上限，一个恶意/损坏的
     // bundle 能一次触发上万个 createBot 把引擎打挂（scheduler/脚本步数都有上限，唯独这里漏了）
     const MAX_IMPORT_BOTS = 200;
+    const MAX_IMPORT_SCRIPTS = 500;
+    const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+    const toSpawn: BotConfig[] = [];
     if (Array.isArray(bundle.bots)) {
       for (const b of bundle.bots) {
         if (bots >= MAX_IMPORT_BOTS) {
           logger.warn(`[BotManager] 导入已达单次上限 ${MAX_IMPORT_BOTS} 只，其余忽略`);
           break;
         }
-        if (!b?.username || !b.host) continue;
-        if (this.configs.some((c) => c.username === b.username && c.host === b.host)) continue; // 已存在则跳过
-        if (validateBotInput(b)) continue; // 非法配置(端口/长度)跳过
+        const username = typeof b?.username === "string" ? b.username.trim() : "";
+        let host = typeof b?.host === "string" ? b.host.trim() : "";
+        if (!username || !host) continue;
+        let port = Number(b.port) || 25565;
+        const hp = host.match(/^([^:]+):(\d{1,5})$/);
+        if (hp) {
+          host = hp[1];
+          port = Number(hp[2]);
+        }
+        if (this.configs.some((c) => c.username === username && c.host === host && (c.port || 25565) === port)) {
+          continue; // 已存在则跳过（同域名不同端口允许分别挂机）
+        }
+        if (validateBotInput({ ...b, username, host, port })) continue; // 非法配置(端口/长度)跳过
         // 按白名单字段重建（与 addBot 同口径，API-7）：原样 spread 会把 bundle 里的任意顶层键
         // 和未消毒的 settings 整对象灌进引擎状态和 bots.json——导入是唯一旁路，损坏/恶意的
         // 备份文件可借此夹带任意键。settings 同样过 sanitizeSettingsPatch。
         const cfg: BotConfig = {
           id: randomUUID(), // 新 id，避免与现有冲突
-          username: String(b.username),
-          host: String(b.host),
-          port: Number(b.port) || 25565,
+          username,
+          host,
+          port,
           version: typeof b.version === "string" && b.version.trim() ? b.version.trim() : "auto",
           auth: b.auth === "microsoft" ? "microsoft" : "offline",
           loginPassword: typeof b.loginPassword === "string" ? b.loginPassword : undefined,
@@ -411,16 +427,34 @@ class BotManager {
         };
         this.configs.push(cfg);
         this.configById.set(cfg.id, cfg);
-        this.spawn(cfg);
+        if (cfg.settings?.autoStart !== false) toSpawn.push(cfg);
         bots++;
       }
       this.persist();
+      // 按 host 错峰登录（与 startAll 同策略），避免导入数十只假人瞬间打爆 CPU/触发服端防压测限流
+      const perHostCount: Record<string, number> = {};
+      for (const cfg of toSpawn) {
+        const hostKey = `${cfg.host}:${cfg.port || 25565}`;
+        const n = perHostCount[hostKey] ?? 0;
+        perHostCount[hostKey] = n + 1;
+        if (n === 0) {
+          this.spawn(cfg);
+        } else {
+          const timer = setTimeout(() => {
+            if (this.configById.has(cfg.id) && !this.bots.has(cfg.id)) this.spawn(cfg);
+          }, n * 1500);
+          timer.unref?.();
+        }
+      }
     }
     let scripts = 0;
-    if (bundle.scripts && typeof bundle.scripts === "object") {
+    if (bundle.scripts && typeof bundle.scripts === "object" && !Array.isArray(bundle.scripts)) {
       const lib = this.loadScripts();
       for (const [name, s] of Object.entries(bundle.scripts)) {
-        if (!(name in lib)) {
+        if (scripts >= MAX_IMPORT_SCRIPTS) break;
+        if (!name || name.length > 120 || FORBIDDEN_KEYS.has(name)) continue;
+        if (!s || typeof s !== "object") continue;
+        if (!Object.hasOwn(lib, name)) {
           lib[name] = s;
           scripts++;
         }
@@ -429,10 +463,13 @@ class BotManager {
       this.eachInstance((inst) => inst.preloadScripts?.(lib));
     }
     let customScripts = 0;
-    if (bundle.customScripts && typeof bundle.customScripts === "object") {
+    if (bundle.customScripts && typeof bundle.customScripts === "object" && !Array.isArray(bundle.customScripts)) {
       const lib = this.loadCustomScripts();
       for (const [name, s] of Object.entries(bundle.customScripts)) {
-        if (!(name in lib)) {
+        if (customScripts >= MAX_IMPORT_SCRIPTS) break;
+        if (!name || name.length > 120 || FORBIDDEN_KEYS.has(name)) continue;
+        if (!s || typeof s !== "object") continue;
+        if (!Object.hasOwn(lib, name)) {
           lib[name] = s;
           customScripts++;
         }
@@ -467,25 +504,32 @@ class BotManager {
   }
 
   addBot(input: BotConfigInput): BotConfig {
-    if (!input?.username || !input?.host) throw new Error("用户名和服务器地址必填");
-    const verr = validateBotInput(input); // API-6
+    const username = typeof input?.username === "string" ? input.username.trim() : "";
+    let host = typeof input?.host === "string" ? input.host.trim() : "";
+    if (!username || !host) throw new Error("用户名和服务器地址必填");
+    const verr = validateBotInput({ ...input, username, host }); // API-6
     if (verr) throw new Error(verr);
     // 地址里带端口（mc.example.com:30066）→ 自动拆分，端口以地址里的为准
-    let host = String(input.host).trim();
     let port = input.port;
     const hp = host.match(/^([^:]+):(\d{1,5})$/);
     if (hp) {
       host = hp[1];
       port = Number(hp[2]);
     }
-    const dup = this.configs.find((c) => c.username === input.username && c.host === host);
-    if (dup) throw new Error(`机器人 ${input.username}@${host} 已存在`);
+    const resolvedPort = port ?? 25565;
+    const dup = this.configs.find(
+      (c) => c.username === username && c.host === host && (c.port || 25565) === resolvedPort,
+    );
+    if (dup) {
+      const addr = resolvedPort === 25565 ? host : `${host}:${resolvedPort}`;
+      throw new Error(`机器人 ${username}@${addr} 已存在`);
+    }
 
     const cfg: BotConfig = {
       id: randomUUID(),
-      username: input.username,
+      username,
       host,
-      port: port ?? 25565,
+      port: resolvedPort,
       // 版本不填 = "auto"：连接前 ping 服务器自动识别（mineflayer 原生支持），不再瞎猜默认版本
       version: input.version?.trim() || "auto",
       auth: input.auth ?? "offline",
@@ -535,7 +579,8 @@ class BotManager {
         reconnect = true;
       }
     };
-    chg("username", patch.username as any);
+    const nextUsername = typeof patch.username === "string" ? patch.username.trim() : undefined;
+    if (patch.username !== undefined && !nextUsername) throw new Error("用户名不能为空");
     // 地址里带端口（mc.example.com:30066）→ 自动拆分（与 addBot 同规则）
     let pHost = typeof patch.host === "string" ? patch.host.trim() : patch.host;
     let pPort = patch.port;
@@ -545,7 +590,20 @@ class BotManager {
         pHost = hp[1];
         pPort = Number(hp[2]);
       }
+      if (!pHost) throw new Error("服务器地址不能为空");
     }
+    const targetUser = nextUsername ?? cfg.username;
+    const targetHost = typeof pHost === "string" ? pHost : cfg.host;
+    const targetPort = (typeof pPort === "number" ? pPort : cfg.port) || 25565;
+    if (
+      this.configs.some(
+        (c) => c.id !== id && c.username === targetUser && c.host === targetHost && (c.port || 25565) === targetPort,
+      )
+    ) {
+      const addr = targetPort === 25565 ? targetHost : `${targetHost}:${targetPort}`;
+      throw new Error(`机器人 ${targetUser}@${addr} 已存在`);
+    }
+    chg("username", nextUsername as any);
     chg("host", pHost as any);
     chg("port", pPort as any);
     // 版本清空 = 回到自动识别
@@ -569,12 +627,25 @@ class BotManager {
     // settings 合并：API-7——只按白名单挑出引擎已知键 + 基本类型校验后再覆盖，
     // 既保留模块配置/定时/地点等其它设置（避免整体替换抹掉），也挡任意客户端键灌进引擎状态/持久化。
     if (patch.settings && typeof patch.settings === "object") {
-      cfg.settings = { ...cfg.settings, ...sanitizeSettingsPatch(patch.settings) };
-      // 重连相关设置热生效：更新运行中实例，无需重建连接
+      const prevSettings = cfg.settings || {};
+      const cleaned = sanitizeSettingsPatch(patch.settings);
+      cfg.settings = { ...prevSettings, ...cleaned };
+      // 影响建连/插件集/视距的核心配置变更需要重建实例才能真正生效
+      if (
+        ("lite" in cleaned && !!cleaned.lite !== !!prevSettings.lite) ||
+        ("viewDistance" in cleaned && cleaned.viewDistance !== prevSettings.viewDistance) ||
+        ("forge" in cleaned && !!cleaned.forge !== !!prevSettings.forge)
+      ) {
+        reconnect = true;
+      }
+      // 重连/寻路策略相关设置热生效：更新运行中实例，无需重建连接
       const live: any = this.bots.get(id);
       if (live) {
         if (live.config) live.config.settings = cfg.settings;
         live.maxReconnectAttempts = cfg.settings.maxReconnectAttempts ?? 0;
+        if ("allowDig" in cleaned && !!cleaned.allowDig !== !!prevSettings.allowDig) {
+          live.applyMovements?.();
+        }
       }
     }
     this.persist();

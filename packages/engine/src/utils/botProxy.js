@@ -2,11 +2,26 @@
 const fs = require('fs');
 const { SocksClient } = require('socks');
 const { dataPath } = require('../config/paths');
+// 按文件路径 + mtimeMs 缓存 proxies.json，避免多 bot 集中建连/重连反复同步读盘解析
+let _proxyCache = { file: null, mtimeMs: -1, size: -1, map: null };
+
 function loadBotProxy(id) {
     const file = dataPath('proxies.json');
     if (!fs.existsSync(file)) return null;
-    const raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
-    const value = JSON.parse(raw)[id];
+    const stat = fs.statSync(file);
+    let map;
+    if (_proxyCache.file === file && _proxyCache.mtimeMs === stat.mtimeMs && _proxyCache.size === stat.size && _proxyCache.map) {
+        map = _proxyCache.map;
+    } else {
+        const raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('proxies.json 根结构无效，未使用直连替代');
+        }
+        map = parsed;
+        _proxyCache = { file, mtimeMs: stat.mtimeMs, size: stat.size, map };
+    }
+    const value = Object.hasOwn(map, id) ? map[id] : undefined;
     if (!value || value.enabled === false) return null;
     if (value.pending === true) throw new Error('此账号等待独立 SOCKS5 配置，禁止直连');
     if (value.type !== 'socks5' || typeof value.host !== 'string' || !value.host.trim()

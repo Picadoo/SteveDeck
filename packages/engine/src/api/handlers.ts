@@ -19,11 +19,13 @@ function broadcastSnapshot(io: IOServer): void {
 export function registerHandlers(io: IOServer, socket: Socket): void {
   socket.emit(ServerEvents.BOTS_SNAPSHOT, { bots: botManager.buildSnapshot() });
 
-  // 背包首帧快照：背包推送带变更检测（内容不变不广播），新连接的前端不补这一帧会一直空着。
-  // force=true 绕过去重；广播面向全部客户端，老客户端收到等同幂等刷新（仅连接时一次）。
+  // 背包首帧快照：跳过离线与 lite 假人（假人点进背包页时 UI 自身会按需 inventory:sync），
+  // 避免大批量假人场景下每次打开/刷新网页瞬间触发几十份 46 格 NBT 全量序列化广播风暴。
   for (const cfg of botManager.getConfigs()) {
+    if (cfg.settings?.lite) continue;
     try {
-      botManager.getInstance(cfg.id)?.syncInventory?.(true);
+      const inst = botManager.getInstance(cfg.id);
+      if (inst?.bot?.entity) inst.syncInventory?.(true);
     } catch { /* ignore */ }
   }
 

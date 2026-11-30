@@ -264,13 +264,20 @@ export default function Viewer({
       held.delete(st);
       cmd.control.set(bot.id, { [st]: false });
     };
+    const releaseAll = () => {
+      if (!held.size) return;
+      held.clear();
+      cmd.control.set(bot.id, { forward: false, back: false, left: false, right: false, jump: false, sprint: false });
+    };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
+    // 窗口失焦（Alt+Tab 或点进 iframe 抢走焦点）立刻松开全部按住键，防机器人卡键一直往前冲
+    window.addEventListener("blur", releaseAll);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
-      if (held.size)
-        cmd.control.set(bot.id, { forward: false, back: false, left: false, right: false, jump: false, sprint: false });
+      window.removeEventListener("blur", releaseAll);
+      releaseAll();
     };
   }, [started, walk, bot.id]);
 
@@ -279,12 +286,23 @@ export default function Viewer({
   // 镜头平移、S 朝镜头后退。不操控时不转身（可自由转镜头看四周，史蒂夫不动）。
   const walkRef = useRef(walk);
   walkRef.current = walk;
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   useEffect(() => {
     if (!started) return;
+    let lastYaw = NaN;
+    let lastSentAt = 0;
     const onMsg = (e: MessageEvent) => {
+      if (iframeRef.current && e.source !== iframeRef.current.contentWindow) return;
       const d = e.data;
-      if (d?.type !== "mcbot:camYaw" || typeof d.yaw !== "number") return;
-      if (walkRef.current) cmd.control.face(bot.id, d.yaw);
+      if (d?.type !== "mcbot:camYaw" || typeof d.yaw !== "number" || !Number.isFinite(d.yaw)) return;
+      if (!walkRef.current) return;
+      const nowMs = Date.now();
+      // 轻度节流（≥50ms 且变化 ≥0.03rad）：避免高刷屏 OrbitControls 每帧直发 144 个 socket ack
+      if (Number.isFinite(lastYaw) && Math.abs(d.yaw - lastYaw) < 0.03 && nowMs - lastSentAt < 200) return;
+      if (nowMs - lastSentAt < 50) return;
+      lastYaw = d.yaw;
+      lastSentAt = nowMs;
+      cmd.control.face(bot.id, d.yaw);
     };
     window.addEventListener("message", onMsg);
     return () => window.removeEventListener("message", onMsg);
@@ -393,6 +411,7 @@ export default function Viewer({
       <div className={cn("relative w-full overflow-hidden rounded-lg border border-border bg-black", frameClass)}>
         {url ? (
           <iframe
+            ref={iframeRef}
             src={`${url}?k=${frameKey}`}
             onLoad={() => setFrameLoading(false)}
             className="h-full w-full border-0"

@@ -57,9 +57,10 @@ export default function ChatOverlay({ botId, className }: { botId: string; class
     }
   }, [logs]);
 
-  // 有字幕在场时才走 500ms 心跳做老化/淡出，空场零开销
+  // 有字幕在场时才走 500ms 心跳做老化/淡出，空场零开销；按布尔存在态依赖，避免每来一条消息重建定时器
+  const hasLines = lines.length > 0;
   useEffect(() => {
-    if (!lines.length) return;
+    if (!hasLines) return;
     const t = setInterval(() => {
       const cur = Date.now();
       setNow(cur);
@@ -69,7 +70,7 @@ export default function ChatOverlay({ botId, className }: { botId: string; class
       });
     }, 500);
     return () => clearInterval(t);
-  }, [lines.length]);
+  }, [hasLines]);
 
   if (!lines.length) return null;
   return (

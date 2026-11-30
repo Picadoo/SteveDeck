@@ -103,15 +103,29 @@ test('canSleepPhysicsNow：各类活动状态一律禁止休眠', () => {
     assert.equal(canSleepPhysicsNow(inst), false, '存在 waitForTicks/自定义 physicsTick 监听时不得休眠');
     bot.removeListener('physicsTick', tickFn);
 
-    // pathfinder 加载后自带 1 个 physicsTick 监听，无 goal 时允许休眠，有 goal 时禁止休眠
+    // pathfinder 加载后自带 physicsTick 监听（支持动态记录的监听数），无 goal 时允许休眠，有 goal 时禁止休眠
     inst._pathfinderLoaded = true;
+    inst._pathfinderPhysicsListeners = 2;
+    const tickFn2 = () => {};
     bot.on('physicsTick', tickFn);
+    bot.on('physicsTick', tickFn2);
     bot.pathfinder = { goal: null };
     assert.equal(canSleepPhysicsNow(inst), true);
     bot.pathfinder.goal = { x: 1 };
     assert.equal(canSleepPhysicsNow(inst), false);
     bot.pathfinder.goal = null;
     bot.removeListener('physicsTick', tickFn);
+    bot.removeListener('physicsTick', tickFn2);
+    inst._pathfinderLoaded = false;
+    inst._pathfinderPhysicsListeners = undefined;
+
+    // 挖掘或持续使用物品（拉弓/吃东西）期间不得休眠
+    bot.targetDigBlock = { name: 'obsidian' };
+    assert.equal(canSleepPhysicsNow(inst), false);
+    bot.targetDigBlock = null;
+    bot.usingHeldItem = true;
+    assert.equal(canSleepPhysicsNow(inst), false);
+    bot.usingHeldItem = false;
 
     inst._rawTimer = 123;
     assert.equal(canSleepPhysicsNow(inst), false);
@@ -162,6 +176,11 @@ test('idlePhysics：静止 3s 休眠，且按键/击退/爆炸/传送/脚下方�
     assert.equal(bot.physicsEnabled, true, '注册 physicsTick 监听（如 waitForTicks）必须 0ms 唤醒');
     bot.removeListener('physicsTick', waiter);
 
+    // 7. 上载具（mount）唤醒
+    advanceIntoSleep(inst);
+    bot.emit('mount');
+    assert.equal(bot.physicsEnabled, true, '上载具 mount 必须 0ms 唤醒');
+
     detach();
 });
 
@@ -178,37 +197,45 @@ test('packetFilter：常规号只拦截未加载区块的孤立 update_light，�
     const inst = makeInst(bot, { lite: false });
     assert.equal(shouldDropClientPacket(inst, 'update_light', { chunkX: 0, chunkZ: 0 }), false, '已加载区块的 update_light 放行');
     assert.equal(shouldDropClientPacket(inst, 'update_light', { chunkX: 9, chunkZ: 9 }), true, '未加载区块的孤立 update_light 拦截防幽灵块');
+    inst._viewerPort = 8801;
+    assert.equal(shouldDropClientPacket(inst, 'update_light', { chunkX: 9, chunkZ: 9 }), false, '3D 视角开启时放行 update_light（兼容 1.14-1.17 先光照后区块）');
+    inst._viewerPort = null;
     assert.equal(shouldDropClientPacket(inst, 'rel_entity_move', { entityId: 99 }), false, '常规号不拦截他者实体包');
     assert.equal(shouldDropClientPacket(inst, 'map_chunk', { x: 9, z: 9 }), false, '绝不主动丢弃 map_chunk');
 });
 
-test('packetFilter：lite 假人过滤高频他者实体包，保留自身包，且开启 3D 视角时自动放行', () => {
+test('packetFilter：lite 假人过滤高频他者实体包（含 metadata/velocity），保留自身包，且开启 3D 视角时自动放行', () => {
     const bot = makeMockBot();
     const inst = makeInst(bot, { lite: true });
     const received = [];
     bot._client.on('rel_entity_move', (p) => received.push(['move', p.entityId]));
     bot._client.on('entity_velocity', (p) => received.push(['vel', p.entityId]));
+    bot._client.on('entity_metadata', (p) => received.push(['meta', p.entityId]));
     bot._client.on('world_particles', () => received.push(['particle']));
     bot._client.on('update_light', () => received.push(['light']));
 
     const detach = attachPacketFilter(inst);
 
-    // 未开 3D 视角：他者移动、粒子、光照全部被丢弃；自身移动与击退放行
+    // 未开 3D 视角：他者移动/元数据/速度、粒子、光照全部被丢弃；自身移动与击退放行
     bot._client.emit('rel_entity_move', { entityId: 99 });
+    bot._client.emit('entity_metadata', { entityId: 99 });
+    bot._client.emit('entity_velocity', { entityId: 99 });
     bot._client.emit('rel_entity_move', { entityId: 42 });
     bot._client.emit('entity_velocity', { entityId: 42 });
+    bot._client.emit('entity_metadata', { entityId: 42 });
     bot._client.emit('world_particles', {});
     bot._client.emit('update_light', { chunkX: 0, chunkZ: 0 });
-    assert.deepEqual(received, [['move', 42], ['vel', 42]]);
+    assert.deepEqual(received, [['move', 42], ['vel', 42], ['meta', 42]]);
 
-    // 打开 3D 视角后自动放行他者实体移动
+    // 打开 3D 视角后自动放行他者实体移动与光照
     inst._viewerPort = 8800;
     bot._client.emit('rel_entity_move', { entityId: 99 });
-    assert.deepEqual(received, [['move', 42], ['vel', 42], ['move', 99]]);
+    bot._client.emit('update_light', { chunkX: 9, chunkZ: 9 });
+    assert.deepEqual(received, [['move', 42], ['vel', 42], ['meta', 42], ['move', 99], ['light']]);
 
     detach();
     inst._viewerPort = null;
     // 卸载后恢复原始 emit
     bot._client.emit('world_particles', {});
-    assert.equal(received.length, 4);
+    assert.equal(received.length, 6);
 });

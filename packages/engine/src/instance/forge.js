@@ -29,17 +29,75 @@ function buildModList(mods) {
     for (const m of mods) { parts.push(vStr(m.modid || m.id || '')); parts.push(vStr(m.version || '')); }
     return Buffer.concat(parts);
 }
-/** 解析服务器 ModList 包（同 0x02 布局），返回 ["modid@version", ...]；解析失败抛错由调用方兜底。 */
+/** 解析服务器 ModList 包（同 0x02 布局），返回 ["modid@version", ...]；严格边界校验防畸形包卡死/OOM。 */
 function parseModList(data) {
+    if (!Buffer.isBuffer(data) && !(data instanceof Uint8Array)) {
+        throw new Error('invalid ModList payload');
+    }
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    const len = buf.length;
+    if (len < 2) throw new Error('truncated ModList payload');
     let off = 1;
-    const rdV = () => { let v = 0, s = 0, b; do { b = data[off++]; v |= (b & 0x7f) << s; s += 7; } while (b & 0x80); return v; };
-    const cnt = rdV(); const names = [];
+    const rdV = () => {
+        let v = 0;
+        let s = 0;
+        let b = 0;
+        do {
+            if (off >= len) throw new Error('truncated varint');
+            if (s > 28) throw new Error('varint too big');
+            b = buf[off++];
+            v |= (b & 0x7f) << s;
+            s += 7;
+        } while (b & 0x80);
+        return v >>> 0;
+    };
+    const cnt = rdV();
+    if (cnt > 4096) throw new Error(`ModList count too large: ${cnt}`);
+    const names = [];
     for (let i = 0; i < cnt; i++) {
-        const nl = rdV(); const nm = data.toString('utf8', off, off + nl); off += nl;
-        const vl = rdV(); const ver = data.toString('utf8', off, off + vl); off += vl;
+        const nl = rdV();
+        if (off + nl > len) throw new Error('truncated modid');
+        const nm = buf.toString('utf8', off, off + nl);
+        off += nl;
+        const vl = rdV();
+        if (off + vl > len) throw new Error('truncated mod version');
+        const ver = buf.toString('utf8', off, off + vl);
+        off += vl;
         names.push(`${nm}@${ver}`);
     }
     return names;
+}
+
+/**
+ * 从 SLP ping 响应解析 mineflayer / minecraft-protocol 支持的版本号（与 autoVersion 同源策略）。
+ * 命中时可直接传给 createBot({ version })，省掉 mineflayer 的第二次 SLP ping。
+ */
+function detectPingVersion(res) {
+    if (!res?.version || typeof res.version !== 'object') return undefined;
+    try {
+        const minecraftData = require('minecraft-data');
+        const mc = getMcp();
+        const supported = new Set(Array.isArray(mc?.supportedVersions) ? mc.supportedVersions : []);
+        const proto = res.version.protocol;
+        const byProto = typeof proto === 'number'
+            ? (minecraftData.postNettyVersionsByProtocolVersion?.pc?.[proto] || [])
+            : [];
+        const branded = typeof res.version.name === 'string' ? res.version.name : '';
+        const guessFromName = (branded ? [branded].concat(branded.match(/((\d+\.)+\d+)/g) || []) : [])
+            .map((v) => minecraftData.versionsByMinecraftVersion?.pc?.[v])
+            .filter(Boolean)
+            .sort((a, b) => b.version - a.version);
+        const candidates = byProto.concat(guessFromName);
+        if (!candidates.length) return undefined;
+        const first = candidates[0];
+        const ver = first?.minecraftVersion;
+        if (!ver) return undefined;
+        // 仅当 minecraft-protocol 明确支持该版本（或其 majorVersion）时才直接复用，其余回退给 mineflayer 自行协商
+        if (supported.size === 0 || supported.has(ver) || (first.majorVersion && supported.has(first.majorVersion))) {
+            return ver;
+        }
+    } catch (_e) { /* ignore */ }
+    return undefined;
 }
 
 /**
@@ -76,7 +134,7 @@ function parseForgePing(res) {
     return { isForge: false, fmlVersion: 0, mods: [] };
 }
 
-module.exports.fml = { vInt, vStr, buildModList, parseModList, parseForgePing };
+module.exports.fml = { vInt, vStr, buildModList, parseModList, parseForgePing, detectPingVersion };
 
 // ===== BotInstance mixin =====
 module.exports.mixin = {
@@ -105,7 +163,9 @@ module.exports.mixin = {
                 const opts = withVersion && wantVersion ? { ...baseOpts, version: wantVersion } : { ...baseOpts };
                 const pingRequest = mc.ping(opts, (err, res) => {
                     if (err || !res) return finish(null);
-                    finish(parseForgePing(res));
+                    const parsed = parseForgePing(res);
+                    const detectedVersion = detectPingVersion(res);
+                    finish(detectedVersion ? { ...parsed, detectedVersion } : parsed);
                 });
                 pingRequest?.catch?.(() => {});
             };
@@ -148,7 +208,16 @@ module.exports.mixin = {
         const writeFML = (buf) => { try { client.write('custom_payload', { channel: 'FML|HS', data: buf }); } catch (_e) { /* ignore */ } };
         const ack = (phase) => writeFML(Buffer.from([0xFF, phase]));
         const forgeMods = Array.isArray(this._forgeMods) ? this._forgeMods : (Array.isArray(this.config.settings?.forgeMods) ? this.config.settings.forgeMods : []);
+        const epoch = this._epoch;
         let regTimer = null;
+        const clearRegTimer = () => {
+            if (regTimer) {
+                clearTimeout(regTimer);
+                regTimer = null;
+            }
+        };
+        this.cleanupHooks = this.cleanupHooks || [];
+        this.cleanupHooks.push(clearRegTimer);
         client.on('custom_payload', (p) => {
             if (p?.channel !== 'FML|HS' || !p.data || !p.data.length) return;
             const disc = p.data.readInt8(0);
@@ -168,8 +237,13 @@ module.exports.mixin = {
                     this.uiLog(`[FML] 服务器模组(${names.length}个)，详见引擎日志`);
                 } catch (_e) { this.uiLog('[FML] 收到服务器 ModList（解析失败）'); }
             } else if (disc === 3) { // RegistryData：可能多条，防抖后 Ack(3)
-                if (regTimer) clearTimeout(regTimer);
-                regTimer = setTimeout(() => { ack(3); this.uiLog('[FML] RegistryData 结束 → Ack(3)'); }, 700);
+                clearRegTimer();
+                regTimer = setTimeout(() => {
+                    regTimer = null;
+                    if (this._epoch !== epoch || this.destroyed || this.bot?._client !== client) return;
+                    ack(3);
+                    this.uiLog('[FML] RegistryData 结束 → Ack(3)');
+                }, 700);
             } else if (disc === -1) { // 服务器 HandshakeAck
                 const phase = p.data.length > 1 ? p.data.readInt8(1) : 0;
                 if (phase === 2) { ack(4); this.uiLog('[FML] 服务器Ack(2) → Ack(4)'); }

@@ -112,30 +112,30 @@ module.exports = (botInstance) => {
                     try { regex = new RegExp(pattern); } catch (_e) { /* fallback to plain */ }
                 }
             }
-            const timer = setTimeout(() => {
+            let settled = false;
+            let abortCheck = null;
+            const finish = (val) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (abortCheck) clearInterval(abortCheck);
                 bot.removeListener('message', onMsg);
-                resolve(null);
-            }, timeout);
+                resolve(val);
+            };
+            const timer = setTimeout(() => finish(null), timeout);
+            // 及时响应手动停止或保命触发器抢占（不再等到 timeout 结束才释放运行槽）
+            abortCheck = setInterval(() => {
+                if (ctx.aborted || !bot?.entity) finish(null);
+            }, 300);
 
             const onMsg = (jsonMsg) => {
-                if (ctx.aborted) {
-                    clearTimeout(timer);
-                    bot.removeListener('message', onMsg);
-                    resolve(null);
-                    return;
-                }
+                if (ctx.aborted) { finish(null); return; }
                 const raw = jsonMsg.toString().replace(/§./gi, '');
                 if (regex) {
                     const m = raw.match(regex);
-                    if (m) {
-                        clearTimeout(timer);
-                        bot.removeListener('message', onMsg);
-                        resolve({ text: raw, groups: Array.from(m) });
-                    }
+                    if (m) finish({ text: raw, groups: Array.from(m) });
                 } else if (raw.includes(pattern)) {
-                    clearTimeout(timer);
-                    bot.removeListener('message', onMsg);
-                    resolve({ text: raw, groups: null });
+                    finish({ text: raw, groups: null });
                 }
             };
             bot.on('message', onMsg);
@@ -327,7 +327,7 @@ module.exports = (botInstance) => {
             emitLog(`脚本异常终止: ${err.message}`);
             emitError('-', '-', err.message);
         } finally {
-            botInstance._runningScript = null;
+            if (botInstance._runningScript === ctx) botInstance._runningScript = null;
             emitStatus(name, 'stopped');
             emitLog(`脚本结束: ${name}`);
         }
@@ -550,7 +550,10 @@ module.exports = (botInstance) => {
         (async () => {
             try { await executeSteps(steps, ctx); }
             catch (err) { emitLog(`${name} 异常: ${err.message}`); }
-            finally { botInstance._runningScript = null; emitStatus(name, 'stopped'); }
+            finally {
+                if (botInstance._runningScript === ctx) botInstance._runningScript = null;
+                emitStatus(name, 'stopped');
+            }
         })();
         return { success: true };
     };
