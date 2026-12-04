@@ -158,10 +158,10 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      - name: 准备 nodejs-mobile 与精简引擎包
+      - name: 准备 nodejs-mobile 与全量引擎包（支持 3D 视角）
         run: |
           node apps/android/scripts/prepare-node-mobile.mjs --abis=arm64-v8a
-          node apps/android/scripts/prepare-bundle.mjs
+          node apps/android/scripts/prepare-bundle.mjs full
 
       - name: 准备正式签名密钥（若已配置 Secrets）
         env:

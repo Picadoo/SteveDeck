@@ -126,7 +126,7 @@ class EngineService : Service() {
 
             val envList = mutableListOf(
                 "NODE_ENV=production",
-                "MCBOT_LOW_MEMORY=1",
+                "MCBOT_LOW_MEMORY=${if (cfg.fullMode) "0" else "1"}",
                 "PORT=${cfg.port}",
                 "ENGINE_HOST=${if (cfg.lanEnabled) "0.0.0.0" else "127.0.0.1"}",
                 "ENGINE_TOKEN=${cfg.token}",
@@ -141,12 +141,27 @@ class EngineService : Service() {
                 }
             }
 
-            val argv = arrayOf(
-                "node",
-                "--max-old-space-size=${cfg.maxHeapMb}",
-                "--max-semi-space-size=4",
-                "--optimize-for-size",
-                entryScript.absolutePath,
+            val heapMb = if (cfg.fullMode) cfg.maxHeapMb.coerceAtLeast(512) else cfg.maxHeapMb.coerceAtMost(384)
+            val argv = if (cfg.fullMode) {
+                arrayOf(
+                    "node",
+                    "--max-old-space-size=$heapMb",
+                    "--max-semi-space-size=8",
+                    entryScript.absolutePath,
+                )
+            } else {
+                arrayOf(
+                    "node",
+                    "--max-old-space-size=$heapMb",
+                    "--max-semi-space-size=4",
+                    "--optimize-for-size",
+                    entryScript.absolutePath,
+                )
+            }
+            AppConfig.appendLog(
+                this,
+                TAG,
+                "启动本地引擎 (${if (cfg.fullMode) "全量3D模式" else "省电挂机模式"}, heap=${heapMb}MB, port=${cfg.port}, lan=${cfg.lanEnabled})",
             )
 
             val rc = NodeBridge.startNode(

@@ -1,10 +1,13 @@
-// 生成安卓自包含精简引擎包（engine-bundle.zip + engine-bundle.meta.json）：
-//   pnpm deploy（hoisted 扁平无符号链接）→ 删 bedrock 各版本数据 → 删 3D 视角（prismarine-viewer/canvas/three）
-//   → 裁开发产物（src/test/@types/.d.ts/.map）→ 打入 packages/ui/dist → 压缩为单文件 assets/engine-bundle.zip。
+// 生成安卓自包含引擎包（engine-bundle.zip + engine-bundle.meta.json）：
+//   用法: node prepare-bundle.mjs [full|slim]（默认 full：含 3D 视角与物品贴图，无原生 .node 依赖）
+//   pnpm deploy（hoisted 扁平无符号链接）→ 删 bedrock 各版本数据 → 删服务端用不到的 canvas/three
+//   → full 模式保留 prismarine-viewer 网页渲染服务、预修补 worker.js（零 60MB 内存驻留）并智能裁剪材质；
+//     slim 模式移除 prismarine-viewer（极致轻量化纯挂机）
+//   → 裁开发产物（src/test/@types/.d.ts/.map）→ 修补无 ICU 不兼容正则 → 打入 packages/ui/dist → 单文件 zip。
 //
 // 为什么压成单文件 zip 而不是散放 assets/：
 //   node_modules 有数千个小文件，Android AssetManager 逐个解压耗时 20-40s；
-//   单文件 engine-bundle.zip 配合 ZipInputStream 只需 ~1.5s，且首启/版本变更后才解压一次。
+//   单文件 engine-bundle.zip 配合 ZipInputStream 只需几秒，且首启/版本变更后才解压一次。
 import { execSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -20,7 +23,14 @@ const assetsDir = path.join(appRoot, "app/src/main/assets");
 const outZip = path.join(assetsDir, "engine-bundle.zip");
 const outMeta = path.join(assetsDir, "engine-bundle.meta.json");
 
-const log = (m) => console.log(`[android-bundle] ${m}`);
+const rawVariant = (process.argv[2] || process.env.STEVEDECK_ANDROID_VARIANT || "full").toLowerCase().replace(/^--/, "");
+const VARIANTS = ["full", "slim"];
+if (!VARIANTS.includes(rawVariant)) {
+  console.error(`[android-bundle] ❌ 非法模式 "${rawVariant}"，仅支持: full | slim`);
+  process.exit(1);
+}
+const variant = rawVariant;
+const log = (m) => console.log(`[android-bundle:${variant}] ${m}`);
 
 function pkgDir(rootDir, name) {
   const flat = path.join(rootDir, "node_modules", name);
@@ -211,20 +221,125 @@ if (dataDir && fs.existsSync(path.join(dataDir, "bedrock"))) {
   log("已删 bedrock 各版本数据（保留 common）");
 }
 
-// 3. 精简挂机版：移除 3D 视角相关重型依赖
-const heavy = ["prismarine-viewer", "canvas", "three"];
+// 3. 依赖裁剪：无论 slim 还是 full，Node 服务端都用不到 canvas/three/three.meshline/@tweenjs（浏览器端已有预编译 bundle）
+const alwaysDrop = ["canvas", "three", "three.meshline", "@tweenjs"];
+const heavy = variant === "slim" ? ["prismarine-viewer", ...alwaysDrop] : alwaysDrop;
 const pnpmDir = path.join(staging, "node_modules", ".pnpm");
 for (const h of heavy) {
   fs.rmSync(path.join(staging, "node_modules", h), { recursive: true, force: true });
   if (fs.existsSync(pnpmDir)) {
     for (const name of fs.readdirSync(pnpmDir)) {
-      if (heavy.some((x) => name.startsWith(`${x}@`))) {
+      if (heavy.some((x) => name.startsWith(`${x}@`) || name.startsWith(`${x.replace("/", "+")}@`))) {
         fs.rmSync(path.join(pnpmDir, name), { recursive: true, force: true });
       }
     }
   }
 }
-log("已移除 prismarine-viewer / canvas / three（云手机纯挂机精简版）");
+if (variant === "slim") {
+  log("slim 模式：已移除 prismarine-viewer / canvas / three（云手机纯挂机精简版）");
+} else {
+  log("full 模式：保留 prismarine-viewer 3D 视角服务，已移除服务端无用的 canvas / three");
+  const pvDir = pkgDir(staging, "prismarine-viewer");
+  if (pvDir) {
+    // 3.1 清理 prismarine-viewer 非运行时目录（examples/test/viewer 前端源码，仅保留服务端 worldView.js + simpleUtils.js）
+    for (const rmName of [".github", "examples", "test", "webpack.config.js", "jest.config.js", "jest-puppeteer.config.js"]) {
+      fs.rmSync(path.join(pvDir, rmName), { recursive: true, force: true });
+    }
+    const viewerSrcDir = path.join(pvDir, "viewer");
+    if (fs.existsSync(viewerSrcDir)) {
+      for (const e of fs.readdirSync(viewerSrcDir)) {
+        if (e !== "lib") fs.rmSync(path.join(viewerSrcDir, e), { recursive: true, force: true });
+      }
+      const viewerLibDir = path.join(viewerSrcDir, "lib");
+      if (fs.existsSync(viewerLibDir)) {
+        const keepLib = new Set(["worldView.js", "simpleUtils.js"]);
+        for (const e of fs.readdirSync(viewerLibDir)) {
+          if (!keepLib.has(e)) fs.rmSync(path.join(viewerLibDir, e), { recursive: true, force: true });
+        }
+      }
+    }
+
+    // 3.2 预修补 public/worker.js（1.18+ 负 Y 渲染修复）并禁用 lib/mineflayer.js 运行时 60MB 内存驻留缓存：
+    //     手机端 V8 堆受限，运行时 readFileSync 60MB 字符串替换会产生 ~180MB 峰值堆分配易 OOM；
+    //     改为打包期落盘预修补，运行时直接由 express.static 流式发送，内存占用 < 2MB！
+    const workerJsPath = path.join(pvDir, "public", "worker.js");
+    if (fs.existsSync(workerJsPath)) {
+      let wSrc = fs.readFileSync(workerJsPath, "utf8");
+      const reps = [
+        [".position.y<0)continue", ".position.y<-1e9)continue"],
+        ["i.sections[Math.floor(a/16)]", "i.sections[Math.floor((a-(i.minY||0))/16)]"],
+        ["l.sections[Math.floor(n/16)]", "l.sections[Math.floor((n-(l.minY||0))/16)]"],
+      ];
+      let changed = 0;
+      for (const [from, to] of reps) {
+        if (wSrc.includes(from)) {
+          wSrc = wSrc.split(from).join(to);
+          changed++;
+        }
+      }
+      fs.writeFileSync(workerJsPath, wSrc, "utf8");
+      const mfViewerPath = path.join(pvDir, "lib", "mineflayer.js");
+      if (fs.existsSync(mfViewerPath)) {
+        const mfSrc = fs.readFileSync(mfViewerPath, "utf8");
+        const startMark = "  let workerJsFixed = null";
+        const endMark = "  const { setupRoutes } = require('./common')";
+        const sIdx = mfSrc.indexOf(startMark);
+        const eIdx = mfSrc.indexOf(endMark);
+        if (sIdx >= 0 && eIdx > sIdx) {
+          const patchedMf =
+            mfSrc.slice(0, sIdx) +
+            "  // [android-full] worker.js 已在打包期预修补负 Y 渲染，直接交由 express.static 流式发送，避免手机端 60MB 常驻堆内存\n" +
+            mfSrc.slice(eIdx);
+          fs.writeFileSync(mfViewerPath, patchedMf, "utf8");
+        }
+      }
+      log(`已预修补 public/worker.js（${changed} 处）并启用低内存流式发送`);
+    }
+
+    // 3.3 材质智能裁剪（兼顾全版本 3D 视角 + 背包贴图与手机安装/解压速度）：
+    //     - blocksStates/<ver>.json 与 textures/<ver>.png（3D 世界渲染必需图集）：保留 7 个主流版本，其余由 assetVersionFallback 就近回退
+    //     - textures/<ver>/entity（3D 生物/玩家模型）与 blocks/items（背包图标）：保留代表版本（含 index.js 全局兜底 1.16.4），大幅减少零散小文件
+    const keepWorld = new Set(
+      (process.env.ENGINE_VIEWER_VERSIONS || "1.8.8,1.12.2,1.16.4,1.18.1,1.19,1.20.1,1.21.4")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    );
+    const keepIconAndEntityVers = new Set(["1.12.2", "1.16.4", "1.20.1", "1.21.4"]);
+    const keepTexSubs = new Set(["blocks", "items", "entity"]);
+    const pub = path.join(pvDir, "public");
+    if (fs.existsSync(pub)) {
+      const isVer = (v) => /^\d+\.\d+/.test(v);
+      for (const sub of ["blocksStates", "textures"]) {
+        const dir = path.join(pub, sub);
+        if (!fs.existsSync(dir)) continue;
+        for (const f of fs.readdirSync(dir)) {
+          const v = f.replace(/\.(json|png)$/, "");
+          const fp = path.join(dir, f);
+          const isDir = fs.statSync(fp).isDirectory();
+          if (sub === "blocksStates") {
+            if (isVer(v) && !keepWorld.has(v)) fs.rmSync(fp, { recursive: true, force: true });
+            continue;
+          }
+          if (!isDir) {
+            if (isVer(v) && !keepWorld.has(v)) fs.rmSync(fp, { force: true });
+          } else if (isVer(v)) {
+            if (!keepIconAndEntityVers.has(v)) {
+              fs.rmSync(fp, { recursive: true, force: true });
+            } else {
+              for (const child of fs.readdirSync(fp)) {
+                if (!keepTexSubs.has(child)) fs.rmSync(path.join(fp, child), { recursive: true, force: true });
+              }
+            }
+          }
+        }
+      }
+      log(
+        `已裁剪 3D 视角材质（图集保留 ${[...keepWorld].join("/")}；图标与实体保留 ${[...keepIconAndEntityVers].join("/")}）`,
+      );
+    }
+  }
+}
 
 // 4. 裁剪开发态文件（src/test/@types/.d.ts/.map）
 for (const p of [
@@ -297,17 +412,21 @@ stripBinsAndDereference(path.join(staging, "node_modules"));
 // 在无 ICU 的 libnode.so 上 require("express") 会直接抛 SyntaxError 导致引擎启动即崩溃。
 const patchPathToRegexpForNoIntl = (rootDir) => {
   const candidates = [];
-  const flat = path.join(rootDir, "path-to-regexp", "dist", "index.js");
-  if (fs.existsSync(flat)) candidates.push(flat);
-  const pnpm = path.join(rootDir, ".pnpm");
-  if (fs.existsSync(pnpm)) {
-    for (const name of fs.readdirSync(pnpm)) {
-      if (name.startsWith("path-to-regexp@")) {
-        const f = path.join(pnpm, name, "node_modules", "path-to-regexp", "dist", "index.js");
-        if (fs.existsSync(f)) candidates.push(f);
+  const walk = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fp = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (e.name === "path-to-regexp") {
+          const f = path.join(fp, "dist", "index.js");
+          if (fs.existsSync(f)) candidates.push(f);
+        } else if (e.name !== "public") {
+          walk(fp);
+        }
       }
     }
-  }
+  };
+  walk(rootDir);
   let patched = 0;
   for (const file of candidates) {
     const src = fs.readFileSync(file, "utf8");
@@ -349,10 +468,23 @@ for (const req of ["dist/bin/serve.js", "ui-dist/index.html"]) {
     process.exit(1);
   }
 }
+if (variant === "full") {
+  const pvEntry = pkgDir(staging, "prismarine-viewer");
+  if (!pvEntry || !fs.existsSync(path.join(pvEntry, "lib/mineflayer.js")) || !fs.existsSync(path.join(pvEntry, "public/worker.js"))) {
+    console.error("[android-bundle:full] ❌ 缺少 prismarine-viewer 3D 视角核心文件");
+    process.exit(1);
+  }
+}
+const pvPublicAbs = (() => {
+  const d = pkgDir(staging, "prismarine-viewer");
+  return d ? path.join(d, "public") : "";
+})();
 const findUnicodePropEscapes = (rootDir) => {
   const hits = [];
   const walk = (dir) => {
     if (!fs.existsSync(dir)) return;
+    // prismarine-viewer/public/{index,worker}.js 跑在浏览器 Chromium WebView（支持 ICU），不跑在 Node 内核
+    if (pvPublicAbs && dir === pvPublicAbs) return;
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       const fp = path.join(dir, e.name);
       if (e.isDirectory()) {
@@ -387,6 +519,7 @@ const sha256 = crypto.createHash("sha256").update(fs.readFileSync(outZip)).diges
 const enginePkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "packages/engine/package.json"), "utf8"));
 const meta = {
   version: enginePkg.version,
+  variant,
   sha256,
   fileCount,
   uncompressedMB: Number((uncompressedBytes / 1048576).toFixed(2)),

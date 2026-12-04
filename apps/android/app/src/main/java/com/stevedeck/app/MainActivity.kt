@@ -236,7 +236,7 @@ class MainActivity : Activity() {
             maxLines = 1
         }
 
-        toRemoteButton = makePillButton("远程") { showRemoteDialog() }
+        toRemoteButton = makePillButton("模式") { showModeDialog() }
         lanButton = makePillButton("局域网") { showLanDialog() }
         logButton = makePillButton("日志") { showLogDialog() }
         restartButton = makePillButton("重启") { confirmRestartEngine() }
@@ -606,10 +606,11 @@ class MainActivity : Activity() {
                         if (bootGeneration.get() != gen) return@post
                         uiLoaded = true
                         statusDot.background = circleDrawable("#3FB950")
+                        val modeTag = if (cfg.fullMode) "全量" else "省电"
                         statusLabel.text = if (cfg.lanEnabled) {
-                            "本机 · ${AppConfig.getLanIpv4() ?: "局域网"}:${cfg.port}"
+                            "$modeTag · ${AppConfig.getLanIpv4() ?: "局域网"}:${cfg.port}"
                         } else {
-                            "本机 · 127.0.0.1:${cfg.port}"
+                            "$modeTag · 127.0.0.1:${cfg.port}"
                         }
                         loadingOverlay.visibility = View.GONE
                         webView.loadUrl(targetUrl)
@@ -649,6 +650,36 @@ class MainActivity : Activity() {
         } catch (_: Throwable) {
             false
         }
+    }
+
+    private fun showModeDialog() {
+        val cfg = AppConfig.load(this)
+        val items = arrayOf(
+            (if (cfg.fullMode) "✓ " else "   ") + "本机全量模式（可开 3D 视角 · 512MB 堆 · 完整贴图）",
+            (if (!cfg.fullMode) "✓ " else "   ") + "本机省电模式（低内存纯挂机 · 384MB 堆）",
+            "   远程查看器（连接 Docker / 电脑 / 扫码）",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("选择运行模式")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        if (!cfg.fullMode || cfg.mode != AppConfig.MODE_LOCAL) {
+                            AppConfig.save(this, cfg.copy(mode = AppConfig.MODE_LOCAL, fullMode = true, maxHeapMb = 512))
+                            restartEngineNow()
+                        }
+                    }
+                    1 -> {
+                        if (cfg.fullMode || cfg.mode != AppConfig.MODE_LOCAL) {
+                            AppConfig.save(this, cfg.copy(mode = AppConfig.MODE_LOCAL, fullMode = false, maxHeapMb = 384))
+                            restartEngineNow()
+                        }
+                    }
+                    2 -> showRemoteDialog()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun showRemoteDialog() {

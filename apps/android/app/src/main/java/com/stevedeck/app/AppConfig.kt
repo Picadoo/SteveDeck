@@ -20,8 +20,9 @@ data class AndroidEngineConfig(
     val port: Int = 8723,
     val token: String,
     val lanEnabled: Boolean = false,
-    val maxHeapMb: Int = 384,
+    val maxHeapMb: Int = 512,
     val mode: String = AppConfig.MODE_LOCAL,
+    val fullMode: Boolean = true,
     val remoteUrl: String = "",
     val remoteToken: String = "",
 )
@@ -64,12 +65,13 @@ object AppConfig {
                 val port = j.optInt("port", 8723).coerceIn(1024, 65535)
                 val token = j.optString("token", "").trim().ifEmpty { randomHexToken() }
                 val lan = j.optBoolean("lanEnabled", false)
-                val heap = j.optInt("maxHeapMb", 384).coerceIn(192, 2048)
+                val heap = j.optInt("maxHeapMb", 512).coerceIn(192, 2048)
                 val rawMode = j.optString("mode", MODE_LOCAL).trim()
+                val fullMode = j.optBoolean("fullMode", true)
                 val remoteUrl = j.optString("remoteUrl", "").trim()
                 val remoteToken = j.optString("remoteToken", "").trim()
                 val mode = if (rawMode == MODE_REMOTE && remoteUrl.isNotEmpty()) MODE_REMOTE else MODE_LOCAL
-                val cfg = AndroidEngineConfig(port, token, lan, heap, mode, remoteUrl, remoteToken)
+                val cfg = AndroidEngineConfig(port, token, lan, heap, mode, fullMode, remoteUrl, remoteToken)
                 if (j.optString("token", "").trim().isEmpty()) save(context, cfg)
                 return cfg
             } catch (_: Throwable) {
@@ -89,6 +91,7 @@ object AppConfig {
             put("lanEnabled", cfg.lanEnabled)
             put("maxHeapMb", cfg.maxHeapMb)
             put("mode", cfg.mode)
+            put("fullMode", cfg.fullMode)
             put("remoteUrl", cfg.remoteUrl)
             put("remoteToken", cfg.remoteToken)
         }
