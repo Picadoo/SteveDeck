@@ -170,6 +170,14 @@ class BotInstance {
             // 若未探测到受支持版本则留 undefined 交给 mineflayer 自行协商。
             const explicitVersion = this.config.version && this.config.version !== 'auto' ? this.config.version : undefined;
             const wantVersion = explicitVersion || this._forgeProbe?.detectedVersion || undefined;
+            if (!explicitVersion && this._forgeProbe) {
+                if (this._forgeProbe.detectedVersion) {
+                    const meta = this._forgeProbe.pingVersionName ? `（服务器通告: ${this._forgeProbe.pingVersionName}）` : '';
+                    this.uiLog(`🔎 自动识别游戏版本：${this._forgeProbe.detectedVersion}${meta}；若识别有误可在编辑中手动指定`);
+                } else if (this._forgeProbe.pingVersionName || this._forgeProbe.pingProtocol !== undefined) {
+                    this.uiLog(`⚠️ 未能识别服务器通告版本（${this._forgeProbe.pingVersionName || '?'} / proto=${this._forgeProbe.pingProtocol ?? '?'}），尝试协商连接；若失败请在编辑中手动填写游戏版本`);
+                }
+            }
             const viewDistance = resolveViewDistance(this.config.settings);
             this._viewDistanceRadius = effectiveChunkRadius(viewDistance);
             const botOpts = {

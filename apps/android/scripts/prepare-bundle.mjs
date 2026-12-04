@@ -292,11 +292,52 @@ const stripBinsAndDereference = (rootDir) => {
 };
 stripBinsAndDereference(path.join(staging, "node_modules"));
 
+// 4.6 修补 nodejs-mobile (--without-intl / v8_enable_i18n_support=0) 不兼容的 Unicode 属性正则：
+// express@5 -> path-to-regexp@8 顶层使用了 \p{ID_Start} / \p{ID_Continue}，
+// 在无 ICU 的 libnode.so 上 require("express") 会直接抛 SyntaxError 导致引擎启动即崩溃。
+const patchPathToRegexpForNoIntl = (rootDir) => {
+  const candidates = [];
+  const flat = path.join(rootDir, "path-to-regexp", "dist", "index.js");
+  if (fs.existsSync(flat)) candidates.push(flat);
+  const pnpm = path.join(rootDir, ".pnpm");
+  if (fs.existsSync(pnpm)) {
+    for (const name of fs.readdirSync(pnpm)) {
+      if (name.startsWith("path-to-regexp@")) {
+        const f = path.join(pnpm, name, "node_modules", "path-to-regexp", "dist", "index.js");
+        if (fs.existsSync(f)) candidates.push(f);
+      }
+    }
+  }
+  let patched = 0;
+  for (const file of candidates) {
+    const src = fs.readFileSync(file, "utf8");
+    const next = src
+      .replace(
+        "const ID_START = /^[$_\\p{ID_Start}]$/u;",
+        "const ID_START = /^[$_A-Za-z\\u00C0-\\u024F\\u3400-\\u9FFF]$/;",
+      )
+      .replace(
+        "const ID_CONTINUE = /^[$\\u200c\\u200d\\p{ID_Continue}]$/u;",
+        "const ID_CONTINUE = /^[$\\u200c\\u200d_A-Za-z0-9\\u00C0-\\u024F\\u3400-\\u9FFF]$/;",
+      )
+      .replace(
+        "const ID = /^[$_\\p{ID_Start}][$\\u200c\\u200d\\p{ID_Continue}]*$/u;",
+        "const ID = /^[$_A-Za-z\\u00C0-\\u024F\\u3400-\\u9FFF][$\\u200c\\u200d_A-Za-z0-9\\u00C0-\\u024F\\u3400-\\u9FFF]*$/;",
+      );
+    if (next !== src) {
+      fs.writeFileSync(file, next, "utf8");
+      patched++;
+    }
+  }
+  log(`已修补 path-to-regexp（无 ICU 兼容，${patched} 处）`);
+};
+patchPathToRegexpForNoIntl(path.join(staging, "node_modules"));
+
 // 5. 拷入 Web UI 静态资源 -> ui-dist/
 copyDirSync(uiDistSrc, path.join(staging, "ui-dist"));
 log("已打入 Web UI -> ui-dist/");
 
-// 6. 自检：0 符号链接 + 关键文件存在
+// 6. 自检：0 符号链接 + 关键文件存在 + 无 \p{}/\P{} 正则（nodejs-mobile 无 ICU 必崩门禁）
 const links = countSymlinks(path.join(staging, "node_modules"));
 if (links !== 0) {
   console.error(`[android-bundle] ❌ 符号链接校验失败（links=${links}）`);
@@ -307,6 +348,35 @@ for (const req of ["dist/bin/serve.js", "ui-dist/index.html"]) {
     console.error(`[android-bundle] ❌ 缺少关键文件: ${req}`);
     process.exit(1);
   }
+}
+const findUnicodePropEscapes = (rootDir) => {
+  const hits = [];
+  const walk = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fp = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        walk(fp);
+      } else if (e.isFile() && /\.(?:js|cjs|mjs)$/.test(e.name)) {
+        const text = fs.readFileSync(fp, "utf8");
+        if (/\\[pP]\{[A-Za-z0-9_=:-]+\}/.test(text)) {
+          hits.push(path.relative(staging, fp));
+        }
+      }
+    }
+  };
+  walk(rootDir);
+  return hits;
+};
+const intlHits = [
+  ...findUnicodePropEscapes(path.join(staging, "dist")),
+  ...findUnicodePropEscapes(path.join(staging, "node_modules")),
+];
+if (intlHits.length > 0) {
+  console.error(
+    `[android-bundle] ❌ 检测到 nodejs-mobile(--without-intl) 不支持的 \\p{}/\\P{} 正则：\n  - ${intlHits.join("\n  - ")}`,
+  );
+  process.exit(1);
 }
 
 // 7. 压缩为 assets/engine-bundle.zip + 写元信息

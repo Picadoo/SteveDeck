@@ -81,11 +81,21 @@ class EngineService : Service() {
             return START_NOT_STICKY
         }
 
-        startForegroundCompat(buildNotification("正在初始化挂机引擎…"))
+        try {
+            startForegroundCompat(buildNotification("正在初始化挂机引擎…"))
+        } catch (t: Throwable) {
+            val msg = "前台服务初始化失败：${t.message ?: t.javaClass.simpleName}"
+            Log.e(TAG, msg, t)
+            AppConfig.appendLog(this, TAG, msg, t)
+            AppConfig.writeState(this, "error", msg)
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         if (started.compareAndSet(false, true)) {
             acquireLocks()
-            Thread({ runEngineLoop() }, "stevedeck-node-main").start()
+            // Android ART 默认子线程栈仅 ~1MB，V8 + Mineflayer 深度模块加载/协议解析易栈溢出，显式给 4MB 栈
+            Thread(null, { runEngineLoop() }, "stevedeck-node-main", 4L * 1024L * 1024L).start()
         }
         return START_STICKY
     }
@@ -149,12 +159,14 @@ class EngineService : Service() {
             if (!stopping) {
                 val msg = "引擎异常退出（exit=$rc），请点右上角「日志」排查"
                 Log.e(TAG, msg)
+                AppConfig.appendLog(this, TAG, msg)
                 AppConfig.writeState(this, "error", msg)
                 updateNotification(msg)
             }
         } catch (t: Throwable) {
             val msg = "引擎启动失败：${t.message ?: t.javaClass.simpleName}"
             Log.e(TAG, msg, t)
+            AppConfig.appendLog(this, TAG, msg, t)
             AppConfig.writeState(this, "error", msg)
             updateNotification(msg)
         } finally {
@@ -221,23 +233,42 @@ class EngineService : Service() {
         if (tmpDir.exists()) tmpDir.deleteRecursively()
         tmpDir.mkdirs()
 
-        val canonicalRoot = tmpDir.canonicalPath + File.separator
-        val buffer = ByteArray(32 * 1024)
+        val createdDirs = HashSet<String>(512)
+        val buffer = ByteArray(64 * 1024)
         var count = 0
+        val t0 = System.currentTimeMillis()
+        AppConfig.appendLog(this, TAG, "开始解压内置引擎资源 (sha256=${expectedHash.take(12)})")
 
         assets.open("engine-bundle.zip").use { rawIn ->
-            ZipInputStream(BufferedInputStream(rawIn, 64 * 1024)).use { zis ->
+            ZipInputStream(BufferedInputStream(rawIn, 128 * 1024)).use { zis ->
                 while (true) {
                     val entry = zis.nextEntry ?: break
-                    val outFile = File(tmpDir, entry.name)
-                    val canonicalDest = outFile.canonicalPath
-                    if (!canonicalDest.startsWith(canonicalRoot)) {
-                        throw SecurityException("检测到非法压缩包路径：${entry.name}")
+                    val name = entry.name
+                    // 纯内存路径穿越校验（替代每文件调 canonicalPath 的 5000+ 次 realpath 系统调用，云手机解压提速 3~5x）
+                    if (name.isEmpty() || name.startsWith("/") || name.indexOf('\\') >= 0 || name.indexOf('\u0000') >= 0) {
+                        throw SecurityException("检测到非法压缩包路径：$name")
                     }
+                    var segStart = 0
+                    while (segStart <= name.length) {
+                        val slash = name.indexOf('/', segStart)
+                        val segEnd = if (slash < 0) name.length else slash
+                        val segLen = segEnd - segStart
+                        if (segLen == 2 && name[segStart] == '.' && name[segStart + 1] == '.') {
+                            throw SecurityException("检测到非法压缩包路径：$name")
+                        }
+                        if (slash < 0) break
+                        segStart = slash + 1
+                    }
+
+                    val outFile = File(tmpDir, name)
                     if (entry.isDirectory) {
-                        outFile.mkdirs()
+                        if (createdDirs.add(name)) outFile.mkdirs()
                     } else {
-                        outFile.parentFile?.mkdirs()
+                        val lastSlash = name.lastIndexOf('/')
+                        if (lastSlash > 0) {
+                            val dirKey = name.substring(0, lastSlash)
+                            if (createdDirs.add(dirKey)) outFile.parentFile?.mkdirs()
+                        }
                         FileOutputStream(outFile).use { fos ->
                             while (true) {
                                 val read = zis.read(buffer)
@@ -246,7 +277,7 @@ class EngineService : Service() {
                             }
                         }
                         count++
-                        if (count % 400 == 0) {
+                        if (count % 200 == 0) {
                             AppConfig.writeState(this, "extracting", "正在解压内置引擎（已解压 $count 个文件）…")
                         }
                     }
@@ -266,7 +297,10 @@ class EngineService : Service() {
             throw IllegalStateException("替换引擎目录失败")
         }
         if (backupDir.exists()) backupDir.deleteRecursively()
-        Log.i(TAG, "Extracted engine bundle ($count files, sha256=${expectedHash.take(12)})")
+        val elapsedMs = System.currentTimeMillis() - t0
+        val summary = "引擎资源解压完成（$count 个文件，耗时 ${elapsedMs}ms，sha256=${expectedHash.take(12)}）"
+        Log.i(TAG, summary)
+        AppConfig.appendLog(this, TAG, summary)
         return targetDir
     }
 
@@ -351,7 +385,7 @@ class EngineService : Service() {
         return builder
             .setContentTitle("SteveDeck 挂机引擎")
             .setContentText(text)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_stevedeck)
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(Notification.Action.Builder(null, "停止引擎", stopIntent).build())

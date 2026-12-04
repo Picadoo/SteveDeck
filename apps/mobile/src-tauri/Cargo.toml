@@ -3,7 +3,7 @@
 # 打开即网页 UI，连接信息存 WebView localStorage（连一次记住）。
 [package]
 name = "stevedeck-mobile"
-version = "0.1.6"
+version = "0.1.7"
 description = "SteveDeck 安卓客户端"
 authors = ["SteveDeck"]
 edition = "2021"

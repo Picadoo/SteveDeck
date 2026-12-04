@@ -17,14 +17,18 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.webkit.ConsoleMessage
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -33,7 +37,6 @@ import android.widget.TextView
 import android.widget.Toast
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
@@ -41,6 +44,7 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_FILE_CHOOSER = 2001
         private const val REQ_POST_NOTIFICATIONS = 2002
+        private const val REQ_QR_SCAN = 2003
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -53,17 +57,44 @@ class MainActivity : Activity() {
     private lateinit var loadingActionRow: LinearLayout
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
+
+    // 本机模式按钮组
+    private lateinit var toRemoteButton: TextView
     private lateinit var lanButton: TextView
+    private lateinit var logButton: TextView
+    private lateinit var restartButton: TextView
+    private lateinit var stopButton: TextView
+
+    // 远程查看器模式按钮组
+    private lateinit var toLocalButton: TextView
+    private lateinit var scanButton: TextView
+    private lateinit var editRemoteButton: TextView
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var uiLoaded = false
+    @Volatile
+    private var allowedWebHost: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         requestNotificationPermissionIfNeeded()
         setContentView(buildRootView())
-        startAndConnectEngine()
+        applyIncomingLinkIfAny(intent)
+
+        // 待首帧窗口附着后再按当前模式启动（本机引擎或远程查看器），避免部分 Android 12+ 机型在 onCreate 竞态拦截 FGS
+        window.decorView.post {
+            if (!isFinishing && !isDestroyed) {
+                bootByCurrentMode()
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null && applyIncomingLinkIfAny(intent)) {
+            bootByCurrentMode()
+        }
     }
 
     override fun onStart() {
@@ -77,7 +108,7 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         if (this::webView.isInitialized) {
-            // 退到后台冻结 WebView 渲染/定时器，不占用前台 CPU；独立 :engine 进程不受影响继续 7x24 挂机
+            // 退到后台冻结 WebView 渲染/定时器，不占用前台 CPU；本机模式下独立 :engine 进程不受影响继续 7x24 挂机
             webView.onPause()
             webView.pauseTimers()
         }
@@ -128,7 +159,34 @@ class MainActivity : Activity() {
                 null
             }
             cb.onReceiveValue(uris)
+            return
         }
+        if (requestCode == REQ_QR_SCAN && resultCode == RESULT_OK && data != null) {
+            val raw = data.getStringExtra(QrScanActivity.EXTRA_QR_TEXT).orEmpty()
+            val parsed = AppConfig.parseRemoteInput(raw)
+            if (parsed == null) {
+                Toast.makeText(this, "未识别到有效的 SteveDeck 连接地址", Toast.LENGTH_LONG).show()
+                return
+            }
+            saveAndConnectRemote(parsed)
+        }
+    }
+
+    /** 处理外部通过 mcbot:// 或 mcbot+https:// 唤起本 App 的深度链接。 */
+    private fun applyIncomingLinkIfAny(intent: Intent?): Boolean {
+        val dataStr = intent?.dataString?.trim().orEmpty()
+        if (dataStr.isEmpty()) return false
+        val parsed = AppConfig.parseRemoteInput(dataStr) ?: return false
+        val cfg = AppConfig.load(this)
+        AppConfig.save(
+            this,
+            cfg.copy(
+                mode = AppConfig.MODE_REMOTE,
+                remoteUrl = parsed.baseUrl,
+                remoteToken = parsed.token,
+            ),
+        )
+        return true
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -152,7 +210,7 @@ class MainActivity : Activity() {
             )
         }
 
-        // 顶部精简原生控制栏（40dp）：云手机一键看状态 / 开局域网控制 / 看日志 / 重启 / 停止
+        // 顶部精简原生控制栏（40dp）：支持「本机挂机」与「远程查看器（Docker/电脑/扫码）」双模式自由切换
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -171,24 +229,33 @@ class MainActivity : Activity() {
             background = circleDrawable("#E3B341")
         }
         statusLabel = TextView(this).apply {
-            text = "引擎启动中"
+            text = "初始化中…"
             textSize = 12f
             setTextColor(Color.parseColor("#E6EDF3"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             maxLines = 1
         }
 
+        toRemoteButton = makePillButton("远程") { showRemoteDialog() }
         lanButton = makePillButton("局域网") { showLanDialog() }
-        val logButton = makePillButton("日志") { showLogDialog() }
-        val restartButton = makePillButton("重启") { confirmRestartEngine() }
-        val stopButton = makePillButton("停止", danger = true) { confirmStopAndExit() }
+        logButton = makePillButton("日志") { showLogDialog() }
+        restartButton = makePillButton("重启") { confirmRestartEngine() }
+        stopButton = makePillButton("停止", danger = true) { confirmStopAndExit() }
+
+        toLocalButton = makePillButton("切本机") { switchToLocalMode() }
+        scanButton = makePillButton("扫码") { launchQrScanner() }
+        editRemoteButton = makePillButton("换远程") { showRemoteDialog() }
 
         topBar.addView(statusDot)
         topBar.addView(statusLabel)
+        topBar.addView(toRemoteButton)
         topBar.addView(lanButton)
         topBar.addView(logButton)
         topBar.addView(restartButton)
         topBar.addView(stopButton)
+        topBar.addView(toLocalButton)
+        topBar.addView(scanButton)
+        topBar.addView(editRemoteButton)
         root.addView(topBar)
 
         val divider = View(this).apply {
@@ -223,8 +290,10 @@ class MainActivity : Activity() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val uri = request?.url ?: return false
                     val host = uri.host ?: ""
-                    // 外部文档/链接交给系统浏览器；本机引擎地址留在 WebView 内
-                    if (host == "127.0.0.1" || host == "localhost") return false
+                    // 本机引擎与当前已连接的远程引擎留在 WebView 内；外部文档/验证链接交给系统浏览器
+                    if (host == "127.0.0.1" || host == "localhost" || (allowedWebHost != null && host.equals(allowedWebHost, ignoreCase = true))) {
+                        return false
+                    }
                     if (uri.scheme == "http" || uri.scheme == "https") {
                         try {
                             startActivity(Intent(Intent.ACTION_VIEW, uri))
@@ -234,8 +303,47 @@ class MainActivity : Activity() {
                     }
                     return false
                 }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?,
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame == true) {
+                        val desc = error?.description?.toString() ?: "未知错误"
+                        AppConfig.appendLog(
+                            this@MainActivity,
+                            "WebView",
+                            "页面加载失败 (${error?.errorCode}): $desc url=${request.url}",
+                        )
+                        val cfg = AppConfig.load(this@MainActivity)
+                        if (cfg.mode == AppConfig.MODE_REMOTE) {
+                            mainHandler.post {
+                                statusDot.background = circleDrawable("#F85149")
+                                statusLabel.text = "远程不可达"
+                                loadingTitle.text = "无法打开远程引擎"
+                                loadingDetail.text = "${cfg.remoteUrl}\n$desc\n\n请检查 Docker/服务器是否运行且手机与引擎网络互通"
+                                rebuildLoadingActions(isRemote = true)
+                                loadingActionRow.visibility = View.VISIBLE
+                                loadingOverlay.visibility = View.VISIBLE
+                            }
+                        }
+                    }
+                }
             }
             webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                    if (consoleMessage != null && consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                        AppConfig.appendLog(
+                            this@MainActivity,
+                            "WebConsole",
+                            "${consoleMessage.message()} (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()})",
+                        )
+                    }
+                    return super.onConsoleMessage(consoleMessage)
+                }
+
                 override fun onShowFileChooser(
                     webView: WebView?,
                     filePathCallback: ValueCallback<Array<Uri>>?,
@@ -279,7 +387,7 @@ class MainActivity : Activity() {
             }
         }
         loadingTitle = TextView(this).apply {
-            text = "正在启动 SteveDeck 挂机引擎…"
+            text = "正在启动 SteveDeck…"
             textSize = 16f
             setTextColor(Color.parseColor("#E6EDF3"))
             gravity = Gravity.CENTER
@@ -295,8 +403,6 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             visibility = View.GONE
-            addView(makePillButton("重试启动") { startAndConnectEngine() })
-            addView(makePillButton("查看日志") { showLogDialog() })
         }
 
         loadingOverlay.addView(spinner)
@@ -306,8 +412,22 @@ class MainActivity : Activity() {
         contentFrame.addView(loadingOverlay)
 
         root.addView(contentFrame)
-        refreshLanButtonStyle()
+        refreshTopBarByConfig(AppConfig.load(this))
         return root
+    }
+
+    private fun rebuildLoadingActions(isRemote: Boolean) {
+        loadingActionRow.removeAllViews()
+        if (isRemote) {
+            loadingActionRow.addView(makePillButton("重试连接") { bootByCurrentMode() })
+            loadingActionRow.addView(makePillButton("扫码重连") { launchQrScanner() })
+            loadingActionRow.addView(makePillButton("修改地址") { showRemoteDialog() })
+            loadingActionRow.addView(makePillButton("切回本机") { switchToLocalMode() })
+        } else {
+            loadingActionRow.addView(makePillButton("重试启动") { startAndConnectEngine() })
+            loadingActionRow.addView(makePillButton("连远程/Docker") { showRemoteDialog() })
+            loadingActionRow.addView(makePillButton("查看日志") { showLogDialog() })
+        }
     }
 
     private fun makePillButton(text: String, danger: Boolean = false, onClick: () -> Unit): TextView {
@@ -321,7 +441,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                marginStart = dp(6)
+                marginStart = dp(5)
             }
             setOnClickListener { onClick() }
         }
@@ -338,25 +458,91 @@ class MainActivity : Activity() {
         setColor(Color.parseColor(hex))
     }
 
-    private fun refreshLanButtonStyle() {
-        val cfg = AppConfig.load(this)
-        if (cfg.lanEnabled) {
-            lanButton.text = "局域网:开"
-            lanButton.setTextColor(Color.parseColor("#3FB950"))
-            lanButton.background = pillDrawable("#163022")
-        } else {
-            lanButton.text = "局域网"
-            lanButton.setTextColor(Color.parseColor("#C9D1D9"))
-            lanButton.background = pillDrawable("#21262D")
+    private fun refreshTopBarByConfig(cfg: AndroidEngineConfig) {
+        val isRemote = cfg.mode == AppConfig.MODE_REMOTE && cfg.remoteUrl.isNotBlank()
+        toRemoteButton.visibility = if (isRemote) View.GONE else View.VISIBLE
+        lanButton.visibility = if (isRemote) View.GONE else View.VISIBLE
+        logButton.visibility = if (isRemote) View.GONE else View.VISIBLE
+        restartButton.visibility = if (isRemote) View.GONE else View.VISIBLE
+        stopButton.visibility = if (isRemote) View.GONE else View.VISIBLE
+
+        toLocalButton.visibility = if (isRemote) View.VISIBLE else View.GONE
+        scanButton.visibility = if (isRemote) View.VISIBLE else View.GONE
+        editRemoteButton.visibility = if (isRemote) View.VISIBLE else View.GONE
+
+        if (!isRemote) {
+            if (cfg.lanEnabled) {
+                lanButton.text = "局域网:开"
+                lanButton.setTextColor(Color.parseColor("#3FB950"))
+                lanButton.background = pillDrawable("#163022")
+            } else {
+                lanButton.text = "局域网"
+                lanButton.setTextColor(Color.parseColor("#C9D1D9"))
+                lanButton.background = pillDrawable("#21262D")
+            }
         }
     }
 
+    private fun bootByCurrentMode() {
+        val cfg = AppConfig.load(this)
+        refreshTopBarByConfig(cfg)
+        if (cfg.mode == AppConfig.MODE_REMOTE && cfg.remoteUrl.isNotBlank()) {
+            connectRemoteViewer(cfg)
+        } else {
+            startAndConnectEngine()
+        }
+    }
+
+    /** 远程查看器模式：不启动本机 Node 引擎，直接连接 Docker / 云服务器 / 其他手机上的 SteveDeck 引擎。 */
+    private fun connectRemoteViewer(cfg: AndroidEngineConfig) {
+        val gen = bootGeneration.incrementAndGet()
+        uiLoaded = false
+        // 切到远程模式时停掉本机后台挂机服务，节省手机内存与电量
+        EngineService.stop(this)
+
+        val remoteUri = Uri.parse(cfg.remoteUrl)
+        val hostLabel = buildString {
+            append(remoteUri.host ?: cfg.remoteUrl)
+            if (remoteUri.port > 0) append(":${remoteUri.port}")
+        }
+        allowedWebHost = remoteUri.host
+
+        statusDot.background = circleDrawable("#58A6FF")
+        statusLabel.text = "连接远程 · $hostLabel"
+        loadingTitle.text = "正在连接远程引擎…"
+        loadingDetail.text = cfg.remoteUrl
+        rebuildLoadingActions(isRemote = true)
+        loadingActionRow.visibility = View.GONE
+        loadingOverlay.visibility = View.VISIBLE
+
+        val targetUrl = AppConfig.buildViewerUrl(cfg.remoteUrl, cfg.remoteToken)
+        Thread({
+            val ok = try {
+                probeHealth(URL("${cfg.remoteUrl.trimEnd('/')}/health"), timeoutMs = 2500)
+            } catch (_: Throwable) {
+                false
+            }
+            mainHandler.post {
+                if (bootGeneration.get() != gen) return@post
+                uiLoaded = true
+                statusDot.background = circleDrawable(if (ok) "#3FB950" else "#E3B341")
+                statusLabel.text = "远程 · $hostLabel"
+                loadingOverlay.visibility = View.GONE
+                webView.stopLoading()
+                webView.loadUrl("about:blank")
+                webView.loadUrl(targetUrl)
+            }
+        }, "stevedeck-remote-probe").start()
+    }
+
+    /** 本机挂机模式：启动内置独立 :engine 进程并加载本地 127.0.0.1 控制台。 */
     private fun startAndConnectEngine() {
         val gen = bootGeneration.incrementAndGet()
         val startAt = System.currentTimeMillis()
         uiLoaded = false
+        allowedWebHost = null
         val cfg = AppConfig.load(this)
-        refreshLanButtonStyle()
+        refreshTopBarByConfig(cfg)
 
         // 覆盖上次可能残留的 error 状态，避免新 :engine 进程尚未写入状态前轮询误判为本次启动失败
         AppConfig.writeState(this, "starting", "正在启动本地挂机引擎…")
@@ -365,14 +551,29 @@ class MainActivity : Activity() {
         statusLabel.text = "引擎启动中…"
         loadingTitle.text = "正在启动 SteveDeck 挂机引擎…"
         loadingDetail.text = "首次打开会解压内置引擎，约需 2~5 秒"
+        rebuildLoadingActions(isRemote = false)
         loadingActionRow.visibility = View.GONE
         loadingOverlay.visibility = View.VISIBLE
 
-        EngineService.start(this)
+        try {
+            EngineService.start(this)
+        } catch (t: Throwable) {
+            val msg = "无法启动后台服务：${t.message ?: t.javaClass.simpleName}"
+            AppConfig.appendLog(this, "MainActivity", msg, t)
+            AppConfig.writeState(this, "error", msg)
+            statusDot.background = circleDrawable("#F85149")
+            statusLabel.text = "启动异常"
+            loadingTitle.text = "后台服务启动受限"
+            loadingDetail.text = "$msg\n请在系统设置中允许 SteveDeck 通知与后台运行后点「重试启动」，或改用「连远程/Docker」"
+            loadingActionRow.visibility = View.VISIBLE
+            return
+        }
 
         Thread({
             val healthUrl = URL("http://127.0.0.1:${cfg.port}/health")
-            val deadline = System.currentTimeMillis() + 60_000L
+            var deadline = System.currentTimeMillis() + 60_000L
+            val hardDeadline = System.currentTimeMillis() + 180_000L
+            var lastProgressAt = startAt
 
             while (bootGeneration.get() == gen && System.currentTimeMillis() < deadline) {
                 val state = AppConfig.readState(this)
@@ -388,22 +589,27 @@ class MainActivity : Activity() {
                     return@Thread
                 }
 
+                // 慢闪存云手机首次解压可能超过 60s：只要状态仍在推进，自动续期最多到 180s
+                if (state.updatedAt > lastProgressAt) {
+                    lastProgressAt = state.updatedAt
+                    deadline = (System.currentTimeMillis() + 45_000L).coerceAtMost(hardDeadline)
+                }
+
                 mainHandler.post {
                     if (bootGeneration.get() != gen) return@post
                     loadingDetail.text = state.message
                 }
 
                 if (probeHealth(healthUrl)) {
-                    val connStr = "mcbot://127.0.0.1:${cfg.port}?token=${cfg.token}"
-                    val targetUrl = "http://127.0.0.1:${cfg.port}/#mcbot=${URLEncoder.encode(connStr, "UTF-8")}"
+                    val targetUrl = AppConfig.buildViewerUrl("http://127.0.0.1:${cfg.port}", cfg.token)
                     mainHandler.post {
                         if (bootGeneration.get() != gen) return@post
                         uiLoaded = true
                         statusDot.background = circleDrawable("#3FB950")
                         statusLabel.text = if (cfg.lanEnabled) {
-                            "运行中 · ${AppConfig.getLanIpv4() ?: "局域网"}:${cfg.port}"
+                            "本机 · ${AppConfig.getLanIpv4() ?: "局域网"}:${cfg.port}"
                         } else {
-                            "运行中 · 本机:${cfg.port}"
+                            "本机 · 127.0.0.1:${cfg.port}"
                         }
                         loadingOverlay.visibility = View.GONE
                         webView.loadUrl(targetUrl)
@@ -430,11 +636,11 @@ class MainActivity : Activity() {
         }, "stevedeck-health-poll").start()
     }
 
-    private fun probeHealth(url: URL): Boolean {
+    private fun probeHealth(url: URL, timeoutMs: Int = 600): Boolean {
         return try {
             val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 600
-                readTimeout = 600
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
                 requestMethod = "GET"
             }
             val ok = conn.responseCode == 200
@@ -443,6 +649,85 @@ class MainActivity : Activity() {
         } catch (_: Throwable) {
             false
         }
+    }
+
+    private fun showRemoteDialog() {
+        val cfg = AppConfig.load(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+
+        val desc = TextView(this).apply {
+            text = "可将手机当成纯查看/遥控器，连接 Docker、服务器或另一台设备上的 SteveDeck 引擎（本机引擎会自动停用省电）。"
+            textSize = 12f
+            setTextColor(Color.parseColor("#8B949E"))
+            setPadding(0, 0, 0, dp(10))
+        }
+        val urlInput = EditText(this).apply {
+            hint = "地址或连接串（如 192.168.1.10:8723 或 mcbot://...）"
+            setText(cfg.remoteUrl)
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val tokenInput = EditText(this).apply {
+            hint = "访问令牌（粘贴连接串或扫码时可留空）"
+            setText(cfg.remoteToken)
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
+        container.addView(desc)
+        container.addView(urlInput)
+        container.addView(tokenInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("连接远程引擎 / Docker")
+            .setView(container)
+            .setPositiveButton("连接远程") { _, _ ->
+                val parsed = AppConfig.parseRemoteInput(
+                    urlInput.text.toString(),
+                    tokenInput.text.toString(),
+                )
+                if (parsed == null) {
+                    Toast.makeText(this, "请输入有效的引擎地址或 mcbot:// 连接串", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                saveAndConnectRemote(parsed)
+            }
+            .setNeutralButton("扫码连接") { _, _ ->
+                launchQrScanner()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun saveAndConnectRemote(target: ParsedRemoteTarget) {
+        val cfg = AppConfig.load(this)
+        val updated = cfg.copy(
+            mode = AppConfig.MODE_REMOTE,
+            remoteUrl = target.baseUrl,
+            remoteToken = target.token,
+        )
+        AppConfig.save(this, updated)
+        refreshTopBarByConfig(updated)
+        connectRemoteViewer(updated)
+    }
+
+    private fun switchToLocalMode() {
+        val cfg = AppConfig.load(this)
+        val updated = cfg.copy(mode = AppConfig.MODE_LOCAL)
+        AppConfig.save(this, updated)
+        if (this::webView.isInitialized) {
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+        }
+        refreshTopBarByConfig(updated)
+        startAndConnectEngine()
+    }
+
+    private fun launchQrScanner() {
+        @Suppress("DEPRECATION")
+        startActivityForResult(Intent(this, QrScanActivity::class.java), REQ_QR_SCAN)
     }
 
     private fun showLanDialog() {
@@ -515,6 +800,10 @@ class MainActivity : Activity() {
     private fun restartEngineNow() {
         bootGeneration.incrementAndGet()
         EngineService.stop(this)
+        if (this::webView.isInitialized) {
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+        }
         statusDot.background = circleDrawable("#E3B341")
         statusLabel.text = "正在重启…"
         loadingOverlay.visibility = View.VISIBLE

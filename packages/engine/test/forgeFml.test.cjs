@@ -102,6 +102,8 @@ test('parseModList: 畸形/截断/超大数量封包安全抛错不卡死', () =
 test('detectPingVersion: 从 SLP 响应精准识别受支持的 MC 版本以省去二次 ping', () => {
   assert.equal(fml.detectPingVersion({ version: { name: '1.12.2', protocol: 340 } }), '1.12.2');
   assert.equal(fml.detectPingVersion({ version: { name: 'Paper 1.20.4', protocol: 765 } }), '1.20.4');
+  // proto=47 首位是 1.8.9，但支持表里是 1.8.8，应遍历命中 1.8.8
+  assert.equal(fml.detectPingVersion({ version: { name: 'Spigot 1.8.9', protocol: 47 } }), '1.8.8');
   assert.equal(fml.detectPingVersion({ version: { name: 'Unknown', protocol: 999999 } }), undefined);
   assert.equal(fml.detectPingVersion(null), undefined);
 });

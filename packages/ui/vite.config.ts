@@ -19,6 +19,7 @@ export default defineConfig({
   },
   build: {
     outDir: "dist",
+    target: "chrome64",
     sourcemap: true,
     rollupOptions: {
       output: {

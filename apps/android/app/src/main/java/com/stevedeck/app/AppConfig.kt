@@ -1,18 +1,34 @@
 package com.stevedeck.app
 
 import android.content.Context
+import android.net.Uri
+import android.os.Process
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class AndroidEngineConfig(
     val port: Int = 8723,
     val token: String,
     val lanEnabled: Boolean = false,
     val maxHeapMb: Int = 384,
+    val mode: String = AppConfig.MODE_LOCAL,
+    val remoteUrl: String = "",
+    val remoteToken: String = "",
+)
+
+data class ParsedRemoteTarget(
+    val baseUrl: String,
+    val token: String,
 )
 
 data class EngineRuntimeState(
@@ -22,6 +38,8 @@ data class EngineRuntimeState(
 )
 
 object AppConfig {
+    const val MODE_LOCAL = "local"
+    const val MODE_REMOTE = "remote"
     private const val CONFIG_FILE = "android-config.json"
     private const val STATE_FILE = "engine-state.json"
 
@@ -47,7 +65,11 @@ object AppConfig {
                 val token = j.optString("token", "").trim().ifEmpty { randomHexToken() }
                 val lan = j.optBoolean("lanEnabled", false)
                 val heap = j.optInt("maxHeapMb", 384).coerceIn(192, 2048)
-                val cfg = AndroidEngineConfig(port, token, lan, heap)
+                val rawMode = j.optString("mode", MODE_LOCAL).trim()
+                val remoteUrl = j.optString("remoteUrl", "").trim()
+                val remoteToken = j.optString("remoteToken", "").trim()
+                val mode = if (rawMode == MODE_REMOTE && remoteUrl.isNotEmpty()) MODE_REMOTE else MODE_LOCAL
+                val cfg = AndroidEngineConfig(port, token, lan, heap, mode, remoteUrl, remoteToken)
                 if (j.optString("token", "").trim().isEmpty()) save(context, cfg)
                 return cfg
             } catch (_: Throwable) {
@@ -66,9 +88,12 @@ object AppConfig {
             put("token", cfg.token)
             put("lanEnabled", cfg.lanEnabled)
             put("maxHeapMb", cfg.maxHeapMb)
+            put("mode", cfg.mode)
+            put("remoteUrl", cfg.remoteUrl)
+            put("remoteToken", cfg.remoteToken)
         }
         val dest = File(context.filesDir, CONFIG_FILE)
-        val tmp = File(context.filesDir, "$CONFIG_FILE.tmp")
+        val tmp = File(context.filesDir, "$CONFIG_FILE.${Process.myPid()}.tmp")
         tmp.writeText(j.toString(2), Charsets.UTF_8)
         if (!tmp.renameTo(dest)) {
             dest.writeText(j.toString(2), Charsets.UTF_8)
@@ -84,11 +109,28 @@ object AppConfig {
                 put("updatedAt", System.currentTimeMillis())
             }
             val dest = File(context.filesDir, STATE_FILE)
-            val tmp = File(context.filesDir, "$STATE_FILE.tmp")
+            val tmp = File(context.filesDir, "$STATE_FILE.${Process.myPid()}.tmp")
             tmp.writeText(j.toString(), Charsets.UTF_8)
             if (!tmp.renameTo(dest)) {
                 dest.writeText(j.toString(), Charsets.UTF_8)
                 tmp.delete()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    @Synchronized
+    fun appendLog(context: Context, tag: String, message: String, error: Throwable? = null) {
+        try {
+            val file = logFile(context)
+            val append = !(file.exists() && file.length() > 2L * 1024L * 1024L)
+            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+            val sb = StringBuilder().append('[').append(ts).append("] [").append(tag).append("] ").append(message).append('\n')
+            if (error != null) {
+                sb.append(error.stackTraceToString()).append('\n')
+            }
+            FileOutputStream(file, append).use { fos ->
+                fos.write(sb.toString().toByteArray(Charsets.UTF_8))
             }
         } catch (_: Throwable) {
         }
@@ -152,5 +194,86 @@ object AppConfig {
         } catch (t: Throwable) {
             "读取日志失败: ${t.message}"
         }
+    }
+
+    /**
+     * 解析远程引擎地址/连接串/二维码内容：
+     * - Docker/引擎网页二维码：http(s)://host:port/#mcbot=mcbot%3A%2F%2F...
+     * - 连接串：mcbot://host:port?token=xxx 或 mcbot+https://host:port?token=xxx
+     * - 普通地址：http(s)://host:port 或 host:port（配合 fallbackToken）
+     */
+    fun parseRemoteInput(rawInput: String, fallbackToken: String = ""): ParsedRemoteTarget? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return null
+        val fallback = fallbackToken.trim()
+
+        // 1. 网页二维码带 #mcbot= 载荷：递归解析内置连接串
+        val hashIdx = trimmed.indexOf("#")
+        if (hashIdx >= 0) {
+            val fragment = trimmed.substring(hashIdx + 1)
+            val m = Regex("(?:^|&)mcbot=([^&]+)").find(fragment)
+            if (m != null) {
+                val decoded = try {
+                    URLDecoder.decode(m.groupValues[1], "UTF-8")
+                } catch (_: Throwable) {
+                    m.groupValues[1]
+                }
+                val parsed = parseRemoteInput(decoded, fallback)
+                if (parsed != null) return parsed
+            }
+        }
+
+        // 2. mcbot:// 或 mcbot+https:// 连接串
+        if (trimmed.startsWith("mcbot://", ignoreCase = true) ||
+            trimmed.startsWith("mcbot+https://", ignoreCase = true)
+        ) {
+            val isHttps = trimmed.startsWith("mcbot+https://", ignoreCase = true)
+            val normalized = if (isHttps) {
+                "https://" + trimmed.substring("mcbot+https://".length)
+            } else {
+                "http://" + trimmed.substring("mcbot://".length)
+            }
+            val uri = Uri.parse(normalized)
+            val host = uri.host?.trim().orEmpty()
+            if (host.isEmpty()) return null
+            val portPart = if (uri.port > 0) ":${uri.port}" else ""
+            val pathPart = uri.encodedPath?.trimEnd('/').orEmpty()
+            val tok = uri.getQueryParameter("token")?.trim().orEmpty().ifEmpty { fallback }
+            val scheme = if (isHttps) "https" else "http"
+            return ParsedRemoteTarget("$scheme://$host$portPart$pathPart", tok)
+        }
+
+        // 3. 普通 URL 或 host:port
+        val withScheme = if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            trimmed
+        } else {
+            "http://$trimmed"
+        }
+        val uri = Uri.parse(withScheme)
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        val host = uri.host?.trim().orEmpty()
+        if (host.isEmpty()) return null
+        val portPart = if (uri.port > 0) ":${uri.port}" else ""
+        val pathPart = uri.encodedPath?.trimEnd('/').orEmpty()
+        val tok = uri.getQueryParameter("token")?.trim().orEmpty().ifEmpty { fallback }
+        return ParsedRemoteTarget("$scheme://$host$portPart$pathPart", tok)
+    }
+
+    /** 构造带 #mcbot= 自动配对参数的 WebView 目标地址（兼容 http 与 https）。 */
+    fun buildViewerUrl(baseUrl: String, token: String): String {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (token.isBlank()) return "$cleanBase/"
+        val connStr = when {
+            cleanBase.startsWith("https://", ignoreCase = true) ->
+                "mcbot+https://${cleanBase.substring(8)}?token=$token"
+            cleanBase.startsWith("http://", ignoreCase = true) ->
+                "mcbot://${cleanBase.substring(7)}?token=$token"
+            else ->
+                "mcbot://$cleanBase?token=$token"
+        }
+        return "$cleanBase/#mcbot=${URLEncoder.encode(connStr, "UTF-8")}"
     }
 }

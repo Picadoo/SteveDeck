@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 单色纯白方块机器人轮廓，严格符合 Android 通知栏 smallIcon 规范（避免 adaptive-icon 导致 startForeground 崩溃） -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4,4h16v16H4V4zM7,9v3h3V9H7zM14,9v3h3V9H14zM9,15v2h6v-2H9z" />
+</vector>

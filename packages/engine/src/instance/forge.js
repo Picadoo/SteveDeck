@@ -89,12 +89,17 @@ function detectPingVersion(res) {
             .sort((a, b) => b.version - a.version);
         const candidates = byProto.concat(guessFromName);
         if (!candidates.length) return undefined;
-        const first = candidates[0];
-        const ver = first?.minecraftVersion;
-        if (!ver) return undefined;
-        // 仅当 minecraft-protocol 明确支持该版本（或其 majorVersion）时才直接复用，其余回退给 mineflayer 自行协商
-        if (supported.size === 0 || supported.has(ver) || (first.majorVersion && supported.has(first.majorVersion))) {
-            return ver;
+        // 遍历候选列表找第一个 minecraft-protocol 明确支持的版本（例如 proto=47 列表首位是 1.8.9，但支持表里是 1.8.8）
+        if (supported.size === 0) {
+            return candidates[0]?.minecraftVersion || undefined;
+        }
+        for (const c of candidates) {
+            const ver = c?.minecraftVersion;
+            if (!ver) continue;
+            if (supported.has(ver)) return ver;
+        }
+        for (const c of candidates) {
+            if (c?.majorVersion && supported.has(c.majorVersion)) return c.majorVersion;
         }
     } catch (_e) { /* ignore */ }
     return undefined;
@@ -165,7 +170,11 @@ module.exports.mixin = {
                     if (err || !res) return finish(null);
                     const parsed = parseForgePing(res);
                     const detectedVersion = detectPingVersion(res);
-                    finish(detectedVersion ? { ...parsed, detectedVersion } : parsed);
+                    const pingMeta = {};
+                    if (detectedVersion) pingMeta.detectedVersion = detectedVersion;
+                    if (typeof res.version?.name === 'string' && res.version.name) pingMeta.pingVersionName = res.version.name;
+                    if (typeof res.version?.protocol === 'number') pingMeta.pingProtocol = res.version.protocol;
+                    finish(Object.keys(pingMeta).length ? { ...parsed, ...pingMeta } : parsed);
                 });
                 pingRequest?.catch?.(() => {});
             };

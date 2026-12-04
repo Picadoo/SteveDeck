@@ -23,8 +23,8 @@ android {
         applicationId = "com.stevedeck.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 106
-        versionName = "0.1.6"
+        versionCode = 107
+        versionName = "0.1.7"
 
         ndk {
             abiFilters.clear()
@@ -92,5 +92,6 @@ android {
 }
 
 dependencies {
-    // 零臃肿依赖：直接使用 Android 原生 Activity / WebView / Notification / Service，构建极快且体积最小
+    // 仅引入纯 Java 二维码解码核心（~500KB，无 GMS 依赖，国产机/云手机离线扫码均可用）；其余全用 Android 原生 API
+    implementation("com.google.zxing:core:3.5.3")
 }

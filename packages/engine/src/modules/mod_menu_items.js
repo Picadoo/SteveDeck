@@ -63,7 +63,7 @@ function dragonMenu(inst, guiName) {
         const field = line.match(/^ {2}(identifier|texts):\s*(.+)$/);
         if (!field) continue;
         const value = field[2].replace(/^(['"])(.*)\1$/, '$2').trim();
-        if (field[1] === 'identifier' && component.name.endsWith('_slot') && /^[\p{L}\p{N}_ -]{1,120}$/u.test(value)) {
+        if (field[1] === 'identifier' && component.name.endsWith('_slot') && /^[A-Za-z0-9_\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF -]{1,120}$/.test(value)) {
             slots.push({ key: value, kind: /^container_\d+$/.test(value) ? 'inventory' : 'dragon',
                 label: /^container_/.test(value) ? component.name.replace(/_slot$/, '') : value.replace(/槽位$/, ''),
                 loaded: false, clickable: !/^container_/.test(value) || /^container_(?:[5-9]|[1-3]\d|4[0-4])$/.test(value) });

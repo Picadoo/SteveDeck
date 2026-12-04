@@ -199,7 +199,28 @@ export default function AddBotDialog({
             </Field>
           </div>
           <Field label="游戏版本（留空自动识别）">
-            <Input value={form.version} onChange={(e) => set("version", e.target.value)} placeholder="自动识别" />
+            <Input
+              value={form.version}
+              onChange={(e) => set("version", e.target.value)}
+              placeholder="自动识别（或点选/手填如 1.20.1）"
+              list="stevedeck-mc-versions"
+            />
+            <datalist id="stevedeck-mc-versions">
+              <option value="1.21.11" />
+              <option value="1.21.8" />
+              <option value="1.21.4" />
+              <option value="1.21.1" />
+              <option value="1.20.6" />
+              <option value="1.20.4" />
+              <option value="1.20.1" />
+              <option value="1.19.4" />
+              <option value="1.19.2" />
+              <option value="1.18.2" />
+              <option value="1.17.1" />
+              <option value="1.16.5" />
+              <option value="1.12.2" />
+              <option value="1.8.8" />
+            </datalist>
           </Field>
         </div>
 
