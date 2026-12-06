@@ -122,6 +122,24 @@ function emitAck(client, ev, payload) {
     check("通知配置 API", false);
   }
 
+  // 12. 自研单端口 3D 视角命名空间 /viewer 鉴权（错令牌拒连，对令牌可连并拒绝离线 bot）
+  try {
+    await new Promise((resolve) => {
+      const badV = io(`${URL}/viewer`, { auth: { token: "wrong" }, reconnection: false });
+      badV.on("connect", () => { check("/viewer 拒绝错误令牌", false); badV.close(); resolve(); });
+      badV.on("connect_error", () => { check("/viewer 拒绝错误令牌", true); badV.close(); resolve(); });
+      setTimeout(resolve, 3000);
+    });
+    const okV = io(`${URL}/viewer`, { auth: { token: TOKEN }, reconnection: false });
+    await new Promise((res) => { okV.on("connect", res); okV.on("connect_error", res); setTimeout(res, 3000); });
+    check("/viewer 正确令牌可连", okV.connected);
+    const joinRes = await emitAck(okV, "viewer:join", { botId: "nonexistent", viewDistance: 3 });
+    check("/viewer 离线 bot 返回友好错误", !!joinRes && joinRes.ok === false);
+    okV.close();
+  } catch (_e) {
+    check("/viewer 命名空间鉴权", false);
+  }
+
   client.close();
   engine.server.close();
   await delay(200);

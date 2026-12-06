@@ -1,0 +1,215 @@
+import zlib from "zlib";
+import { Vec3 } from "vec3";
+import type { VersionVisualMap } from "./blockVisuals";
+
+/**
+ * 极简二进制区块打包器：
+ * 格式（zlib.deflateRaw 压缩前）：
+ *   Header (12 bytes):
+ *     cx: i32LE (区块坐标 x = floor(worldX / 16))
+ *     cz: i32LE (区块坐标 z = floor(worldZ / 16))
+ *     minY: i16LE
+ *     sectionCount: u16LE
+ *   Repeated sectionCount times:
+ *     sy: i16LE          (section 世界 Y 起点，16 的倍数)
+ *     paletteLen: u16LE  (局部调色板长度，>= 1)
+ *     bits: u8           (0 / 1 / 2 / 4 / 8 / 16；bits=0 表示整段单一 visualId，无 data 区)
+ *     palette: u16LE[paletteLen]
+ *     data: ceil(4096 * bits / 8) bytes（小端位流，顺序 y*256 + z*16 + x）
+ */
+
+// 复用临时缓冲区（单线程 Node.js 安全，避免频繁 GC）
+const tmpVisuals = new Uint16Array(4096);
+const tmpLocalIdx = new Uint16Array(4096);
+const tmpPos = new Vec3(0, 0, 0);
+
+export function getVisualIdAt(column: any, x: number, y: number, z: number, visualMap: VersionVisualMap): number {
+  tmpPos.x = x & 15;
+  tmpPos.y = y;
+  tmpPos.z = z & 15;
+  let sid = 0;
+  try {
+    if (typeof column.getBlockStateId === "function") {
+      sid = column.getBlockStateId(tmpPos) | 0;
+    } else if (typeof column.getBlockType === "function") {
+      const t = column.getBlockType(tmpPos) | 0;
+      const d = typeof column.getBlockData === "function" ? column.getBlockData(tmpPos) | 0 : 0;
+      sid = (t << 4) | (d & 15);
+    }
+  } catch {
+    return 0;
+  }
+  if (sid <= 0 || sid >= visualMap.stateToVisual.length) return 0;
+  return visualMap.stateToVisual[sid] || 0;
+}
+
+export function resolveBlockUpdateVisualId(
+  block: any,
+  visualMap: VersionVisualMap,
+): number {
+  if (!block) return 0;
+  const sid =
+    typeof block.stateId === "number"
+      ? block.stateId
+      : typeof block.type === "number"
+        ? (block.type << 4) | ((block.metadata ?? 0) & 15)
+        : 0;
+  if (sid > 0 && sid < visualMap.stateToVisual.length) {
+    const v = visualMap.stateToVisual[sid];
+    if (v !== undefined) return v;
+  }
+  if (typeof block.name === "string") {
+    return visualMap.nameToVisual.get(block.name) ?? 0;
+  }
+  return 0;
+}
+
+function bitsForPalette(len: number): number {
+  if (len <= 1) return 0;
+  if (len <= 2) return 1;
+  if (len <= 4) return 2;
+  if (len <= 16) return 4;
+  if (len <= 256) return 8;
+  return 16;
+}
+
+/**
+ * 将一个 prismarine-chunk column 编码为 deflateRaw 压缩二进制 Buffer。
+ * 若整个区块为空（无任何非空气方块），仍返回 0-section 头以便客户端清除旧区块。
+ */
+export function packChunkColumn(
+  cx: number,
+  cz: number,
+  column: any,
+  visualMap: VersionVisualMap,
+): Buffer {
+  const minY = typeof column?.minY === "number" ? column.minY : 0;
+  const worldHeight = typeof column?.worldHeight === "number" ? column.worldHeight : 256;
+  const numSections = Math.floor(worldHeight / 16);
+  const sectionsArr = Array.isArray(column?.sections) ? column.sections : null;
+  const isOpaque = visualMap.isOpaque;
+
+  const encodedSections: Buffer[] = [];
+
+  for (let si = 0; si < numSections; si++) {
+    // 空 section 快速跳过（0 开销）
+    if (sectionsArr && !sectionsArr[si]) continue;
+
+    const sy = minY + si * 16;
+    let hasNonAir = false;
+
+    let i = 0;
+    for (let dy = 0; dy < 16; dy++) {
+      const y = sy + dy;
+      for (let dz = 0; dz < 16; dz++) {
+        for (let dx = 0; dx < 16; dx++) {
+          const vid = getVisualIdAt(column, dx, y, dz, visualMap);
+          tmpVisuals[i++] = vid;
+          if (vid !== 0) hasNonAir = true;
+        }
+      }
+    }
+    if (!hasNonAir) continue;
+
+    // 内部完全不可见实心体归并（仅替换 1..14 内部且 6 邻居全为实心的方块）：
+    // 绝不影响任何可见表面或边界剔除，同时把地下实心矿石/杂岩压成单一颜色，deflate 体积骤降！
+    let fillVisual = 0;
+    for (let dy = 1; dy < 15; dy++) {
+      const yOff = dy << 8;
+      for (let dz = 1; dz < 15; dz++) {
+        const zOff = yOff | (dz << 4);
+        for (let dx = 1; dx < 15; dx++) {
+          const idx = zOff | dx;
+          const v = tmpVisuals[idx];
+          if (!isOpaque[v]) continue;
+          if (
+            isOpaque[tmpVisuals[idx - 1]] &&
+            isOpaque[tmpVisuals[idx + 1]] &&
+            isOpaque[tmpVisuals[idx - 16]] &&
+            isOpaque[tmpVisuals[idx + 16]] &&
+            isOpaque[tmpVisuals[idx - 256]] &&
+            isOpaque[tmpVisuals[idx + 256]]
+          ) {
+            if (fillVisual === 0) fillVisual = v;
+            tmpVisuals[idx] = fillVisual;
+          }
+        }
+      }
+    }
+
+    // 建立局部调色板（通常仅 2~12 种）
+    const localPalette: number[] = [];
+    const v2l = new Map<number, number>();
+    for (let k = 0; k < 4096; k++) {
+      const v = tmpVisuals[k];
+      let li = v2l.get(v);
+      if (li === undefined) {
+        li = localPalette.length;
+        localPalette.push(v);
+        v2l.set(v, li);
+      }
+      tmpLocalIdx[k] = li;
+    }
+
+    const paletteLen = localPalette.length;
+    const bits = bitsForPalette(paletteLen);
+    const dataBytes = bits === 0 ? 0 : (4096 * bits) >> 3;
+    const secBuf = Buffer.allocUnsafe(5 + paletteLen * 2 + dataBytes);
+
+    secBuf.writeInt16LE(sy, 0);
+    secBuf.writeUInt16LE(paletteLen, 2);
+    secBuf[4] = bits;
+
+    let off = 5;
+    for (let p = 0; p < paletteLen; p++) {
+      secBuf.writeUInt16LE(localPalette[p], off);
+      off += 2;
+    }
+
+    if (bits === 1) {
+      for (let k = 0; k < 4096; k += 8) {
+        secBuf[off++] =
+          tmpLocalIdx[k] |
+          (tmpLocalIdx[k + 1] << 1) |
+          (tmpLocalIdx[k + 2] << 2) |
+          (tmpLocalIdx[k + 3] << 3) |
+          (tmpLocalIdx[k + 4] << 4) |
+          (tmpLocalIdx[k + 5] << 5) |
+          (tmpLocalIdx[k + 6] << 6) |
+          (tmpLocalIdx[k + 7] << 7);
+      }
+    } else if (bits === 2) {
+      for (let k = 0; k < 4096; k += 4) {
+        secBuf[off++] =
+          tmpLocalIdx[k] |
+          (tmpLocalIdx[k + 1] << 2) |
+          (tmpLocalIdx[k + 2] << 4) |
+          (tmpLocalIdx[k + 3] << 6);
+      }
+    } else if (bits === 4) {
+      for (let k = 0; k < 4096; k += 2) {
+        secBuf[off++] = tmpLocalIdx[k] | (tmpLocalIdx[k + 1] << 4);
+      }
+    } else if (bits === 8) {
+      for (let k = 0; k < 4096; k++) {
+        secBuf[off++] = tmpLocalIdx[k];
+      }
+    } else if (bits === 16) {
+      for (let k = 0; k < 4096; k++) {
+        secBuf.writeUInt16LE(tmpLocalIdx[k], off);
+        off += 2;
+      }
+    }
+
+    encodedSections.push(secBuf);
+  }
+
+  const header = Buffer.allocUnsafe(12);
+  header.writeInt32LE(cx, 0);
+  header.writeInt32LE(cz, 4);
+  header.writeInt16LE(minY, 8);
+  header.writeUInt16LE(encodedSections.length, 10);
+
+  const raw = Buffer.concat([header, ...encodedSections]);
+  return zlib.deflateRawSync(raw, { level: 6 });
+}

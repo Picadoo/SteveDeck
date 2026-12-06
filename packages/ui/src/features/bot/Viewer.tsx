@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   User,
   Users,
@@ -19,6 +19,10 @@ import {
   Trash2,
   ScrollText,
   Square,
+  Sparkles,
+  Hand,
+  Swords,
+  X,
 } from "lucide-react";
 import { Button, Input } from "@/components/ui/primitives";
 import Joystick, { HoldButton } from "@/components/Joystick";
@@ -30,6 +34,25 @@ import { MODULES } from "./moduleDefs";
 import ChatOverlay from "./ChatOverlay";
 import { cn } from "@/lib/cn";
 import type { BotSummary, ScriptSummary } from "@mcbot/protocol";
+import type { ViewerPickResult } from "@/features/viewer/LightViewerCanvas";
+
+function entityKindLabel(kind: number): string {
+  switch (kind) {
+    case 0:
+      return "玩家 / NPC";
+    case 1:
+      return "敌对生物";
+    case 2:
+      return "友好生物";
+    case 3:
+      return "掉落物";
+    default:
+      return "实体";
+  }
+}
+
+// 按需懒加载自研 WebGL1 轻量渲染器（零 Three.js、零 iframe；未开视角时主包 0 增量）
+const LightViewerCanvas = lazy(() => import("@/features/viewer/LightViewerCanvas"));
 
 // 踩点列表：按 bot 存 localStorage（跨弹出/收起/刷新保留），上限 50 个
 type Mark = { x: number; y: number; z: number; at: number };
@@ -51,22 +74,21 @@ function saveMarks(botId: string, m: Mark[]): void {
 }
 
 /**
- * 机器人实时视角（同一组件，可内嵌可弹出放大）。看 / 控 / 走三件事彻底分离：
- *  - 第三人称＝自由看：用 prismarine-viewer 原生 OrbitControls 拖动转相机、滚轮缩放。
- *    **不覆盖全屏指针层**，所以转镜头丝滑、不动机器人朝向。
- *  - 第一人称＝转视线：镜头=机器人眼睛，此时才挂全屏拖动层 → 拖动=转机器人 yaw/pitch（转身体即转镜头，自洽）。
+ * 机器人实时视角（自研单端口极轻量 WebGL1，可内嵌可弹出放大）。看 / 控 / 走三件事彻底分离：
+ *  - 第三人称＝自由看：原生指针拖拽旋转相机、滚轮/双指缩放，不改动机器人朝向。
+ *  - 第一人称＝转视线：镜头=机器人眼睛，拖动=转机器人 yaw/pitch（纯前端瞬切，0 流量 0 重载）。
  *  - 走动：摇杆 / 跳 / 左右转（control.set / control.turn），与看/转解耦。
- * 内嵌默认懒启动（按需开渲染服务，省资源）；弹出则自动开。
+ *  - 单端口二进制压缩区块流：直接复用主引擎端口，无需 8800-8803 端口池。
  */
-// 视距（区块数）：直接决定画面范围与带宽/显存/CPU。全局记忆（localStorage），
-// 改变会重启渲染服务并重载 iframe（与切人称同代价）。弱机调低救卡顿，好机调高看更远。
 const DIST_KEY = "mcbot.viewer.dist";
+const FLAT_KEY = "mcbot.viewer.flat";
 const DIST_OPTIONS = [
   { v: 2, label: "近" },
   { v: 3, label: "标准" },
   { v: 5, label: "远" },
   { v: 7, label: "超远" },
 ] as const;
+
 function loadDist(): number {
   try {
     const n = Number(localStorage.getItem(DIST_KEY));
@@ -77,26 +99,12 @@ function loadDist(): number {
   return 3;
 }
 
-// 视角延迟释放：切 tab / 关弹窗不立即停渲染服务，KEEPALIVE 内重新打开则复用
-// （秒回，不重启 worker / 不重渲世界）；超时没回才真停。跨组件 mount 保活，故用模块级 map。
-const VIEWER_KEEPALIVE_MS = 120_000;
-const viewerStopTimers = new Map<string, ReturnType<typeof setTimeout>>();
-function cancelPendingViewerStop(botId: string) {
-  const t = viewerStopTimers.get(botId);
-  if (t) {
-    clearTimeout(t);
-    viewerStopTimers.delete(botId);
+function loadFlat(): boolean {
+  try {
+    return localStorage.getItem(FLAT_KEY) === "1";
+  } catch {
+    return false;
   }
-}
-function scheduleViewerStop(botId: string) {
-  cancelPendingViewerStop(botId);
-  viewerStopTimers.set(
-    botId,
-    setTimeout(() => {
-      viewerStopTimers.delete(botId);
-      cmd.viewer.stop(botId);
-    }, VIEWER_KEEPALIVE_MS),
-  );
 }
 
 export default function Viewer({
@@ -113,34 +121,45 @@ export default function Viewer({
   onPopout?: () => void;
 }) {
   const connUrl = useStore((s) => s.conn.url);
+  const connToken = useStore((s) => s.conn.token);
   const pushToast = useStore((s) => s.pushToast);
   const pushCmd = useStore((s) => s.pushCmd);
+
   const [started, setStarted] = useState(autoStart);
-  const [url, setUrl] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false); // 等待服务端 ack（启动渲染服务）
-  const [frameKey, setFrameKey] = useState(0); // iframe 重载键：变更即强制刷新画面（换端口/重载/复用都靠它必触发 onLoad）
-  const [frameLoading, setFrameLoading] = useState(false); // iframe 引导中（拿到端口→真正渲染好之间），用覆盖层盖住黑屏
-  const [err, setErr] = useState(false);
-  const [nonce, setNonce] = useState(0); // 「重试」：自增触发启动 effect 重跑（重启渲染服务）
-  // 默认第三人称（仿原版 F5）：看得到机器人本体，自由转镜头
+  const [reloadKey, setReloadKey] = useState(0);
   const [firstPerson, setFirstPerson] = useState(false);
   const [viewDist, setViewDist] = useState<number>(loadDist);
+  const [flatColor, setFlatColor] = useState<boolean>(loadFlat);
+  const [trafficKb, setTrafficKb] = useState<number>(0);
+
   const [walk, setWalk] = useState(false); // 操控模式：显示摇杆
-  const [showMods, setShowMods] = useState(false); // 模块快速开关折叠（默认收起，不挤占视角）
-  const [showHelp, setShowHelp] = useState(false); // 操作说明默认收起，点 ? 展开
+  const [showMods, setShowMods] = useState(false); // 模块快速开关折叠
+  const [showHelp, setShowHelp] = useState(false); // 操作说明默认收起
   const [cmdText, setCmdText] = useState("");
-  // 踩点列表 + 脚本快捷条（视角内直接操作，不用切标签页）
+  // 踩点列表 + 脚本快捷条
   const [marks, setMarks] = useState<Mark[]>(() => loadMarks(bot.id));
   const [showMarks, setShowMarks] = useState(false);
   const [showScripts, setShowScripts] = useState(false);
   const [scriptList, setScriptList] = useState<ScriptSummary[]>([]);
-  useEffect(() => setMarks(loadMarks(bot.id)), [bot.id]);
+  const [selectedTarget, setSelectedTarget] = useState<ViewerPickResult | null>(null);
+  const [interacting, setInteracting] = useState(false);
+  const [pickCenterReq, setPickCenterReq] = useState<{ seq: number; mode: "select" | "quickUse" } | null>(null);
+
+  useEffect(() => {
+    setMarks(loadMarks(bot.id));
+    setTrafficKb(0);
+    setSelectedTarget(null);
+  }, [bot.id]);
+
+  useEffect(() => {
+    if (!bot.online) setSelectedTarget(null);
+  }, [bot.online]);
+
   useEffect(() => {
     if (!showScripts) return;
     let alive = true;
     cmd.script.list(bot.id).then((r) => {
       if (alive && r.ok && Array.isArray(r.data)) {
-        // 与脚本页同口径：通用(无 server) + 本服
         setScriptList(r.data.filter((s) => !s.server || s.server === bot.host));
       }
     });
@@ -148,10 +167,11 @@ export default function Viewer({
       alive = false;
     };
   }, [showScripts, bot.id, bot.host, bot.modules.script]);
+
   const lastStates = useRef("");
   const dragRef = useRef<{ x: number; y: number } | null>(null);
-  // 拖动转向 rAF 合帧：pointermove 在高刷鼠标可达 125-1000Hz，逐事件直发 socket
-  // 每次还建一个 8s ack 计时器；改为帧内累加 dx/dy、每帧最多发一次。
+  const dragTapRef = useRef<{ x: number; y: number; at: number; moved: boolean } | null>(null);
+  const pickSeqRef = useRef(0);
   const turnAcc = useRef({ dx: 0, dy: 0, raf: 0 });
   const flushTurn = () => {
     turnAcc.current.raf = 0;
@@ -159,72 +179,20 @@ export default function Viewer({
     if (dx === 0 && dy === 0) return;
     turnAcc.current.dx = 0;
     turnAcc.current.dy = 0;
-    cmd.control.turn(bot.id, dx * 0.012, dy * 0.012); // 水平转身体，竖直俯仰
+    cmd.control.turn(bot.id, dx * 0.012, dy * 0.012);
   };
   const stopDrag = () => {
     dragRef.current = null;
+    dragTapRef.current = null;
     if (turnAcc.current.raf) cancelAnimationFrame(turnAcc.current.raf);
     turnAcc.current = { dx: 0, dy: 0, raf: 0 };
   };
-  // 拖动途中卸载（关弹窗/切 bot）：取消在途 rAF，不给已清理的 bot 再发 turn
   useEffect(
     () => () => {
       if (turnAcc.current.raf) cancelAnimationFrame(turnAcc.current.raf);
     },
     [],
   );
-  const startGen = useRef(0); // 本地「代际」：每次启动 effect 自增，过期 ack 直接丢弃
-
-  // 启动 / 切人称：服务端 startViewer 对同一 bot 幂等 + 原地重启（人称变才换端口），
-  // 所以这里**不再先 stop 后 start**（那是 UIFEAT-2/3 黑屏的根因：晚到的 stop 拆掉新实例）。
-  // 直接调 start，靠本地代际丢弃过期 ack → iframe 必定指向「最后一次 start」的端口。
-  // 真正卸载时才 stop（见下方独立 effect），且服务端代际化会忽略被新 start 取代的过期 stop。
-  useEffect(() => {
-    if (!started) return;
-    cancelPendingViewerStop(bot.id); // 又要看了：取消上次切走时挂起的延迟停止，复用现有渲染服务
-    const gen = ++startGen.current;
-    let cancelled = false;
-    setLoading(true);
-    setErr(false);
-    cmd.viewer.start(bot.id, firstPerson, viewDist).then((r) => {
-      // 已卸载，或已被更晚的一次 start 取代 → 丢弃本次结果，避免把 iframe 切回旧端口
-      if (cancelled || gen !== startGen.current) return;
-      setLoading(false);
-      if (r.ok && r.data?.port) {
-        let host = connUrl.replace(/^https?:\/\//, "").replace(/\/.*$/, "").replace(/:\d+$/, "");
-        try {
-          const parsed = new URL(connUrl);
-          host = parsed.hostname.includes(":") ? `[${parsed.hostname}]` : parsed.hostname;
-        } catch {
-          /* 回退正则提取结果 */
-        }
-        setUrl(`http://${host}:${r.data.port}`);
-        // 盖住「换端口/复用后 iframe 重新引导」的黑屏：升覆盖层，待 iframe onLoad 再揭开。
-        // frameKey 自增 → src 必变 → onLoad 必触发（即便服务端复用同端口也不会卡在加载态）。
-        setFrameKey((k) => k + 1);
-        setFrameLoading(true);
-      } else {
-        setErr(true); // 不退回占位：保留工具条与「重试」，避免抖动误伤
-        setFrameLoading(false);
-        pushToast(r.error || "视角启动失败", "error");
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [started, firstPerson, viewDist, bot.id, nonce]);
-
-  // 组件卸载（切 tab / 切 bot / 关弹窗）：不立即停，挂起延迟释放——2 分钟内切回则复用，
-  // 超时没回才真停。切 tab 配脚本再回来视角秒在，不必重启 worker/重渲世界。
-  // 引擎侧另有「5 分钟无客户端」兜底防页面崩溃泄漏；放大窗口接力打开会 cancelPendingViewerStop 取消挂起停止。
-  useEffect(() => {
-    if (!started) return;
-    return () => {
-      scheduleViewerStop(bot.id);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [started, bot.id]);
 
   // 卸载时停一切操控，避免机器人继续走
   useEffect(() => {
@@ -233,8 +201,7 @@ export default function Viewer({
     };
   }, [bot.id]);
 
-  // 桌面键盘操控：操控模式下 WASD=移动 / 空格=跳 / Shift=疾跑（手机无键盘，无副作用）。
-  // 仅在「操控」开启时挂载，避免劫持普通页面按键；输入框内不拦截；卸载清掉所有按住状态。
+  // 桌面键盘操控：操控模式下 WASD=移动 / 空格=跳 / Shift=疾跑
   useEffect(() => {
     if (!started || !walk) return;
     const MAP: Record<string, string> = {
@@ -271,7 +238,6 @@ export default function Viewer({
     };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
-    // 窗口失焦（Alt+Tab 或点进 iframe 抢走焦点）立刻松开全部按住键，防机器人卡键一直往前冲
     window.addEventListener("blur", releaseAll);
     return () => {
       window.removeEventListener("keydown", down);
@@ -281,32 +247,23 @@ export default function Viewer({
     };
   }, [started, walk, bot.id]);
 
-  // camera-relative 操控（桌面端体验）：iframe 上报相机水平朝向 → 操控模式下让史蒂夫持续
-  // 面朝相机方向，于是原生 WASD（相对史蒂夫）自动变「相对镜头」：W 朝镜头前方走、A/D 相对
-  // 镜头平移、S 朝镜头后退。不操控时不转身（可自由转镜头看四周，史蒂夫不动）。
+  // camera-relative 操控：第三人称相机水平朝向 → 操控模式下让机器人面朝相机方向
   const walkRef = useRef(walk);
   walkRef.current = walk;
-  const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  useEffect(() => {
-    if (!started) return;
-    let lastYaw = NaN;
-    let lastSentAt = 0;
-    const onMsg = (e: MessageEvent) => {
-      if (iframeRef.current && e.source !== iframeRef.current.contentWindow) return;
-      const d = e.data;
-      if (d?.type !== "mcbot:camYaw" || typeof d.yaw !== "number" || !Number.isFinite(d.yaw)) return;
-      if (!walkRef.current) return;
+  const lastCamRef = useRef({ yaw: Number.NaN, at: 0 });
+  const handleCamYaw = useCallback(
+    (yaw: number) => {
+      if (!walkRef.current || !Number.isFinite(yaw)) return;
       const nowMs = Date.now();
-      // 轻度节流（≥50ms 且变化 ≥0.03rad）：避免高刷屏 OrbitControls 每帧直发 144 个 socket ack
-      if (Number.isFinite(lastYaw) && Math.abs(d.yaw - lastYaw) < 0.03 && nowMs - lastSentAt < 200) return;
-      if (nowMs - lastSentAt < 50) return;
-      lastYaw = d.yaw;
-      lastSentAt = nowMs;
-      cmd.control.face(bot.id, d.yaw);
-    };
-    window.addEventListener("message", onMsg);
-    return () => window.removeEventListener("message", onMsg);
-  }, [started, bot.id]);
+      const prev = lastCamRef.current;
+      if (Number.isFinite(prev.yaw) && Math.abs(yaw - prev.yaw) < 0.03 && nowMs - prev.at < 200) return;
+      if (nowMs - prev.at < 60) return;
+      prev.yaw = yaw;
+      prev.at = nowMs;
+      cmd.control.face(bot.id, yaw);
+    },
+    [bot.id],
+  );
 
   const pos = bot.pos;
   const pct = healthPct(bot);
@@ -327,24 +284,87 @@ export default function Viewer({
       cmd.control.set(bot.id, states);
     }
   }
+
   async function send() {
     const m = cmdText.trim();
     if (!m) return;
     setCmdText("");
-    pushCmd(m); // 记入命令历史（与聊天框一致，↑ 可翻）
+    pushCmd(m);
     const r = await cmd.chat(bot.id, m);
     if (!r.ok) pushToast(r.error || "发送失败", "error");
   }
+
   function toggleWalk() {
     const next = !walk;
     setWalk(next);
-    // 不再联动人称：人称是渲染服务的启动参数，切了必然重启+iframe 重载（黑屏一次）。
-    // 补丁后的第三人称镜头本来就跟着机器人走，操控只需把摇杆/键盘挂出来即可；
-    // 想换人称用旁边的人称按钮，各管各的。
-    if (!next) cmd.control.stop(bot.id); // 收起即停
+    if (!next) cmd.control.stop(bot.id);
   }
-  // 踩点：取机器人当前精确坐标 → 追加进踩点列表（可连续踩多个、导出为路线脚本）。
-  // 录制中额外插一条 goto（保持原录制语义）。
+
+  function toggleFlatColor() {
+    const next = !flatColor;
+    setFlatColor(next);
+    try {
+      localStorage.setItem(FLAT_KEY, next ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function interactEntityTarget(t: Extract<ViewerPickResult, { type: "entity" }>) {
+    if (interacting) return;
+    const label = t.name || entityKindLabel(t.kind);
+    setInteracting(true);
+    pushToast(t.dist <= 3.6 ? `正在右键「${label}」…` : `正在走近并右键「${label}」…`, "info");
+    try {
+      const r = await cmd.moduleAction(bot.id, "npc", "interact", { id: t.id }, 20000);
+      if (!r.ok) pushToast(r.error || "交互失败", "error");
+    } finally {
+      setInteracting(false);
+    }
+  }
+
+  async function attackEntityTarget(t: Extract<ViewerPickResult, { type: "entity" }>) {
+    if (interacting) return;
+    setInteracting(true);
+    try {
+      const r = await cmd.moduleAction(bot.id, "entity", "attack", { id: t.id });
+      if (!r.ok) pushToast(r.error || "攻击失败", "error");
+    } finally {
+      setInteracting(false);
+    }
+  }
+
+  async function interactBlockTarget(t: Extract<ViewerPickResult, { type: "block" }>) {
+    if (interacting) return;
+    setInteracting(true);
+    pushToast(
+      t.dist <= 4.2 ? `正在右键方块 (${t.x}, ${t.y}, ${t.z})…` : `正在走近并右键方块 (${t.x}, ${t.y}, ${t.z})…`,
+      "info",
+    );
+    try {
+      const r = await cmd.moduleAction(bot.id, "block", "interact", { x: t.x, y: t.y, z: t.z }, 16000);
+      if (!r.ok) pushToast(r.error || "操作方块失败", "error");
+    } finally {
+      setInteracting(false);
+    }
+  }
+
+  async function gotoCoord(x: number, y: number, z: number) {
+    const gx = Math.round(x);
+    const gy = Math.round(y);
+    const gz = Math.round(z);
+    const r = await cmd.moduleAction(bot.id, "move", "goto", { x: gx, y: gy, z: gz });
+    pushToast(r.ok ? `正在前往 ${gx}, ${gy}, ${gz}…` : r.error || "寻路失败", r.ok ? "success" : "error");
+  }
+
+  function addMarkPoint(x: number, y: number, z: number, note?: string) {
+    const next = [...marks, { x, y, z, at: Date.now() }];
+    setMarks(next);
+    saveMarks(bot.id, next);
+    setShowMarks(true);
+    pushToast(`已踩点 #${next.length} → ${x}, ${y}, ${z}${note ? `（${note}）` : ""}`, "success");
+  }
+
   async function markHere() {
     const r = await cmd.moduleAction<{ x: number; y: number; z: number; recorded: boolean }>(
       bot.id,
@@ -356,22 +376,41 @@ export default function Viewer({
       return;
     }
     const { x, y, z, recorded } = r.data;
-    const next = [...marks, { x, y, z, at: Date.now() }];
-    setMarks(next);
-    saveMarks(bot.id, next);
-    setShowMarks(true);
-    pushToast(`已踩点 #${next.length} → ${x}, ${y}, ${z}${recorded ? "（已加入录制）" : ""}`, "success");
+    addMarkPoint(x, y, z, recorded ? "已加入录制" : undefined);
   }
+
+  const handlePick = (target: ViewerPickResult | null, mode: "select" | "quickUse") => {
+    if (mode === "quickUse") {
+      if (!target) {
+        if (firstPerson) {
+          void cmd.control.tap(bot.id, "use");
+        } else {
+          setSelectedTarget(null);
+        }
+        return;
+      }
+      setSelectedTarget(target);
+      if (target.type === "entity") {
+        void interactEntityTarget(target);
+      } else {
+        void interactBlockTarget(target);
+      }
+      return;
+    }
+    setSelectedTarget(target);
+  };
+
   function removeMark(at: number) {
     const next = marks.filter((m) => m.at !== at);
     setMarks(next);
     saveMarks(bot.id, next);
   }
+
   const clearMarks = useConfirmClick(() => {
     setMarks([]);
     saveMarks(bot.id, []);
   }, 2500, bot.id);
-  // 导出为路线脚本：按踩点顺序 goto（保存到脚本库，可在「脚本」页改名/加动作）
+
   async function exportRoute() {
     if (!marks.length) return;
     const name = `路线 ${new Date().toLocaleTimeString().slice(0, 5)}（${marks.length}点）`;
@@ -382,10 +421,9 @@ export default function Viewer({
       trigger: { type: "manual" },
       steps: marks.map((m) => ({ do: "goto", x: m.x, y: m.y, z: m.z })),
     } as never);
-    pushToast(r.ok ? `已导出「${name}」到脚本库` : (r.error || "导出失败"), r.ok ? "success" : "error");
+    pushToast(r.ok ? `已导出「${name}」到脚本库` : r.error || "导出失败", r.ok ? "success" : "error");
   }
 
-  // 仅第一人称挂全屏拖动转向层（镜头=机器人视线，拖动=转身体+俯仰）
   const dragTurn = firstPerson;
 
   if (!started) {
@@ -400,7 +438,7 @@ export default function Viewer({
           <Play className="h-4 w-4" /> 开启实时画面
         </Button>
         <p className="px-6 text-center text-[11px] leading-relaxed">
-          按需开启（会启动一个轻量渲染服务，不看时关掉省资源）
+          极致轻量自研 3D 视角（单端口二进制压缩流，低带宽秒开）
         </p>
       </div>
     );
@@ -408,71 +446,79 @@ export default function Viewer({
 
   return (
     <div className="space-y-2">
-      <div className={cn("relative w-full overflow-hidden rounded-lg border border-border bg-black", frameClass)}>
-        {url ? (
-          <iframe
-            ref={iframeRef}
-            src={`${url}?k=${frameKey}`}
-            onLoad={() => setFrameLoading(false)}
-            className="h-full w-full border-0"
-            title="bot-view"
-            allow="fullscreen"
-          />
+      <div className={cn("relative w-full overflow-hidden rounded-lg border border-border bg-[#94c7f5]", frameClass)}>
+        {bot.online ? (
+          <Suspense
+            fallback={
+              <div className="flex h-full items-center justify-center gap-2 bg-surface-2/80 text-sm text-muted">
+                <RefreshCw className="h-4 w-4 animate-spin" />
+                加载 3D 渲染器…
+              </div>
+            }
+          >
+            <LightViewerCanvas
+              connUrl={connUrl}
+              token={connToken}
+              botId={bot.id}
+              firstPerson={firstPerson}
+              viewDist={viewDist}
+              flatColor={flatColor}
+              reloadKey={reloadKey}
+              selectedTarget={
+                selectedTarget
+                  ? selectedTarget.type === "entity"
+                    ? { type: "entity", id: selectedTarget.id }
+                    : { type: "block", x: selectedTarget.x, y: selectedTarget.y, z: selectedTarget.z }
+                  : null
+              }
+              pickCenterReq={pickCenterReq}
+              onPick={handlePick}
+              onCamYaw={handleCamYaw}
+              onTrafficKb={setTrafficKb}
+            />
+          </Suspense>
         ) : (
-          <div className="flex h-full items-center justify-center text-sm text-muted">
-            {loading ? "正在启动视角…" : "未启动"}
-          </div>
+          <div className="flex h-full items-center justify-center bg-black/75 text-sm text-muted">机器人当前离线</div>
         )}
 
-        {/* 画面引导覆盖层：盖住换端口/重载/复用时 prismarine 重新拉区块的黑屏，iframe onLoad 后揭开。
-            z 低于工具条(z-20)，加载时仍可点人称/放大/重载。 */}
-        {url && (loading || frameLoading) && !err && (
-          <div className="pointer-events-none absolute inset-0 z-[15] flex items-center justify-center gap-2 bg-surface-2/80 text-sm text-muted backdrop-blur-sm">
-            <RefreshCw className="h-4 w-4 animate-spin" />
-            画面加载中…
-          </div>
-        )}
+        {/* 悬浮字幕 */}
+        <ChatOverlay botId={bot.id} />
 
-        {/* 启动失败覆盖层：不退回占位，原地重试 */}
-        {err && (
-          <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 bg-black/70 text-sm text-white">
-            <span>视角启动失败</span>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => {
-                setErr(false);
-                setNonce((n) => n + 1);
-              }}
-            >
-              重试
-            </Button>
-          </div>
-        )}
-
-        {/* 悬浮字幕：聊天/actionbar/错误浮在画面上几秒淡出——点脚本/发指令不用切控制台就能看到反馈 */}
-        {url && <ChatOverlay botId={bot.id} />}
-
-        {/* 坐标 / 状态浮层 */}
+        {/* 坐标 / 状态 / 流量浮层 */}
         {pos && (
-          <div className="pointer-events-none absolute left-2 top-2 flex items-center gap-2.5 rounded-md bg-black/55 px-2.5 py-1 font-mono text-[11px] text-white shadow">
-            <span className="flex items-center gap-1">
-              <MapPin className="h-3 w-3 text-emerald-400" />
-              {pos.x}, {pos.y}, {pos.z}
+          <div className="pointer-events-none absolute left-1.5 top-1.5 z-20 flex max-w-[48%] items-center gap-1.5 truncate rounded-md bg-black/55 px-1.5 py-0.5 font-mono text-[10px] text-white shadow sm:left-2 sm:top-2 sm:max-w-[52%] sm:gap-2.5 sm:px-2.5 sm:py-1 sm:text-[11px]">
+            <span className="flex min-w-0 items-center gap-0.5 truncate sm:gap-1">
+              <MapPin className="h-3 w-3 shrink-0 text-emerald-400" />
+              <span className="truncate">
+                {pos.x},{pos.y},{pos.z}
+              </span>
             </span>
-            <span className="flex items-center gap-1">
+            <span className="flex shrink-0 items-center gap-0.5 sm:gap-1">
               <Heart className="h-3 w-3 text-rose-400" />
               {pct ?? "-"}%
             </span>
-            <span className="flex items-center gap-1">
+            <span className="flex shrink-0 items-center gap-0.5 sm:gap-1">
               <Drumstick className="h-3 w-3 text-amber-400" />
               {bot.food ?? "-"}
             </span>
+            {trafficKb > 0 && (
+              <span className="hidden shrink-0 text-[10px] text-white/75 sm:inline">
+                {trafficKb >= 1024 ? `${(trafficKb / 1024).toFixed(2)} MB` : `${trafficKb} KB`}
+              </span>
+            )}
           </div>
         )}
 
-        {/* 工具条（右上）：视距 + 人称切换 + 放大（内嵌时） */}
-        <div className="absolute right-2 top-2 z-20 flex items-center gap-1">
+        {/* 工具条（右上）：画质 + 视距 + 人称瞬切 + 放大 */}
+        <div className="absolute right-1.5 top-1.5 z-20 flex items-center gap-1 sm:right-2 sm:top-2">
+          <button
+            type="button"
+            onClick={toggleFlatColor}
+            title={flatColor ? "当前极速纯色（点击切回 1.12 像素贴图）" : "当前 1.12 像素贴图（点击切极速纯色更省 GPU）"}
+            className="flex items-center gap-1 rounded-md bg-black/55 px-1.5 py-0.5 text-[10px] text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
+          >
+            <Sparkles className="h-3 w-3" /> {flatColor ? "纯色" : "材质"}
+          </button>
           <select
             value={viewDist}
             onChange={(e) => {
@@ -484,8 +530,8 @@ export default function Viewer({
                 /* ignore */
               }
             }}
-            title="视距（区块数）：调低更流畅省流量，调高看得更远（切换会重载画面）"
-            className="cursor-pointer appearance-none rounded-md border-0 bg-black/55 px-2 py-1 text-[11px] text-white outline-none transition-colors hover:bg-black/75"
+            title="视距（区块数）：实时增量调整，不重连"
+            className="cursor-pointer appearance-none rounded-md border-0 bg-black/55 px-1.5 py-0.5 text-[10px] text-white outline-none transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
           >
             {DIST_OPTIONS.map((o) => (
               <option key={o.v} value={o.v} className="bg-neutral-900 text-white">
@@ -493,12 +539,12 @@ export default function Viewer({
               </option>
             ))}
           </select>
-          {/* 驾驶(操控)时人称被绑定为第一人称，隐藏独立切换避免破坏绑定；观察时才可自由切看法 */}
           {!walk && (
-            <button type="button"
+            <button
+              type="button"
               onClick={() => setFirstPerson((v) => !v)}
-              title={firstPerson ? "切第三人称（自由转镜头）" : "切第一人称（机器人视线）"}
-              className="flex items-center gap-1 rounded-md bg-black/55 px-2 py-1 text-[11px] text-white transition-colors hover:bg-black/75"
+              title={firstPerson ? "切第三人称（自由转镜头，0 流量瞬切）" : "切第一人称（机器人视线，0 流量瞬切）"}
+              className="flex items-center gap-1 rounded-md bg-black/55 px-1.5 py-0.5 text-[10px] text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
             >
               {firstPerson ? (
                 <>
@@ -512,26 +558,42 @@ export default function Viewer({
             </button>
           )}
           {!popout && onPopout && (
-            <button type="button"
+            <button
+              type="button"
               onClick={onPopout}
               title="放大"
-              className="rounded-md bg-black/55 px-2 py-1 text-white transition-colors hover:bg-black/75"
+              className="rounded-md bg-black/55 px-1.5 py-0.5 text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1"
             >
               <Maximize2 className="h-3.5 w-3.5" />
             </button>
           )}
         </div>
 
-        {/* 第一人称：全屏拖动 = 转机器人视线（yaw + pitch） */}
+        {/* 第一人称：全屏拖动 = 转机器人视线（yaw + pitch）；短按准心点选 / 右键直接交互 */}
         {dragTurn && (
           <div
+            role="application"
+            aria-label="第一人称视角操控区"
             className="absolute inset-0 z-[5] cursor-grab touch-none select-none active:cursor-grabbing"
             onPointerDown={(e) => {
+              if (e.pointerType === "mouse" && e.button !== 0) return;
               dragRef.current = { x: e.clientX, y: e.clientY };
-              e.currentTarget.setPointerCapture(e.pointerId);
+              dragTapRef.current = { x: e.clientX, y: e.clientY, at: Date.now(), moved: false };
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                /* ignore */
+              }
             }}
             onPointerMove={(e) => {
               if (!dragRef.current) return;
+              if (
+                dragTapRef.current &&
+                !dragTapRef.current.moved &&
+                Math.hypot(e.clientX - dragTapRef.current.x, e.clientY - dragTapRef.current.y) > 8
+              ) {
+                dragTapRef.current.moved = true;
+              }
               const dx = e.clientX - dragRef.current.x;
               const dy = e.clientY - dragRef.current.y;
               if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
@@ -540,12 +602,140 @@ export default function Viewer({
               turnAcc.current.dy += dy;
               if (!turnAcc.current.raf) turnAcc.current.raf = requestAnimationFrame(flushTurn);
             }}
-            onPointerUp={stopDrag}
+            onPointerUp={(e) => {
+              const tap = dragTapRef.current;
+              const wasTap =
+                e.type === "pointerup" &&
+                tap &&
+                !tap.moved &&
+                (e.pointerType !== "mouse" || e.button === 0) &&
+                Date.now() - tap.at < 350;
+              stopDrag();
+              if (wasTap) {
+                setPickCenterReq({ seq: ++pickSeqRef.current, mode: "select" });
+              }
+            }}
             onPointerCancel={stopDrag}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setPickCenterReq({ seq: ++pickSeqRef.current, mode: "quickUse" });
+            }}
           />
         )}
 
-        {/* 走动摇杆（角落小控件，pointer-events 仅自身，不挡第三人称 orbit / 第一人称转向） */}
+        {/* 第一人称中心准心 + 快捷右键/攻击浮钮 */}
+        {firstPerson && bot.online && (
+          <>
+            <div className="pointer-events-none absolute inset-0 z-[6] flex items-center justify-center">
+              <div className="relative h-4 w-4 opacity-80">
+                <span className="absolute left-1/2 top-0 h-full w-0.5 -translate-x-1/2 bg-white shadow" />
+                <span className="absolute left-0 top-1/2 h-0.5 w-full -translate-y-1/2 bg-white shadow" />
+              </div>
+            </div>
+            <div
+              className={cn(
+                "absolute right-2 z-20 flex items-center gap-1.5",
+                walk ? "bottom-[8.8rem]" : "bottom-2",
+              )}
+            >
+              <button
+                type="button"
+                onClick={() => setPickCenterReq({ seq: ++pickSeqRef.current, mode: "quickUse" })}
+                className="flex items-center gap-1 rounded-md border border-emerald-400/40 bg-emerald-600/85 px-2.5 py-1.5 text-xs font-medium text-white shadow backdrop-blur-sm active:scale-95"
+              >
+                <Hand className="h-3.5 w-3.5" /> 右键交互
+              </button>
+              <button
+                type="button"
+                onClick={() => void cmd.control.tap(bot.id, "attack")}
+                className="flex items-center gap-1 rounded-md border border-rose-400/40 bg-rose-600/80 px-2.5 py-1.5 text-xs font-medium text-white shadow backdrop-blur-sm active:scale-95"
+              >
+                <Swords className="h-3.5 w-3.5" /> 攻击
+              </button>
+            </div>
+          </>
+        )}
+
+        {/* 3D 点选目标浮窗动作条（触屏点选或桌面左键选中 NPC/方块后弹出，支持一键右键/走近/攻击/踩点） */}
+        {selectedTarget && bot.online && (
+          <div
+            className={cn(
+              "absolute left-1/2 z-20 flex max-w-[calc(100%-1rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-lg border border-emerald-400/40 bg-black/75 px-2.5 py-1.5 text-[11px] text-white shadow-lg backdrop-blur-sm",
+              walk ? "bottom-[4.8rem]" : firstPerson ? "bottom-12" : "bottom-2",
+            )}
+          >
+            {selectedTarget.type === "entity" ? (
+              <>
+                <span className="max-w-[11rem] truncate font-medium text-emerald-300">
+                  {selectedTarget.name || entityKindLabel(selectedTarget.kind)}
+                </span>
+                <span className="font-mono text-[10px] text-white/70">{selectedTarget.dist}m</span>
+                <button
+                  type="button"
+                  disabled={interacting}
+                  onClick={() => void interactEntityTarget(selectedTarget)}
+                  className="flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-500 active:scale-95 disabled:opacity-50"
+                >
+                  <Hand className="h-3 w-3" /> 右键交互
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void gotoCoord(selectedTarget.x, selectedTarget.y, selectedTarget.z)}
+                  className="flex items-center gap-1 rounded bg-white/15 px-2 py-0.5 text-[11px] text-white hover:bg-white/25 active:scale-95"
+                >
+                  <Navigation className="h-3 w-3" /> 靠近
+                </button>
+                <button
+                  type="button"
+                  disabled={interacting}
+                  onClick={() => void attackEntityTarget(selectedTarget)}
+                  className="flex items-center gap-1 rounded bg-rose-600/80 px-2 py-0.5 text-[11px] text-white hover:bg-rose-500 active:scale-95 disabled:opacity-50"
+                >
+                  <Swords className="h-3 w-3" /> 攻击
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="font-mono text-emerald-300">
+                  方块 {selectedTarget.x},{selectedTarget.y},{selectedTarget.z}
+                </span>
+                <span className="font-mono text-[10px] text-white/70">{selectedTarget.dist}m</span>
+                <button
+                  type="button"
+                  disabled={interacting}
+                  onClick={() => void interactBlockTarget(selectedTarget)}
+                  className="flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-500 active:scale-95 disabled:opacity-50"
+                >
+                  <Hand className="h-3 w-3" /> 右键方块
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void gotoCoord(selectedTarget.x, selectedTarget.y + 1, selectedTarget.z)}
+                  className="flex items-center gap-1 rounded bg-white/15 px-2 py-0.5 text-[11px] text-white hover:bg-white/25 active:scale-95"
+                >
+                  <Navigation className="h-3 w-3" /> 走过去
+                </button>
+                <button
+                  type="button"
+                  onClick={() => addMarkPoint(selectedTarget.x, selectedTarget.y + 1, selectedTarget.z)}
+                  className="flex items-center gap-1 rounded bg-white/15 px-2 py-0.5 text-[11px] text-white hover:bg-white/25 active:scale-95"
+                >
+                  <MapPin className="h-3 w-3 text-emerald-400" /> 踩点
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              title="取消选中"
+              onClick={() => setSelectedTarget(null)}
+              className="rounded p-0.5 text-white/60 hover:bg-white/15 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* 走动摇杆 */}
         {walk && (
           <div className="pointer-events-none absolute inset-0 z-10">
             <div className="absolute bottom-3 left-3">
@@ -581,12 +771,18 @@ export default function Viewer({
         )}
       </div>
 
-      {/* 控制条：操控 + 踩点 + 重载画面 + 模块快速开关 + 操作说明 */}
+      {/* 控制条 */}
       <div className="flex flex-wrap items-center gap-1.5">
         <Button size="sm" variant={walk ? "primary" : "ghost"} onClick={toggleWalk} disabled={!bot.online}>
           <Gamepad2 className="h-3.5 w-3.5" /> {walk ? "停操控" : "操控"}
         </Button>
-        <Button size="sm" variant="ghost" onClick={markHere} disabled={!bot.online} title="记录当前位置到踩点列表（可连续踩多个，导出为路线脚本）">
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={markHere}
+          disabled={!bot.online}
+          title="记录当前位置到踩点列表（可连续踩多个，导出为路线脚本）"
+        >
           <MapPin className="h-3.5 w-3.5 text-emerald-400" /> 踩点
         </Button>
         {marks.length > 0 && (
@@ -601,11 +797,11 @@ export default function Viewer({
           size="sm"
           variant="ghost"
           onClick={() => {
-            setFrameLoading(true);
-            setFrameKey((k) => k + 1); // 客户端重载 iframe：复位第三人称镜头 / 卡顿花屏时恢复，不重启渲染服务、不影响机器人
+            setTrafficKb(0);
+            setReloadKey((k) => k + 1);
           }}
-          disabled={!url}
-          title="重载画面（复位镜头 / 卡顿花屏时恢复，不影响机器人）"
+          disabled={!bot.online}
+          title="重连视角流并复位镜头（不影响机器人）"
         >
           <RefreshCw className="h-3.5 w-3.5" /> 重载
         </Button>
@@ -617,7 +813,7 @@ export default function Viewer({
           title="停止脚本 + 正在执行的模块 + 移动操控；定时脚本保留（到点照常运行）"
           onClick={async () => {
             const r = await cmd.moduleAction(bot.id, "bot", "stopAll");
-            pushToast(r.ok ? "已停止所有操作（定时脚本保留）" : (r.error || "停止失败"), r.ok ? "success" : "error");
+            pushToast(r.ok ? "已停止所有操作（定时脚本保留）" : r.error || "停止失败", r.ok ? "success" : "error");
           }}
         >
           <Square className="h-3.5 w-3.5" /> 全停
@@ -639,26 +835,31 @@ export default function Viewer({
           ?
         </button>
       </div>
-      {/* 踩点列表：边看边记路，逐点前往 / 删除，整组导出为路线脚本 */}
+
+      {/* 踩点列表 */}
       {showMarks && marks.length > 0 && (
         <div className="rounded-lg border border-border bg-surface-2/40 p-2">
           <div className="max-h-40 space-y-1 overflow-y-auto">
             {marks.map((m, i) => (
               <div key={m.at} className="flex items-center justify-between gap-2 rounded bg-surface px-2 py-1 text-xs">
                 <span className="font-mono tabular-nums text-muted">#{i + 1}</span>
-                <span className="min-w-0 flex-1 truncate font-mono">{m.x}, {m.y}, {m.z}</span>
-                <button type="button"
+                <span className="min-w-0 flex-1 truncate font-mono">
+                  {m.x}, {m.y}, {m.z}
+                </span>
+                <button
+                  type="button"
                   title="前往此点"
                   disabled={!bot.online}
                   onClick={async () => {
                     const r = await cmd.moduleAction(bot.id, "move", "goto", { x: m.x, y: m.y, z: m.z });
-                    pushToast(r.ok ? `前往 #${i + 1}…` : (r.error || "寻路失败"), r.ok ? "success" : "error");
+                    pushToast(r.ok ? `前往 #${i + 1}…` : r.error || "寻路失败", r.ok ? "success" : "error");
                   }}
                   className="rounded p-1 text-muted transition hover:bg-surface-2 hover:text-fg active:scale-90 disabled:opacity-40"
                 >
                   <Navigation className="h-3.5 w-3.5" />
                 </button>
-                <button type="button"
+                <button
+                  type="button"
                   title="删除"
                   onClick={() => removeMark(m.at)}
                   className="rounded p-1 text-muted transition hover:bg-surface-2 hover:text-danger active:scale-90"
@@ -682,7 +883,7 @@ export default function Viewer({
         </div>
       )}
 
-      {/* 脚本快捷条：边看边跑脚本，不用切到「脚本」标签 */}
+      {/* 脚本快捷条 */}
       {showScripts && (
         <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-surface-2/40 p-2">
           {bot.modules.script ? (
@@ -700,12 +901,13 @@ export default function Viewer({
             <span className="px-1 text-[11px] text-muted">本服还没有脚本（「脚本」标签可新建/录制）</span>
           ) : (
             scriptList.slice(0, 12).map((s) => (
-              <button type="button"
+              <button
+                type="button"
                 key={s.name}
                 disabled={!bot.online}
                 onClick={async () => {
                   const r = await cmd.script.start(bot.id, s.name);
-                  pushToast(r.ok ? `运行「${s.name}」` : (r.error || "运行失败"), r.ok ? "success" : "error");
+                  pushToast(r.ok ? `运行「${s.name}」` : r.error || "运行失败", r.ok ? "success" : "error");
                 }}
                 className="flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-xs transition-colors hover:border-accent hover:bg-accent/10 active:scale-95 disabled:opacity-40"
               >
@@ -748,12 +950,13 @@ export default function Viewer({
 
       {showHelp && (
         <p className="rounded-lg border border-border bg-surface-2/40 px-3 py-2 text-[11px] leading-relaxed text-muted">
-          <span className="text-fg">第三人称</span>：拖动转相机（像 F5）、滚轮缩放；
-          <span className="text-fg">第一人称</span>：镜头=机器人视线，拖动转视线。开「操控」后：电脑用 <span className="text-fg">WASD / 空格 / Shift</span>、手机用摇杆走动，按住左右转身；退出操控自动回第三人称。
+          <span className="text-fg">交互</span>：点选（触屏短按/左键）3D 里的 NPC 或方块可弹出操作条（一键右键/靠近/攻击/踩点），电脑端支持直接
+          <span className="text-fg">鼠标右键</span>场景里的 NPC 或箱子/按钮即时交互；
+          <span className="text-fg">第三人称</span>拖动转镜头、滚轮/双指缩放；
+          <span className="text-fg">第一人称</span>自带准心与快捷交互，拖动转视线（0 流量瞬切）。开「操控」后可用 WASD / 手机摇杆走动。
         </p>
       )}
 
-      {/* 弹出放大时：底部全局聊天栏被遮住，这里补一个边看边发指令 */}
       {popout && (
         <form
           onSubmit={(e) => {

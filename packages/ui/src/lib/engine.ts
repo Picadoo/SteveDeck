@@ -18,6 +18,7 @@ import {
   type DataBundle,
 } from "@mcbot/protocol";
 import { useStore } from "@/store/useStore";
+import { decideHealAction } from "./connectHeal";
 
 let socket: Socket | null = null;
 const LS_KEY = "mcbot.connection";
@@ -161,17 +162,19 @@ export async function testNotify(): Promise<{ ok: boolean; error?: string }> {
   }
 }
 
-/** 解析连接串 mcbot://host:port?token=xxx → { url, token } */
+/** 解析连接串 mcbot://host:port?token=xxx 或 mcbot+https://... → { url, token } */
 export function parseConnectionString(input: string): { url: string; token: string } | null {
   const s = input.trim();
-  const m = s.match(/^mcbot:\/\/([^/?#]+)(?:\?token=(.+))?$/i);
+  const m = s.match(/^mcbot(\+https)?:\/\/([^/?#]+)(\/[^?#]*)?(?:\?token=(.+))?$/i);
   if (m) {
-    const host = m[1];
+    const proto = m[1] ? "https" : "http";
+    const host = m[2];
+    const path = (m[3] ?? "").replace(/\/+$/, "");
     // 截断/损坏的连接串（如 token 以裸 % 结尾）会让 decodeURIComponent 抛 URIError，
     // 调用方（连接页/设置页）没包 try——按钮静默失效。解码失败按「格式不对」走常规提示。
     try {
-      const token = decodeURIComponent(m[2] ?? "");
-      return { url: `http://${host}`, token };
+      const token = decodeURIComponent(m[4] ?? "");
+      return { url: `${proto}://${host}${path}`, token };
     } catch {
       return null;
     }
@@ -345,8 +348,218 @@ export async function restartApp(): Promise<void> {
   }
 }
 
-export function connect(url: string, token: string): void {
-  disconnect();
+// ===== 连接自愈与看门狗（后台冻结恢复 / 回环瞬断不回退连接页）=====
+const HEAL_PROBE_TIMEOUT_MS = 2500;
+const HEAL_WAIT_ONLINE_MS = 2500;
+const HEAL_RETRY_INTERVAL_MS = 8000;
+const HEAL_MAX_MISSES = 5;
+
+let userClosed = true;
+let everConnected = false;
+let healInFlight = false;
+let healMissStreak = 0;
+let healWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+let resumeRecheckTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearResumeRecheck(): void {
+  if (resumeRecheckTimer !== null) {
+    clearTimeout(resumeRecheckTimer);
+    resumeRecheckTimer = null;
+  }
+}
+
+function scheduleResumeRecheck(source: "visible" | "app-resume"): void {
+  clearResumeRecheck();
+  // Android pauseTimers() 恢复后，部分僵尸 socket 会在 200ms~1200ms 后才触发 disconnect；
+  // 1.5s 复查可立即命中自愈，不必干等 8s 看门狗周期。
+  resumeRecheckTimer = setTimeout(() => {
+    resumeRecheckTimer = null;
+    if (userClosed) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    const st = useStore.getState().conn;
+    if (st.status === "online" && socket?.connected) return;
+    void healConnection(source).finally(ensureWatchdog);
+  }, 1500);
+}
+
+async function probeEngineHealth(url: string): Promise<boolean> {
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = setTimeout(() => ctrl?.abort(), HEAL_PROBE_TIMEOUT_MS);
+  try {
+    const r = await fetch(`${url}/health`, { cache: "no-store", signal: ctrl?.signal });
+    return r.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function waitOnline(ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (userClosed) return false;
+    if (socket?.connected) return true;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return !!socket?.connected && !userClosed;
+}
+
+function stopWatchdog(): void {
+  if (healWatchdogTimer !== null) {
+    clearInterval(healWatchdogTimer);
+    healWatchdogTimer = null;
+  }
+}
+
+function ensureWatchdog(): void {
+  if (userClosed) {
+    stopWatchdog();
+    return;
+  }
+  const st = useStore.getState().conn;
+  if (st.status === "online" && socket?.connected) {
+    stopWatchdog();
+    return;
+  }
+  if (healMissStreak >= HEAL_MAX_MISSES) {
+    stopWatchdog();
+    return;
+  }
+  if (healWatchdogTimer !== null) return;
+  healWatchdogTimer = setInterval(() => {
+    if (userClosed || healMissStreak >= HEAL_MAX_MISSES) {
+      stopWatchdog();
+      return;
+    }
+    if (typeof document !== "undefined" && document.hidden) return;
+    const cur = useStore.getState().conn;
+    if (cur.status === "online" && socket?.connected) {
+      stopWatchdog();
+      return;
+    }
+    void healConnection("watchdog");
+  }, HEAL_RETRY_INTERVAL_MS);
+}
+
+async function healConnection(source: "watchdog" | "visible" | "app-resume"): Promise<void> {
+  if (source !== "watchdog") healMissStreak = 0;
+  if (healInFlight || userClosed) return;
+  if (source === "watchdog" && typeof document !== "undefined" && document.hidden) return;
+
+  const myEpoch = connectEpoch;
+  const st = useStore.getState().conn;
+  const target = st.url || loadSaved()?.url || "";
+  if (!target) return;
+  const token = st.url ? st.token : (loadSaved()?.token ?? "");
+
+  if (st.status === "online" && socket?.connected) {
+    stopWatchdog();
+    return;
+  }
+
+  healInFlight = true;
+  try {
+    const healthy = await probeEngineHealth(target);
+    if (userClosed || connectEpoch !== myEpoch) return;
+
+    const cur = useStore.getState().conn;
+    const action = decideHealAction({
+      userClosed,
+      status: cur.status,
+      engineHealthy: healthy,
+      socketExists: socket !== null,
+      socketConnected: socket?.connected === true,
+      socketActive: socket?.active === true,
+    });
+
+    if (action === "none") {
+      healMissStreak = 0;
+      stopWatchdog();
+      return;
+    }
+    if (action === "wait") {
+      healMissStreak++;
+      if (healMissStreak >= HEAL_MAX_MISSES) stopWatchdog();
+      return;
+    }
+    if (action === "sync") {
+      everConnected = true;
+      healMissStreak = 0;
+      stopWatchdog();
+      useStore.getState().setConn({ status: "online", error: undefined });
+      return;
+    }
+    if (action === "kick") {
+      if (socket) {
+        socket.connect();
+        if (await waitOnline(HEAL_WAIT_ONLINE_MS)) {
+          healMissStreak = 0;
+          stopWatchdog();
+          return;
+        }
+      }
+      if (userClosed || connectEpoch !== myEpoch) return;
+      if (!healthy) {
+        healMissStreak++;
+        if (healMissStreak >= HEAL_MAX_MISSES) stopWatchdog();
+        return;
+      }
+    }
+
+    // "rebuild" 或引擎健康但 kick 未恢复：无损重建连接（保留日志与机器人列表）；累计上限防 /socket.io/ 被反代拦截时死循环
+    healMissStreak++;
+    const exhausted = healMissStreak >= HEAL_MAX_MISSES;
+    connect(target, token, { preserveSession: true });
+    if (exhausted) stopWatchdog();
+  } finally {
+    healInFlight = false;
+  }
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden || userClosed) return;
+    scheduleResumeRecheck("visible");
+    const st = useStore.getState().conn;
+    if (st.status === "online" && socket?.connected) return;
+    void healConnection("visible").finally(ensureWatchdog);
+  });
+}
+
+if (typeof window !== "undefined") {
+  // Android 壳在 onStart（WebView resumeTimers）后注入：覆盖 Page Visibility 未触发的场景
+  window.addEventListener("stevedeck:resume", () => {
+    if (userClosed) return;
+    scheduleResumeRecheck("app-resume");
+    void healConnection("app-resume").finally(ensureWatchdog);
+  });
+}
+
+function teardownSocket(preserveSession: boolean): void {
+  connectEpoch++; // UICORE-2：打断在途的自动连接
+  clearPendingLogs();
+  if (socket) {
+    socket.removeAllListeners();
+    socket.disconnect();
+    socket = null;
+  }
+  // UICORE-8：显式断开/切换引擎即清 per-bot 映射，防新引擎 id 偶同导致串显旧引擎数据。
+  // 自愈无损重建时 preserveSession=true，不丢失当前日志与机器人列表。
+  if (!preserveSession) {
+    useStore.getState().resetSession();
+  }
+}
+
+export function connect(url: string, token: string, opts?: { preserveSession?: boolean }): void {
+  const preserve = !!opts?.preserveSession;
+  teardownSocket(preserve);
+  userClosed = false;
+  if (!preserve) {
+    healMissStreak = 0;
+    everConnected = false;
+  }
+
   const setConn = useStore.getState().setConn;
   setConn({ status: "connecting", url, token, error: undefined });
 
@@ -364,15 +577,34 @@ export function connect(url: string, token: string): void {
   });
 
   socket.on("connect", () => {
+    everConnected = true;
+    healMissStreak = 0;
+    stopWatchdog();
     setConn({ status: "online", error: undefined });
     saveConn(url, token);
   });
   socket.on("connect_error", (e: Error) => {
-    const msg = e?.message === "unauthorized" ? "访问令牌不正确" : e?.message || "连接失败";
-    setConn({ status: "error", error: msg });
+    const raw = e?.message || "连接失败";
+    if (raw === "unauthorized" || raw === "too many attempts") {
+      stopWatchdog();
+      setConn({
+        status: "error",
+        error: raw === "unauthorized" ? "访问令牌不正确" : "尝试次数过多，请稍后再试",
+      });
+      return;
+    }
+    if (everConnected) {
+      // 掉线重连：留在主界面继续自动重试，不把用户踢回连接页
+      setConn({ status: "connecting", error: raw });
+      ensureWatchdog();
+      return;
+    }
+    setConn({ status: "error", error: raw });
+    ensureWatchdog();
   });
   socket.on("disconnect", () => {
     if (useStore.getState().conn.status === "online") setConn({ status: "connecting" });
+    ensureWatchdog();
   });
 
   socket.on(ServerEvents.ENGINE_INFO, (p: { version: string; protocolVersion: number }) =>
@@ -479,19 +711,17 @@ export function connect(url: string, token: string): void {
       if (key) useStore.getState().setMonitorStats(key, p.stats || {});
     },
   );
+
+  ensureWatchdog();
 }
 
 export function disconnect(): void {
-  connectEpoch++; // UICORE-2：打断在途的自动连接
-  clearPendingLogs();
-  if (socket) {
-    socket.removeAllListeners();
-    socket.disconnect();
-    socket = null;
-  }
-  // UICORE-8：断开/切换引擎即清 per-bot 映射，防新引擎 id 偶同导致串显旧引擎数据。
-  // 仅在显式 disconnect()/connect() 触发（socket.io 的瞬时重连不走这里），故网络抖动不丢日志。
-  useStore.getState().resetSession();
+  userClosed = true;
+  everConnected = false;
+  healMissStreak = 0;
+  clearResumeRecheck();
+  stopWatchdog();
+  teardownSocket(false);
   useStore.getState().setConn({ status: "disconnected" });
 }
 
@@ -535,8 +765,13 @@ export const cmd = {
   exportData: () => emitAck<DataBundle>(ClientCommands.DATA_EXPORT, {}),
   importData: (bundle: unknown) =>
     emitAck<{ bots: number; scripts: number; customScripts: number }>(ClientCommands.DATA_IMPORT, { bundle }),
-  moduleAction: <T = unknown>(id: string, module: string, action: string, args?: Record<string, unknown>) =>
-    emitAck<T>(ClientCommands.MODULE_ACTION, { id, module, action, args }),
+  moduleAction: <T = unknown>(
+    id: string,
+    module: string,
+    action: string,
+    args?: Record<string, unknown>,
+    timeoutMs = 8000,
+  ) => emitAck<T>(ClientCommands.MODULE_ACTION, { id, module, action, args }, timeoutMs),
   dragoncore: {
     inspect: (id: string) => emitAck<import('@mcbot/protocol').DragonCoreInspection>(ClientCommands.MODULE_ACTION,
       { id, module: 'dragoncore', action: 'inspect' }),

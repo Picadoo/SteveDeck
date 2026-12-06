@@ -68,39 +68,209 @@ function parseModList(data) {
     return names;
 }
 
+function getSupportedVersions() {
+    const mc = getMcp();
+    return Array.isArray(mc?.supportedVersions) ? mc.supportedVersions : [];
+}
+
+/** 将候选 MC 版本串（含 1.8.9 / 1.16.4 / 1.7.10 / 1.12.x 等非精确值）收敛到 minecraft-protocol 明确支持的版本。 */
+function resolveSupportedVersion(rawVer, minecraftData, supportedList) {
+    const v = String(rawVer || '').trim();
+    if (!v) return undefined;
+    const supported = Array.isArray(supportedList) ? supportedList : getSupportedVersions();
+    const supportedSet = new Set(supported);
+
+    if (supportedSet.size === 0) {
+        return /\.[xX*]$/.test(v) ? undefined : v;
+    }
+    if (supportedSet.has(v)) return v;
+
+    try {
+        const md = minecraftData || require('minecraft-data');
+        const info = md.versionsByMinecraftVersion?.pc?.[v];
+        if (info) {
+            if (typeof info.version === 'number') {
+                const siblings = md.postNettyVersionsByProtocolVersion?.pc?.[info.version] || [];
+                for (const s of siblings) {
+                    if (s?.minecraftVersion && supportedSet.has(s.minecraftVersion)) {
+                        return s.minecraftVersion;
+                    }
+                }
+            }
+            if (info.majorVersion) {
+                if (supportedSet.has(info.majorVersion)) return info.majorVersion;
+                const byMaj = pickHighestSupportedMajor(info.majorVersion, supported);
+                if (byMaj) return byMaj;
+            }
+        }
+    } catch (_e) { /* ignore */ }
+
+    const m = v.match(/^(1\.\d+)(?:\.(?:\d+|x|X|\*))?$/);
+    if (m) {
+        return pickHighestSupportedMajor(m[1], supported);
+    }
+    return undefined;
+}
+
+function pickHighestSupportedMajor(majorPrefix, supported) {
+    const matches = supported.filter((sv) => sv === majorPrefix || sv.startsWith(`${majorPrefix}.`));
+    if (matches.length === 0) return undefined;
+    matches.sort((a, b) => {
+        const pa = Number(a.split('.')[2] ?? 0);
+        const pb = Number(b.split('.')[2] ?? 0);
+        return pb - pa;
+    });
+    return matches[0];
+}
+
+/** 从带颜色码的文本（version.name / MOTD / 踢出理由）提取 MC 版本并映射到受支持版本。 */
+function resolveVersionFromText(text, minecraftData, supportedList) {
+    if (!text) return undefined;
+    const cleaned = String(text)
+        .replace(/\u00a7./gi, ' ')
+        .replace(/&[0-9a-fk-or]/gi, ' ');
+    const re = /(?:^|[^\d.])(1\.(?:7|8|9|1\d|2\d)(?:\.(?:\d+|x|X|\*))?)(?![\d.])/g;
+    const exactHits = [];
+    const wildcardHits = [];
+    let m;
+    while ((m = re.exec(cleaned)) !== null) {
+        const token = m[1];
+        const resolved = resolveSupportedVersion(token, minecraftData, supportedList);
+        if (!resolved) continue;
+        if (/^1\.\d+\.\d+$/.test(token)) exactHits.push(resolved);
+        else wildcardHits.push(resolved);
+    }
+    if (exactHits.length > 0) return exactHits[0];
+    if (wildcardHits.length > 0) return wildcardHits[wildcardHits.length - 1];
+    return undefined;
+}
+
+/** 展平 SLP description（字符串或 JSON 聊天组件）为纯文本，用于提取标注的版本号。 */
+function extractDescriptionText(desc) {
+    if (!desc) return '';
+    if (typeof desc === 'string') return desc;
+    if (typeof desc !== 'object') return '';
+    try {
+        let out = typeof desc.text === 'string' ? desc.text : '';
+        if (Array.isArray(desc.extra)) {
+            out += ` ${desc.extra.map((item) => extractDescriptionText(item)).join(' ')}`;
+        }
+        return out.trim();
+    } catch (_e) {
+        return '';
+    }
+}
+
+const FML1_FORGE_PREFIX_TO_MC = [
+    ['14.23.', '1.12.2'],
+    ['14.22.', '1.12.1'],
+    ['14.21.', '1.12'],
+    ['13.20.', '1.11.2'],
+    ['12.18.', '1.10.2'],
+    ['12.17.', '1.9.4'],
+    ['11.15.', '1.8.8'],
+    ['11.14.', '1.8.8'],
+    ['10.13.', '1.7.10'],
+];
+const MCP_VER_TO_MC = { '9.42': '1.12.2', '9.19': '1.8.8', '9.05': '1.7.10' };
+const FML2_FORGE_PREFIX_TO_MC = [
+    ['47.', '1.20.1'],
+    ['43.', '1.19.2'],
+    ['40.', '1.18.2'],
+    ['36.', '1.16.5'],
+    ['31.', '1.15.2'],
+    ['28.', '1.14.4'],
+];
+
+/** 从 Forge/FML 模组列表推算 MC 本体版本（当服端把 protocol 改成 -1 时依然准确）。 */
+function detectVersionFromMods(res, minecraftData, supportedList) {
+    const fml1 = Array.isArray(res?.modinfo?.modList) ? res.modinfo.modList : null;
+    if (fml1 && fml1.length > 0) {
+        for (const m of fml1) {
+            const id = String(m?.modid || m?.id || '').toLowerCase();
+            if (id === 'minecraft') {
+                const v = resolveSupportedVersion(m?.version, minecraftData, supportedList);
+                if (v) return v;
+            }
+        }
+        for (const m of fml1) {
+            const id = String(m?.modid || m?.id || '').toLowerCase();
+            const mv = String(m?.version || '').trim();
+            if (id === 'forge') {
+                const hit = FML1_FORGE_PREFIX_TO_MC.find(([pre]) => mv.startsWith(pre));
+                if (hit) {
+                    const v = resolveSupportedVersion(hit[1], minecraftData, supportedList);
+                    if (v) return v;
+                }
+            }
+            if (id === 'mcp' && MCP_VER_TO_MC[mv]) {
+                const v = resolveSupportedVersion(MCP_VER_TO_MC[mv], minecraftData, supportedList);
+                if (v) return v;
+            }
+        }
+        for (const m of fml1) {
+            const v = resolveVersionFromText(m?.version, minecraftData, supportedList);
+            if (v) return v;
+        }
+    }
+
+    const fml2 = Array.isArray(res?.forgeData?.mods) ? res.forgeData.mods : null;
+    if (fml2 && fml2.length > 0) {
+        for (const m of fml2) {
+            const id = String(m?.modId || m?.modid || '').toLowerCase();
+            if (id === 'minecraft') {
+                const v = resolveSupportedVersion(m?.modmarker || m?.version, minecraftData, supportedList);
+                if (v) return v;
+            }
+        }
+        for (const m of fml2) {
+            const id = String(m?.modId || m?.modid || '').toLowerCase();
+            const mv = String(m?.modmarker || m?.version || '').trim();
+            if (id === 'forge') {
+                const hit = FML2_FORGE_PREFIX_TO_MC.find(([pre]) => mv.startsWith(pre));
+                if (hit) {
+                    const v = resolveSupportedVersion(hit[1], minecraftData, supportedList);
+                    if (v) return v;
+                }
+            }
+        }
+        for (const m of fml2) {
+            const v = resolveVersionFromText(m?.modmarker || m?.version, minecraftData, supportedList);
+            if (v) return v;
+        }
+    }
+    return undefined;
+}
+
 /**
- * 从 SLP ping 响应解析 mineflayer / minecraft-protocol 支持的版本号（与 autoVersion 同源策略）。
- * 命中时可直接传给 createBot({ version })，省掉 mineflayer 的第二次 SLP ping。
+ * 从 SLP ping 响应解析 mineflayer / minecraft-protocol 支持的版本号。
+ * 当服务器将 version.protocol 设为 -1 或非标准值时，会依次从 modinfo/forgeData、version.name、MOTD 中提取版本，
+ * 避免交给 minecraft-protocol autoVersion 触发 Unsupported protocol version '-1'。
  */
 function detectPingVersion(res) {
-    if (!res?.version || typeof res.version !== 'object') return undefined;
+    if (!res || typeof res !== 'object') return undefined;
     try {
         const minecraftData = require('minecraft-data');
-        const mc = getMcp();
-        const supported = new Set(Array.isArray(mc?.supportedVersions) ? mc.supportedVersions : []);
-        const proto = res.version.protocol;
-        const byProto = typeof proto === 'number'
-            ? (minecraftData.postNettyVersionsByProtocolVersion?.pc?.[proto] || [])
-            : [];
-        const branded = typeof res.version.name === 'string' ? res.version.name : '';
-        const guessFromName = (branded ? [branded].concat(branded.match(/((\d+\.)+\d+)/g) || []) : [])
-            .map((v) => minecraftData.versionsByMinecraftVersion?.pc?.[v])
-            .filter(Boolean)
-            .sort((a, b) => b.version - a.version);
-        const candidates = byProto.concat(guessFromName);
-        if (!candidates.length) return undefined;
-        // 遍历候选列表找第一个 minecraft-protocol 明确支持的版本（例如 proto=47 列表首位是 1.8.9，但支持表里是 1.8.8）
-        if (supported.size === 0) {
-            return candidates[0]?.minecraftVersion || undefined;
+        const supported = getSupportedVersions();
+        const supportedSet = new Set(supported);
+
+        const proto = res.version?.protocol;
+        if (typeof proto === 'number' && proto > 0) {
+            const byProto = minecraftData.postNettyVersionsByProtocolVersion?.pc?.[proto] || [];
+            for (const c of byProto) {
+                const ver = resolveSupportedVersion(c?.minecraftVersion, minecraftData, supported);
+                if (ver && (supportedSet.size === 0 || supportedSet.has(ver))) return ver;
+            }
         }
-        for (const c of candidates) {
-            const ver = c?.minecraftVersion;
-            if (!ver) continue;
-            if (supported.has(ver)) return ver;
-        }
-        for (const c of candidates) {
-            if (c?.majorVersion && supported.has(c.majorVersion)) return c.majorVersion;
-        }
+
+        const fromMods = detectVersionFromMods(res, minecraftData, supported);
+        if (fromMods) return fromMods;
+
+        const fromName = resolveVersionFromText(res.version?.name, minecraftData, supported);
+        if (fromName) return fromName;
+
+        const fromDesc = resolveVersionFromText(extractDescriptionText(res.description), minecraftData, supported);
+        if (fromDesc) return fromDesc;
     } catch (_e) { /* ignore */ }
     return undefined;
 }
@@ -139,7 +309,7 @@ function parseForgePing(res) {
     return { isForge: false, fmlVersion: 0, mods: [] };
 }
 
-module.exports.fml = { vInt, vStr, buildModList, parseModList, parseForgePing, detectPingVersion };
+module.exports.fml = { vInt, vStr, buildModList, parseModList, parseForgePing, detectPingVersion, resolveVersionFromText };
 
 // ===== BotInstance mixin =====
 module.exports.mixin = {

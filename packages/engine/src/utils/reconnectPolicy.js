@@ -27,6 +27,11 @@ const MAINTENANCE_PATTERNS = [
     'whitelist', 'white-list', 'white list', '白名单',
 ];
 
+const VERSION_MISMATCH_PATTERNS = [
+    'outdated', 'incompatible', 'unsupported client', 'unsupported version', 'unsupported protocol',
+    '版本不', '版本过', '版本错', '不支持的版本', '请使用', '仅支持', 'still on',
+];
+
 function extractText(reason) {
     if (!reason) return '';
     if (typeof reason === 'string') return reason;
@@ -63,7 +68,14 @@ function isMaintenanceKick(reason) {
     return MAINTENANCE_PATTERNS.some(p => text.includes(p));
 }
 
+/** 版本不匹配类踢出（含中英文版本提示）：auto 模式下可用于识别/切换候选版本重连。 */
+function isVersionMismatchKick(reason) {
+    const text = extractText(reason).toLowerCase().replace(/§./gi, '');
+    if (!text) return false;
+    return VERSION_MISMATCH_PATTERNS.some(p => text.includes(p));
+}
+
 module.exports = {
-    isFatalKick, isForgeRequiredKick, isMaintenanceKick, extractText,
-    FATAL_PATTERNS, FORGE_REQUIRED_PATTERNS, MAINTENANCE_PATTERNS,
+    isFatalKick, isForgeRequiredKick, isMaintenanceKick, isVersionMismatchKick, extractText,
+    FATAL_PATTERNS, FORGE_REQUIRED_PATTERNS, MAINTENANCE_PATTERNS, VERSION_MISMATCH_PATTERNS,
 };

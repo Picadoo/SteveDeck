@@ -3,6 +3,7 @@ package com.stevedeck.app
 import android.content.Context
 import android.net.Uri
 import android.os.Process
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -25,6 +26,7 @@ data class AndroidEngineConfig(
     val fullMode: Boolean = true,
     val remoteUrl: String = "",
     val remoteToken: String = "",
+    val batteryPromptDismissed: Boolean = false,
 )
 
 data class ParsedRemoteTarget(
@@ -43,6 +45,8 @@ object AppConfig {
     const val MODE_REMOTE = "remote"
     private const val CONFIG_FILE = "android-config.json"
     private const val STATE_FILE = "engine-state.json"
+    private const val CRASH_FILE = "engine-crash.json"
+    private const val CRASH_WINDOW_MS = 5 * 60 * 1000L
 
     fun dataDir(context: Context): File = File(context.filesDir, "data").apply { mkdirs() }
     fun engineDir(context: Context): File = File(context.filesDir, "engine")
@@ -70,8 +74,9 @@ object AppConfig {
                 val fullMode = j.optBoolean("fullMode", true)
                 val remoteUrl = j.optString("remoteUrl", "").trim()
                 val remoteToken = j.optString("remoteToken", "").trim()
+                val batteryPromptDismissed = j.optBoolean("batteryPromptDismissed", false)
                 val mode = if (rawMode == MODE_REMOTE && remoteUrl.isNotEmpty()) MODE_REMOTE else MODE_LOCAL
-                val cfg = AndroidEngineConfig(port, token, lan, heap, mode, fullMode, remoteUrl, remoteToken)
+                val cfg = AndroidEngineConfig(port, token, lan, heap, mode, fullMode, remoteUrl, remoteToken, batteryPromptDismissed)
                 if (j.optString("token", "").trim().isEmpty()) save(context, cfg)
                 return cfg
             } catch (_: Throwable) {
@@ -94,6 +99,7 @@ object AppConfig {
             put("fullMode", cfg.fullMode)
             put("remoteUrl", cfg.remoteUrl)
             put("remoteToken", cfg.remoteToken)
+            put("batteryPromptDismissed", cfg.batteryPromptDismissed)
         }
         val dest = File(context.filesDir, CONFIG_FILE)
         val tmp = File(context.filesDir, "$CONFIG_FILE.${Process.myPid()}.tmp")
@@ -151,6 +157,43 @@ object AppConfig {
             )
         } catch (_: Throwable) {
             EngineRuntimeState("starting", "正在启动引擎…", 0L)
+        }
+    }
+
+    @Synchronized
+    fun recordEngineCrash(context: Context): Int {
+        return try {
+            val file = File(context.filesDir, CRASH_FILE)
+            val now = System.currentTimeMillis()
+            val kept = JSONArray()
+            if (file.exists()) {
+                val old = JSONArray(file.readText(Charsets.UTF_8))
+                for (i in 0 until old.length()) {
+                    val ts = old.optLong(i, 0L)
+                    if (ts > 0L && now - ts in 0L..CRASH_WINDOW_MS) {
+                        kept.put(ts)
+                    }
+                }
+            }
+            kept.put(now)
+            val tmp = File(context.filesDir, "$CRASH_FILE.${Process.myPid()}.tmp")
+            tmp.writeText(kept.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(kept.toString(), Charsets.UTF_8)
+                tmp.delete()
+            }
+            kept.length()
+        } catch (_: Throwable) {
+            1
+        }
+    }
+
+    @Synchronized
+    fun resetEngineCrashBudget(context: Context) {
+        try {
+            val file = File(context.filesDir, CRASH_FILE)
+            if (file.exists()) file.delete()
+        } catch (_: Throwable) {
         }
     }
 

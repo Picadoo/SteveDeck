@@ -198,14 +198,43 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun findCameraId(): Int {
+        val count = Camera.getNumberOfCameras()
+        val info = Camera.CameraInfo()
+        for (i in 0 until count) {
+            Camera.getCameraInfo(i, info)
+            if (info.facing == Camera.CameraInfo.CAMERA_FACING_BACK) return i
+        }
+        return if (count > 0) 0 else -1
+    }
+
+    private fun resolveDisplayOrientation(cameraId: Int): Int {
+        val info = Camera.CameraInfo()
+        Camera.getCameraInfo(cameraId, info)
+        @Suppress("DEPRECATION")
+        val rotation = windowManager.defaultDisplay.rotation
+        val degrees = when (rotation) {
+            android.view.Surface.ROTATION_0 -> 0
+            android.view.Surface.ROTATION_90 -> 90
+            android.view.Surface.ROTATION_180 -> 180
+            android.view.Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        return if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) {
+            (360 - (info.orientation + degrees) % 360) % 360
+        } else {
+            (info.orientation - degrees + 360) % 360
+        }
+    }
+
     private fun openCameraAndPreview() {
         if (camera != null || finished.get()) return
         try {
-            val cam = Camera.open()
-                ?: (if (Camera.getNumberOfCameras() > 0) Camera.open(0) else null)
-                ?: throw IllegalStateException("无法打开摄像头")
+            val camId = findCameraId()
+            if (camId < 0) throw IllegalStateException("无法打开摄像头")
+            val cam = Camera.open(camId) ?: throw IllegalStateException("无法打开摄像头")
             camera = cam
-            cam.setDisplayOrientation(90)
+            cam.setDisplayOrientation(resolveDisplayOrientation(camId))
 
             val params = cam.parameters
             val focusModes = params.supportedFocusModes ?: emptyList()
@@ -240,12 +269,16 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
                 if (data == null || finished.get()) return@setPreviewCallback
                 if (!decoding.compareAndSet(false, true)) return@setPreviewCallback
                 val copy = data.copyOf()
-                decodeExecutor.execute {
-                    try {
-                        decodeFrame(copy, pw, ph)
-                    } finally {
-                        decoding.set(false)
+                try {
+                    decodeExecutor.execute {
+                        try {
+                            decodeFrame(copy, pw, ph)
+                        } finally {
+                            decoding.set(false)
+                        }
                     }
+                } catch (_: Throwable) {
+                    decoding.set(false)
                 }
             }
             cam.startPreview()
@@ -258,9 +291,9 @@ class QrScanActivity : Activity(), SurfaceHolder.Callback {
     private fun decodeFrame(nv21: ByteArray, width: Int, height: Int) {
         if (finished.get()) return
         try {
-            // 仅裁剪中央区域解码（覆盖二维码且大幅减少 CPU 消耗）
-            val boxW = (width * 0.72).toInt().coerceIn(200, width)
-            val boxH = (height * 0.72).toInt().coerceIn(200, height)
+            // 裁剪 85% 中央区域解码（兼容近距离大图二维码，同时减少边缘背景解码开销）
+            val boxW = (width * 0.85).toInt().coerceIn(200, width)
+            val boxH = (height * 0.85).toInt().coerceIn(200, height)
             val left = (width - boxW) / 2
             val top = (height - boxH) / 2
             val source = PlanarYUVLuminanceSource(nv21, width, height, left, top, boxW, boxH, false)

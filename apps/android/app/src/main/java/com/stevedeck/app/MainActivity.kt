@@ -17,7 +17,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.webkit.ConsoleMessage
@@ -30,6 +33,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -72,6 +76,9 @@ class MainActivity : Activity() {
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var uiLoaded = false
+    private var pageReady = false
+    private var forceEngineStart = false
+    private var batteryDialogShownThisSession = false
     @Volatile
     private var allowedWebHost: String? = null
 
@@ -103,6 +110,43 @@ class MainActivity : Activity() {
             // 回到前台恢复 WebView 渲染与 JS 定时器（后台挂机期间被冻结以省电/省 CPU）
             webView.resumeTimers()
             webView.onResume()
+            if (uiLoaded) {
+                val cfg = AppConfig.load(this)
+                if (cfg.mode == AppConfig.MODE_LOCAL) {
+                    val genAtCheck = bootGeneration.get()
+                    Thread({
+                        val alive = probeHealth(URL("http://127.0.0.1:${cfg.port}/health"), timeoutMs = 800)
+                        mainHandler.post {
+                            if (isFinishing || isDestroyed || bootGeneration.get() != genAtCheck) return@post
+                            if (alive) {
+                                dispatchResumeToUi()
+                            } else {
+                                // 本机引擎被系统回收或从通知栏点击「停止引擎」：重回前台时自动重新拉起
+                                AppConfig.appendLog(this, "MainActivity", "回到前台检测到本地引擎未运行，自动重新拉起")
+                                startAndConnectEngine()
+                            }
+                        }
+                    }, "stevedeck-resume-check").start()
+                } else {
+                    dispatchResumeToUi()
+                }
+            }
+        }
+    }
+
+    private fun dispatchResumeToUi() {
+        // 通知 UI 立刻做一次连接自愈：后台冻结期间 socket.io 心跳/重连定时器可能停摆，
+        // 而独立 :engine 进程一直在后台挂机——不主动踢一下界面会卡在「正在重连」。
+        if (uiLoaded && pageReady && this::webView.isInitialized) {
+            webView.post {
+                try {
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new Event('stevedeck:resume'))",
+                        null,
+                    )
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 
@@ -134,8 +178,20 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (this::webView.isInitialized && uiLoaded && webView.canGoBack()) {
-            webView.goBack()
-            return
+            val list = try {
+                webView.copyBackForwardList()
+            } catch (_: Throwable) {
+                null
+            }
+            val prevUrl = if (list != null && list.currentIndex > 0) {
+                list.getItemAtIndex(list.currentIndex - 1)?.url
+            } else {
+                null
+            }
+            if (!prevUrl.isNullOrBlank() && prevUrl != "about:blank") {
+                webView.goBack()
+                return
+            }
         }
         // 返回桌面而不杀后台挂机引擎
         moveTaskToBack(true)
@@ -234,7 +290,15 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#E6EDF3"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
+        val onStatusClick = View.OnClickListener {
+            if (AppConfig.load(this).mode == AppConfig.MODE_LOCAL) {
+                showKeepAliveDialog()
+            }
+        }
+        statusDot.setOnClickListener(onStatusClick)
+        statusLabel.setOnClickListener(onStatusClick)
 
         toRemoteButton = makePillButton("模式") { showModeDialog() }
         lanButton = makePillButton("局域网") { showLanDialog() }
@@ -302,6 +366,20 @@ class MainActivity : Activity() {
                         }
                     }
                     return false
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (url.isNullOrBlank() || url == "about:blank") return
+                    val host = try {
+                        Uri.parse(url).host
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    // 页面（React UI）加载完成：后续回到前台时才能安全注入 stevedeck:resume 自愈事件
+                    if (host == "127.0.0.1" || host == "localhost" || (allowedWebHost != null && host.equals(allowedWebHost, ignoreCase = true))) {
+                        pageReady = true
+                    }
                 }
 
                 override fun onReceivedError(
@@ -404,11 +482,19 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             visibility = View.GONE
         }
+        val actionScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            addView(loadingActionRow)
+        }
 
         loadingOverlay.addView(spinner)
         loadingOverlay.addView(loadingTitle)
         loadingOverlay.addView(loadingDetail)
-        loadingOverlay.addView(loadingActionRow)
+        loadingOverlay.addView(actionScroll)
         contentFrame.addView(loadingOverlay)
 
         root.addView(contentFrame)
@@ -434,14 +520,15 @@ class MainActivity : Activity() {
         return TextView(this).apply {
             this.text = text
             textSize = 11f
+            maxLines = 1
             setTextColor(Color.parseColor(if (danger) "#FF7B72" else "#C9D1D9"))
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(6), dp(4), dp(6), dp(4))
             background = pillDrawable(if (danger) "#3D1F24" else "#21262D")
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                marginStart = dp(5)
+                marginStart = dp(4)
             }
             setOnClickListener { onClick() }
         }
@@ -497,6 +584,7 @@ class MainActivity : Activity() {
     private fun connectRemoteViewer(cfg: AndroidEngineConfig) {
         val gen = bootGeneration.incrementAndGet()
         uiLoaded = false
+        pageReady = false
         // 切到远程模式时停掉本机后台挂机服务，节省手机内存与电量
         EngineService.stop(this)
 
@@ -535,42 +623,90 @@ class MainActivity : Activity() {
         }, "stevedeck-remote-probe").start()
     }
 
-    /** 本机挂机模式：启动内置独立 :engine 进程并加载本地 127.0.0.1 控制台。 */
+    private fun applyLocalConnectedUi(cfg: AndroidEngineConfig, targetUrl: String) {
+        uiLoaded = true
+        statusDot.background = circleDrawable("#3FB950")
+        val modeTag = if (cfg.fullMode) "全量" else "省电"
+        statusLabel.text = if (cfg.lanEnabled) {
+            "$modeTag · ${AppConfig.getLanIpv4() ?: "局域网"}:${cfg.port}"
+        } else {
+            "$modeTag · 127.0.0.1:${cfg.port}"
+        }
+        loadingOverlay.visibility = View.GONE
+        webView.loadUrl(targetUrl)
+        maybePromptBatteryOptimization()
+    }
+
+    /** 本机挂机模式：先探测引擎是否已在运行，未运行时才拉起独立 :engine 前台服务，避免界面重建误显示重启。 */
     private fun startAndConnectEngine() {
         val gen = bootGeneration.incrementAndGet()
         val startAt = System.currentTimeMillis()
+        val forceStart = forceEngineStart
+        forceEngineStart = false
         uiLoaded = false
+        pageReady = false
         allowedWebHost = null
         val cfg = AppConfig.load(this)
         refreshTopBarByConfig(cfg)
 
-        // 覆盖上次可能残留的 error 状态，避免新 :engine 进程尚未写入状态前轮询误判为本次启动失败
-        AppConfig.writeState(this, "starting", "正在启动本地挂机引擎…")
-
         statusDot.background = circleDrawable("#E3B341")
-        statusLabel.text = "引擎启动中…"
-        loadingTitle.text = "正在启动 SteveDeck 挂机引擎…"
-        loadingDetail.text = "首次打开会解压内置引擎，约需 2~5 秒"
+        statusLabel.text = "连接引擎…"
+        loadingTitle.text = "正在连接挂机引擎…"
+        loadingDetail.text = "检测本地引擎状态…"
         rebuildLoadingActions(isRemote = false)
         loadingActionRow.visibility = View.GONE
         loadingOverlay.visibility = View.VISIBLE
 
-        try {
-            EngineService.start(this)
-        } catch (t: Throwable) {
-            val msg = "无法启动后台服务：${t.message ?: t.javaClass.simpleName}"
-            AppConfig.appendLog(this, "MainActivity", msg, t)
-            AppConfig.writeState(this, "error", msg)
-            statusDot.background = circleDrawable("#F85149")
-            statusLabel.text = "启动异常"
-            loadingTitle.text = "后台服务启动受限"
-            loadingDetail.text = "$msg\n请在系统设置中允许 SteveDeck 通知与后台运行后点「重试启动」，或改用「连远程/Docker」"
-            loadingActionRow.visibility = View.VISIBLE
-            return
-        }
-
         Thread({
             val healthUrl = URL("http://127.0.0.1:${cfg.port}/health")
+            val targetUrl = AppConfig.buildViewerUrl("http://127.0.0.1:${cfg.port}", cfg.token)
+
+            val alreadyRunning = !forceStart && probeHealth(healthUrl)
+            if (alreadyRunning) {
+                mainHandler.post {
+                    if (bootGeneration.get() != gen) return@post
+                    applyLocalConnectedUi(cfg, targetUrl)
+                }
+                return@Thread
+            }
+
+            if (forceStart) {
+                // 主动重启时等待旧 :engine 进程释放端口（最长 3 秒），防止 EADDRINUSE 抢占失败
+                val waitStopEnd = System.currentTimeMillis() + 3000L
+                while (bootGeneration.get() == gen &&
+                    System.currentTimeMillis() < waitStopEnd &&
+                    probeHealth(healthUrl, timeoutMs = 300)
+                ) {
+                    try {
+                        Thread.sleep(150)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                }
+                if (bootGeneration.get() != gen) return@Thread
+            }
+
+            // 覆盖上次可能残留的 error 状态，避免新 :engine 进程尚未写入状态前轮询误判为本次启动失败
+            AppConfig.writeState(this, "starting", "正在启动本地挂机引擎…")
+            mainHandler.post {
+                if (bootGeneration.get() != gen) return@post
+                statusLabel.text = "引擎启动中…"
+                loadingTitle.text = "正在启动 SteveDeck 挂机引擎…"
+                loadingDetail.text = "首次打开会解压内置引擎，约需 2~5 秒"
+                try {
+                    EngineService.start(this)
+                } catch (t: Throwable) {
+                    val msg = "无法启动后台服务：${t.message ?: t.javaClass.simpleName}"
+                    AppConfig.appendLog(this, "MainActivity", msg, t)
+                    AppConfig.writeState(this, "error", msg)
+                    statusDot.background = circleDrawable("#F85149")
+                    statusLabel.text = "启动异常"
+                    loadingTitle.text = "后台服务启动受限"
+                    loadingDetail.text = "$msg\n请在系统设置中允许 SteveDeck 通知与后台运行后点「重试启动」，或改用「连远程/Docker」"
+                    loadingActionRow.visibility = View.VISIBLE
+                }
+            }
+
             var deadline = System.currentTimeMillis() + 60_000L
             val hardDeadline = System.currentTimeMillis() + 180_000L
             var lastProgressAt = startAt
@@ -601,19 +737,9 @@ class MainActivity : Activity() {
                 }
 
                 if (probeHealth(healthUrl)) {
-                    val targetUrl = AppConfig.buildViewerUrl("http://127.0.0.1:${cfg.port}", cfg.token)
                     mainHandler.post {
                         if (bootGeneration.get() != gen) return@post
-                        uiLoaded = true
-                        statusDot.background = circleDrawable("#3FB950")
-                        val modeTag = if (cfg.fullMode) "全量" else "省电"
-                        statusLabel.text = if (cfg.lanEnabled) {
-                            "$modeTag · ${AppConfig.getLanIpv4() ?: "局域网"}:${cfg.port}"
-                        } else {
-                            "$modeTag · 127.0.0.1:${cfg.port}"
-                        }
-                        loadingOverlay.visibility = View.GONE
-                        webView.loadUrl(targetUrl)
+                        applyLocalConnectedUi(cfg, targetUrl)
                     }
                     return@Thread
                 }
@@ -652,12 +778,98 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun isBatteryOptimizationIgnored(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(packageName) == true
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestIgnoreBatteryOptimization() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+            return
+        } catch (_: Throwable) {
+        }
+        try {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            return
+        } catch (_: Throwable) {
+        }
+        openAppSettings()
+    }
+
+    private fun openAppSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            Toast.makeText(this, "请手动前往系统设置开启 SteveDeck 后台无限制运行", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun maybePromptBatteryOptimization() {
+        if (isFinishing || isDestroyed || batteryDialogShownThisSession) return
+        val cfg = AppConfig.load(this)
+        if (cfg.mode != AppConfig.MODE_LOCAL || cfg.batteryPromptDismissed) return
+        if (isBatteryOptimizationIgnored()) return
+
+        batteryDialogShownThisSession = true
+        AppConfig.save(this, cfg.copy(batteryPromptDismissed = true))
+
+        AlertDialog.Builder(this)
+            .setTitle("开启后台挂机保活")
+            .setMessage(
+                "为确保锁屏或切到后台时挂机引擎不被系统冻结或查杀，建议将 SteveDeck 设为「不受电池优化限制」（允许后台运行）。\n\n" +
+                    "小米/OPPO/vivo/华为/鸿蒙等机型还建议在系统设置中开启「允许自启动」并在多任务页面锁定本应用。"
+            )
+            .setPositiveButton("立即放行（推荐）") { _, _ -> requestIgnoreBatteryOptimization() }
+            .setNegativeButton("稍后再说", null)
+            .show()
+    }
+
+    private fun showKeepAliveDialog() {
+        val ignored = isBatteryOptimizationIgnored()
+        val state = AppConfig.readState(this)
+        val engineRunning = state.phase == "running"
+        val msg = buildString {
+            appendLine("独立进程前台服务（:engine）：" + if (engineRunning) "运行中 ✓" else state.message)
+            appendLine("CPU WakeLock + Wi-Fi 锁：已启用 ✓")
+            appendLine("划掉最近任务卡片保活（stopWithTask=false）：已启用 ✓")
+            appendLine("引擎异常退出自动拉起（5分钟内最多3次）：已启用 ✓")
+            appendLine("系统电池优化白名单：" + if (ignored) "已放行（无限制）✓" else "受限（建议点击下方立即放行）⚠️")
+            appendLine()
+            append("提示：国产定制系统（MIUI/ColorOS/OriginOS/HarmonyOS）除电池优化外，还建议在应用详情页开启「自启动 / 后台运行无限制」。")
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle("后台 7×24 保活状态")
+            .setMessage(msg)
+            .setPositiveButton("关闭", null)
+            .setNeutralButton("系统应用设置") { _, _ -> openAppSettings() }
+        if (!ignored) {
+            builder.setNegativeButton("立即放行电池优化") { _, _ -> requestIgnoreBatteryOptimization() }
+        }
+        builder.show()
+    }
+
     private fun showModeDialog() {
         val cfg = AppConfig.load(this)
+        val batteryLabel = if (isBatteryOptimizationIgnored()) "已放行 ✓" else "受限 ⚠️"
         val items = arrayOf(
             (if (cfg.fullMode) "✓ " else "   ") + "本机全量模式（可开 3D 视角 · 512MB 堆 · 完整贴图）",
             (if (!cfg.fullMode) "✓ " else "   ") + "本机省电模式（低内存纯挂机 · 384MB 堆）",
             "   远程查看器（连接 Docker / 电脑 / 扫码）",
+            "   后台保活设置（电池优化：$batteryLabel）",
         )
         AlertDialog.Builder(this)
             .setTitle("选择运行模式")
@@ -676,6 +888,7 @@ class MainActivity : Activity() {
                         }
                     }
                     2 -> showRemoteDialog()
+                    3 -> showKeepAliveDialog()
                 }
             }
             .setNegativeButton("取消", null)
@@ -830,6 +1043,7 @@ class MainActivity : Activity() {
 
     private fun restartEngineNow() {
         bootGeneration.incrementAndGet()
+        forceEngineStart = true
         EngineService.stop(this)
         if (this::webView.isInitialized) {
             webView.stopLoading()

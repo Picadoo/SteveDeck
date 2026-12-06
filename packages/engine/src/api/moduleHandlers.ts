@@ -464,8 +464,23 @@ function dispatchAction(
     case "npc:scan":
       return ok(inst.scanNearbyNPCs?.() ?? []);
     case "npc:interact":
-      inst.interactWithNPC?.(String(args.name || ""));
-      return ok();
+      if (typeof inst.interactWithNPC !== "function") return fail("机器人离线或交互模块未就绪");
+      return Promise.resolve(inst.interactWithNPC(String(args.id ?? args.name ?? "")))
+        .then((res: any) => ok(res))
+        .catch((e: any) => fail(String(e?.message ?? e)));
+    case "entity:attack":
+      if (typeof inst.attackEntityById !== "function") return fail("机器人离线或攻击模块未就绪");
+      return Promise.resolve(inst.attackEntityById(Number(args.id)))
+        .then((res: any) => ok(res))
+        .catch((e: any) => fail(String(e?.message ?? e)));
+    case "block:interact": {
+      const bx = Number(args.x), by = Number(args.y), bz = Number(args.z);
+      if (![bx, by, bz].every(Number.isFinite)) return fail("方块坐标无效");
+      if (typeof inst.interactWithBlock !== "function") return fail("机器人离线或交互模块未就绪");
+      return Promise.resolve(inst.interactWithBlock(Math.floor(bx), Math.floor(by), Math.floor(bz)))
+        .then((res: any) => ok(res))
+        .catch((e: any) => fail(String(e?.message ?? e)));
+    }
     case "container:scan":
       return ok(inst.scanContainers?.() ?? []);
     case "move:goto": {

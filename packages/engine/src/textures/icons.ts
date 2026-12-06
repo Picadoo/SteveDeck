@@ -334,12 +334,25 @@ export function resolveTextureVersion(requested: string, available: string[]): s
  * 精简版引擎缺 prismarine-viewer 时静默跳过（前端 <img> 404 后回退到图标字形）。
  */
 export function registerTextureRoutes(app: Express): void {
-  let texRoot: string;
-  try {
-    const pvDir = path.dirname(require.resolve("prismarine-viewer/package.json"));
-    texRoot = path.join(pvDir, "public", "textures");
-  } catch {
-    return; // 精简版无 prismarine-viewer，跳过贴图静态服务
+  // 优先使用引擎内置精简贴图资产（1.12.2 & 1.16.4 blocks/items，零 prismarine-viewer 依赖）
+  const candidates = [
+    path.resolve(__dirname, "../../assets/textures"),
+    path.resolve(process.cwd(), "assets/textures"),
+  ];
+  let texRoot = candidates.find((p) => {
+    try {
+      return fs.existsSync(p) && fs.statSync(p).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  if (!texRoot) {
+    try {
+      const pvDir = path.dirname(require.resolve("prismarine-viewer/package.json"));
+      texRoot = path.join(pvDir, "public", "textures");
+    } catch {
+      return; // 无贴图资产时静默跳过（前端 <img> 404 后回退到图标字形）
+    }
   }
 
   const express = require("express") as typeof import("express");

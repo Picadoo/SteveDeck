@@ -6,8 +6,7 @@ const fs = require("fs");
 const path = require("path");
 const { resolveIconIn } = require("../dist/textures/icons.js");
 
-const pvDir = path.dirname(require.resolve("prismarine-viewer/package.json"));
-const texRoot = path.join(pvDir, "public", "textures");
+const texRoot = path.resolve(__dirname, "../assets/textures");
 
 function audit(version) {
   const dir = path.join(texRoot, version);

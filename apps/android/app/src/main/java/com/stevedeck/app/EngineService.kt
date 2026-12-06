@@ -55,6 +55,7 @@ class EngineService : Service() {
     }
 
     private val started = AtomicBoolean(false)
+    private val lockGuard = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile
@@ -81,9 +82,34 @@ class EngineService : Service() {
             return START_NOT_STICKY
         }
 
+        // 系统 START_STICKY 自动拉起（intent == null）：仅在本机模式且未主动停止时恢复挂机
+        if (intent == null) {
+            val cfg = AppConfig.load(this)
+            val state = AppConfig.readState(this)
+            if (cfg.mode != AppConfig.MODE_LOCAL || state.phase == "stopped") {
+                try {
+                    startForegroundCompat(buildNotification("挂机引擎已停止"))
+                } catch (_: Throwable) {
+                }
+                stopForegroundCompat()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            AppConfig.appendLog(this, TAG, "后台挂机引擎由系统自动拉起恢复 (START_STICKY)")
+        }
+
+        val firstStart = started.compareAndSet(false, true)
+        val notifText = if (firstStart) {
+            "正在初始化挂机引擎…"
+        } else {
+            // 引擎已在运行（界面被回收重建再次 startService）：保留运行中通知，不再改写回「正在初始化」
+            AppConfig.readState(this).message.ifBlank { "挂机引擎运行中" }
+        }
+
         try {
-            startForegroundCompat(buildNotification("正在初始化挂机引擎…"))
+            startForegroundCompat(buildNotification(notifText))
         } catch (t: Throwable) {
+            if (firstStart) started.set(false)
             val msg = "前台服务初始化失败：${t.message ?: t.javaClass.simpleName}"
             Log.e(TAG, msg, t)
             AppConfig.appendLog(this, TAG, msg, t)
@@ -92,12 +118,24 @@ class EngineService : Service() {
             return START_NOT_STICKY
         }
 
-        if (started.compareAndSet(false, true)) {
+        if (firstStart) {
             acquireLocks()
             // Android ART 默认子线程栈仅 ~1MB，V8 + Mineflayer 深度模块加载/协议解析易栈溢出，显式给 4MB 栈
             Thread(null, { runEngineLoop() }, "stevedeck-node-main", 4L * 1024L * 1024L).start()
+        } else {
+            ensureLocksHeld()
         }
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (!stopping && AppConfig.load(this).mode == AppConfig.MODE_LOCAL) {
+            AppConfig.appendLog(this, TAG, "界面已从最近任务划掉，独立 :engine 进程继续后台挂机")
+            ensureLocksHeld()
+            val state = AppConfig.readState(this)
+            updateNotification(state.message.ifBlank { "挂机引擎后台运行中" })
+        }
     }
 
     override fun onDestroy() {
@@ -106,6 +144,7 @@ class EngineService : Service() {
     }
 
     private fun runEngineLoop() {
+        var exitCode: Int? = null
         try {
             val cfg = AppConfig.load(this)
             val engineDir = ensureBundleExtracted()
@@ -121,8 +160,8 @@ class EngineService : Service() {
             AppConfig.writeState(this, "starting", "正在启动本地挂机引擎（端口 ${cfg.port}）…")
             updateNotification("正在启动挂机引擎（端口 ${cfg.port}）…")
 
-            // 后台监测 /health，就绪后刷新通知状态
-            Thread({ watchHealthReady(cfg) }, "stevedeck-health-watch").start()
+            // 后台监测 /health 并执行 60s 保活巡检（确认锁不脱落 + 进程未假死）
+            Thread({ watchHealthAndKeepAlive(cfg) }, "stevedeck-health-watch").start()
 
             val envList = mutableListOf(
                 "NODE_ENV=production",
@@ -170,60 +209,140 @@ class EngineService : Service() {
                 cwd = engineDir.absolutePath,
                 logPath = logFile.absolutePath,
             )
+            exitCode = rc
 
             if (!stopping) {
                 val msg = "引擎异常退出（exit=$rc），请点右上角「日志」排查"
                 Log.e(TAG, msg)
                 AppConfig.appendLog(this, TAG, msg)
-                AppConfig.writeState(this, "error", msg)
-                updateNotification(msg)
             }
         } catch (t: Throwable) {
             val msg = "引擎启动失败：${t.message ?: t.javaClass.simpleName}"
             Log.e(TAG, msg, t)
             AppConfig.appendLog(this, TAG, msg, t)
-            AppConfig.writeState(this, "error", msg)
-            updateNotification(msg)
         } finally {
-            releaseLocks()
-            stopForegroundCompat()
-            stopSelf()
-            // 确保下次启动 Service 拿到全新进程和 V8 实例
-            Handler(Looper.getMainLooper()).postDelayed({
-                Process.killProcess(Process.myPid())
-            }, 250)
+            if (!stopping) {
+                val crashes = AppConfig.recordEngineCrash(this)
+                if (crashes <= 3) {
+                    val codeLabel = exitCode?.toString() ?: "异常"
+                    AppConfig.appendLog(
+                        this,
+                        TAG,
+                        "引擎异常退出（exit=$codeLabel，5分钟内第 $crashes 次），将自动重建恢复",
+                    )
+                    AppConfig.writeState(this, "starting", "引擎异常退出，正在自动恢复…")
+                    updateNotification("引擎异常退出，正在自动恢复…")
+                    releaseLocks()
+                    // 不调 stopForegroundCompat() / stopSelf()，保留前台 Sticky 语义由系统重建 :engine 进程
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        Process.killProcess(Process.myPid())
+                    }, 1500L * crashes)
+                } else {
+                    val msg = "引擎在 5 分钟内连续异常退出 $crashes 次，已暂停自动拉起（防无限重启耗电），请检查「日志」"
+                    AppConfig.appendLog(this, TAG, msg)
+                    AppConfig.writeState(this, "error", msg)
+                    updateNotification("引擎多次崩溃，已停止")
+                    releaseLocks()
+                    stopForegroundCompat()
+                    stopSelf()
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        Process.killProcess(Process.myPid())
+                    }, 250)
+                }
+            } else {
+                releaseLocks()
+                stopForegroundCompat()
+                stopSelf()
+                // 确保下次启动 Service 拿到全新进程和 V8 实例
+                Handler(Looper.getMainLooper()).postDelayed({
+                    Process.killProcess(Process.myPid())
+                }, 250)
+            }
         }
     }
 
-    private fun watchHealthReady(cfg: AndroidEngineConfig) {
-        val url = URL("http://127.0.0.1:${cfg.port}/health")
-        for (i in 0 until 120) {
+    private fun probeLocalHealth(port: Int, timeoutMs: Int): Boolean {
+        val url = URL("http://127.0.0.1:$port/health")
+        return try {
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                requestMethod = "GET"
+            }
+            val code = conn.responseCode
+            conn.disconnect()
+            code == 200
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun watchHealthAndKeepAlive(cfg: AndroidEngineConfig) {
+        // Phase 1：等待引擎 HTTP /health 就绪（最多 90s，兼容慢闪存云手机）
+        var ready = false
+        for (i in 0 until 180) {
             if (stopping) return
-            try {
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 800
-                    readTimeout = 800
-                    requestMethod = "GET"
+            if (probeLocalHealth(cfg.port, timeoutMs = 800)) {
+                val lanIp = if (cfg.lanEnabled) AppConfig.getLanIpv4() else null
+                val label = if (lanIp != null) {
+                    "运行中 · 局域网 http://$lanIp:${cfg.port}"
+                } else {
+                    "运行中 · 本机端口 ${cfg.port}"
                 }
-                val code = conn.responseCode
-                conn.disconnect()
-                if (code == 200) {
-                    val lanIp = if (cfg.lanEnabled) AppConfig.getLanIpv4() else null
-                    val label = if (lanIp != null) {
-                        "运行中 · 局域网 http://$lanIp:${cfg.port}"
-                    } else {
-                        "运行中 · 本机端口 ${cfg.port}"
-                    }
-                    AppConfig.writeState(this, "running", label)
-                    updateNotification(label)
-                    return
-                }
-            } catch (_: Throwable) {
+                AppConfig.writeState(this, "running", label)
+                updateNotification(label)
+                AppConfig.resetEngineCrashBudget(this)
+                ready = true
+                break
             }
             try {
                 Thread.sleep(500)
             } catch (_: InterruptedException) {
                 return
+            }
+        }
+        if (!ready) return
+
+        // Phase 2：7×24 保活巡检（每 60s 确保锁未脱落 + /health 存活；连续 3 分钟无响应触发进程自愈重建）
+        var consecutiveFails = 0
+        while (!stopping && started.get()) {
+            try {
+                Thread.sleep(60_000L)
+            } catch (_: InterruptedException) {
+                return
+            }
+            if (stopping || !started.get()) return
+            ensureLocksHeld()
+            if (probeLocalHealth(cfg.port, timeoutMs = 2500)) {
+                consecutiveFails = 0
+            } else {
+                consecutiveFails++
+                AppConfig.appendLog(this, TAG, "后台保活巡检：引擎 /health 无响应 ($consecutiveFails/3)")
+                if (consecutiveFails >= 3) {
+                    val crashes = AppConfig.recordEngineCrash(this)
+                    if (crashes <= 3) {
+                        AppConfig.appendLog(this, TAG, "引擎连续 3 分钟无响应（5分钟内第 $crashes 次），触发进程自愈重建")
+                        AppConfig.writeState(this, "starting", "引擎无响应，正在自动恢复…")
+                        updateNotification("引擎无响应，正在自动恢复…")
+                        releaseLocks()
+                        // 不调 stopSelf()，交由 START_STICKY 自动拉起新 :engine 进程
+                        Handler(Looper.getMainLooper()).postDelayed({
+                            Process.killProcess(Process.myPid())
+                        }, 200)
+                    } else {
+                        val msg = "引擎在 5 分钟内多次假死无响应（$crashes 次），已暂停自动拉起，请检查「日志」"
+                        AppConfig.appendLog(this, TAG, msg)
+                        AppConfig.writeState(this, "error", msg)
+                        updateNotification("引擎多次无响应，已停止")
+                        releaseLocks()
+                        stopForegroundCompat()
+                        stopSelf()
+                        Handler(Looper.getMainLooper()).postDelayed({
+                            Process.killProcess(Process.myPid())
+                        }, 250)
+                    }
+                    return
+                }
             }
         }
     }
@@ -320,43 +439,55 @@ class EngineService : Service() {
     }
 
     private fun acquireLocks() {
-        try {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SteveDeck::EngineWakeLock").apply {
-                setReferenceCounted(false)
-                acquire()
+        ensureLocksHeld()
+    }
+
+    private fun ensureLocksHeld() {
+        synchronized(lockGuard) {
+            try {
+                if (wakeLock == null || wakeLock?.isHeld != true) {
+                    val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SteveDeck::EngineWakeLock").apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "WakeLock acquire skipped: ${t.message}")
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "WakeLock acquire skipped: ${t.message}")
-        }
-        try {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            try {
+                if (wifiLock == null || wifiLock?.isHeld != true) {
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm.createWifiLock(mode, "SteveDeck::EngineWifiLock").apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "WifiLock acquire skipped: ${t.message}")
             }
-            wifiLock = wm.createWifiLock(mode, "SteveDeck::EngineWifiLock").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "WifiLock acquire skipped: ${t.message}")
         }
     }
 
     private fun releaseLocks() {
-        try {
-            wakeLock?.let { if (it.isHeld) it.release() }
-        } catch (_: Throwable) {
+        synchronized(lockGuard) {
+            try {
+                wakeLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Throwable) {
+            }
+            wakeLock = null
+            try {
+                wifiLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Throwable) {
+            }
+            wifiLock = null
         }
-        wakeLock = null
-        try {
-            wifiLock?.let { if (it.isHeld) it.release() }
-        } catch (_: Throwable) {
-        }
-        wifiLock = null
     }
 
     private fun ensureNotificationChannel() {

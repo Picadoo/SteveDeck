@@ -17,6 +17,9 @@ export default defineConfig({
     port: 5273,
     strictPort: true,
   },
+  worker: {
+    format: "iife",
+  },
   build: {
     outDir: "dist",
     target: "chrome64",

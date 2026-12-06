@@ -115,65 +115,15 @@ if (dataDir && fs.existsSync(path.join(dataDir, "bedrock"))) {
   log("已删 bedrock 各版本数据（保留 common）");
 }
 
-// 3. 精简版：去掉 3D 视角相关大包（bot_viewer 会优雅降级）
+// 3. 视角与贴图资产：3D 视角已改为自研极致轻量二进制流（无 prismarine-viewer/canvas/three）；
+//    slim 模式额外裁掉背包图标小图（约 700KB），full 模式完整保留 1.12.2 & 1.16.4 图标资产。
 if (variant === "slim") {
-  const heavy = ["prismarine-viewer", "canvas", "three"];
-  const pnpmDir = path.join(out, "node_modules", ".pnpm");
-  for (const h of heavy) {
-    // 扁平布局下的顶层实体
-    try {
-      fs.rmSync(path.join(out, "node_modules", h), { recursive: true, force: true });
-    } catch {}
-    // pnpm 布局下的 .pnpm 实体（若存在）
-    if (fs.existsSync(pnpmDir)) {
-      for (const name of fs.readdirSync(pnpmDir)) {
-        if (heavy.some((x) => name.startsWith(`${x}@`))) {
-          fs.rmSync(path.join(pnpmDir, name), { recursive: true, force: true });
-        }
-      }
-    }
-  }
-  log("精简版：已移除 prismarine-viewer / canvas / three");
-}
-
-// 3.5 完整版：裁剪 3D 视角材质——prismarine-viewer 自带 16 个版本的 blocksStates(110MB)+textures(77MB)，
-//      但每个 bot 只用自己版本。只保留常用版本，并删掉 textures/<ver>/ 里运行时用不到的子目录
-//      （gui/font/particle 等，不仅占数千零散文件，还制造超长路径触发 Windows MAX_PATH）。
-//      （worker.js 61MB 是浏览器端渲染器代码，必须保留。）可用 ENGINE_VIEWER_VERSIONS 覆盖保留集。
-if (variant === "full") {
-  // 默认保留集含 1.19/1.21.4：1.19+/1.21+ 是当下主流服务器版本，缺了它们视角直接黑屏。
-  // 被裁版本不再是硬故障——viewer 补丁里有「就近版本 302 回退」，会用最接近的已有材质渲染
-  // （新方块可能缺贴图，但世界可看）。要完整效果就把目标版本加进 ENGINE_VIEWER_VERSIONS 重新打包。
-  const keep = new Set(
-    (process.env.ENGINE_VIEWER_VERSIONS || "1.8.8,1.12.2,1.16.4,1.18.1,1.19,1.20.1,1.21.4")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
-  );
-  const keepTexSubs = new Set(["blocks", "items", "entity"]); // 图标用 items/blocks/entity，3D 实体模型用 entity
-  const pv = pkgDir("prismarine-viewer");
-  const pub = pv && path.join(pv, "public");
-  if (pub && fs.existsSync(pub)) {
-    const before = dirSizeMB(pub);
-    const isVer = (v) => /^\d+\.\d+/.test(v); // 仅动版本号命名的条目，避免误删公共资源
-    for (const sub of ["blocksStates", "textures"]) {
-      const dir = path.join(pub, sub);
-      if (!fs.existsSync(dir)) continue;
-      for (const f of fs.readdirSync(dir)) {
-        const v = f.replace(/\.(json|png)$/, "");
-        const fp = path.join(dir, f);
-        if (isVer(v) && !keep.has(v)) {
-          fs.rmSync(fp, { recursive: true, force: true });
-          continue;
-        }
-        if (sub === "textures" && isVer(v) && fs.statSync(fp).isDirectory()) {
-          for (const child of fs.readdirSync(fp)) {
-            if (!keepTexSubs.has(child)) fs.rmSync(path.join(fp, child), { recursive: true, force: true });
-          }
-        }
-      }
-    }
-    log(`完整版：视角材质裁剪 ${before}→${dirSizeMB(pub)} MB（保留 ${[...keep].join("/")}）`);
+  fs.rmSync(path.join(out, "assets", "textures"), { recursive: true, force: true });
+  log("精简版：已移除背包图标贴图目录（仍保留自研轻量 3D 视角流）");
+} else {
+  const texDir = path.join(out, "assets", "textures");
+  if (fs.existsSync(texDir)) {
+    log(`完整版：内置轻量贴图资产 ${dirSizeMB(texDir)} MB（已彻底移除 prismarine-viewer）`);
   }
 }
 

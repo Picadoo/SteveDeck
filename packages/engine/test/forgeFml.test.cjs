@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { fml } = require('../src/instance/forge.js');
+const { isVersionMismatchKick } = require('../src/utils/reconnectPolicy.js');
 
 test('vInt: LEB128 单字节与多字节编码', () => {
   assert.deepEqual([...fml.vInt(0)], [0]);
@@ -106,4 +107,55 @@ test('detectPingVersion: 从 SLP 响应精准识别受支持的 MC 版本以省�
   assert.equal(fml.detectPingVersion({ version: { name: 'Spigot 1.8.9', protocol: 47 } }), '1.8.8');
   assert.equal(fml.detectPingVersion({ version: { name: 'Unknown', protocol: 999999 } }), undefined);
   assert.equal(fml.detectPingVersion(null), undefined);
+});
+
+test('detectPingVersion: protocol=-1 时从 modinfo / forgeData / 带色码文本 / MOTD 提取版本', () => {
+  assert.equal(
+    fml.detectPingVersion({
+      version: { name: '§c未知协议', protocol: -1 },
+      modinfo: { type: 'FML', modList: [{ modid: 'minecraft', version: '1.12.2' }] },
+    }),
+    '1.12.2',
+  );
+  assert.equal(
+    fml.detectPingVersion({
+      version: { name: '§c未知协议', protocol: -1 },
+      modinfo: { type: 'FML', modList: [{ modid: 'forge', version: '14.23.5.2860' }] },
+    }),
+    '1.12.2',
+  );
+  assert.equal(
+    fml.detectPingVersion({
+      version: { name: '§a星域 1.12.x', protocol: -1 },
+    }),
+    '1.12.2',
+  );
+  assert.equal(
+    fml.detectPingVersion({
+      version: { name: '§c自定义名', protocol: -1 },
+      description: { text: '欢迎来到 1.16.4 生存服' },
+    }),
+    '1.16.5',
+  );
+  assert.equal(
+    fml.detectPingVersion({
+      version: { name: 'Custom', protocol: -1 },
+      forgeData: { fmlNetworkVersion: 2, mods: [{ modId: 'minecraft', modmarker: '1.20.1' }] },
+    }),
+    '1.20.1',
+  );
+  assert.equal(
+    fml.detectPingVersion({
+      version: { name: '1.7.10', protocol: -1 },
+    }),
+    '1.7',
+  );
+});
+
+test('resolveVersionFromText & isVersionMismatchKick: 从中英文踢出理由提取版本与匹配策略', () => {
+  assert.equal(fml.resolveVersionFromText('Outdated client! Please use 1.12.2'), '1.12.2');
+  assert.equal(fml.resolveVersionFromText('客户端版本过旧，请使用 1.8.9 进入'), '1.8.8');
+  assert.equal(isVersionMismatchKick('§cOutdated client! Please use 1.12.2'), true);
+  assert.equal(isVersionMismatchKick('客户端版本过旧，请使用 1.8.9 进入'), true);
+  assert.equal(isVersionMismatchKick('You are banned from this server'), false);
 });

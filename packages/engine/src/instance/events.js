@@ -1,7 +1,8 @@
 // mineflayer 事件绑定（从 BotInstance.js 抽出）：消息流（actionbar 节流/可点击聊天/缓冲批量）、
 // 断线重连挂钩、良性解析错误降噪、踢出致命判定、死亡处理（死亡点/复活指令/死亡返回）。
 const logger = require('../utils/logger');
-const { isFatalKick, isForgeRequiredKick, isMaintenanceKick, extractText } = require('../utils/reconnectPolicy');
+const { isFatalKick, isForgeRequiredKick, isMaintenanceKick, isVersionMismatchKick, extractText } = require('../utils/reconnectPolicy');
+const { fml } = require('./forge');
 const { isChatBlocked } = require('../utils/chatSafety');
 const { extractChatSegments } = require('../utils/chatSegments');
 
@@ -9,6 +10,7 @@ module.exports.mixin = {
     setupEvents() {
         if (!this.bot) return;
         const bot = this.bot;
+        const epoch = this._epoch;
 
         // 优化消息处理逻辑
         const onMessage = (jsonMsg, position) => {
@@ -97,6 +99,27 @@ module.exports.mixin = {
         const BENIGN_PARSE_ERR = /varint is too big|PartialReadError|Chunk size is|Read error for|unexpected buffer end/i;
         const onError = (err) => {
             const msg = err?.message ? err.message : String(err);
+            const isAutoVer = !this.config.version || this.config.version === 'auto';
+            if (isAutoVer && /Unsupported protocol version|reading 'minecraftVersion'/i.test(msg)) {
+                if (this._versionRetry) return;
+                const next = this.pickAutoFallbackVersion(!!this._usingForge);
+                if (next) {
+                    this._autoVersionOverride = next;
+                    this._versionRetry = true;
+                    this.uiLog(`⚠️ 服务器返回非标准协议号，自动切换为 ${next} 重连…`);
+                    if (!this._versionErrorScheduled) {
+                        this._versionErrorScheduled = true;
+                        this.pushOneShot(() => {
+                            if (this._epoch !== epoch || this.destroyed || this.isExplicitlyQuitting || this.reconnectTimer) {
+                                return;
+                            }
+                            this.cleanup();
+                            this.handleReconnect();
+                        }, 200);
+                    }
+                    return;
+                }
+            }
             if (BENIGN_PARSE_ERR.test(msg)) {
                 const now = Date.now();
                 if (now - benignLogWindowStart >= 60000) {
@@ -135,6 +158,16 @@ module.exports.mixin = {
             // 白名单极常见，维护结束 bot 应自己回来。
             // 其次：若原版直连被 Forge 拒收（例如代理服在 ping 阶段隐藏了 modinfo），自动切换为
             // Forge 模式快速重连一次；若开启 Forge 后仍被踢出则按致命断开停止。
+            const isAutoVer = !this.config.version || this.config.version === 'auto';
+            const kickedHintVer = isAutoVer && isVersionMismatchKick(reason)
+                ? (() => {
+                    const hinted = fml.resolveVersionFromText(text);
+                    if (hinted && !this._triedAutoVersions?.has(hinted)) return hinted;
+                    return (this._triedAutoVersions?.size ?? 0) < 4
+                        ? this.pickAutoFallbackVersion(!!this._usingForge)
+                        : null;
+                })()
+                : null;
             if (isMaintenanceKick(reason)) {
                 this._maintenanceKick = true;
             } else if (isForgeRequiredKick(reason) && !this._usingForge && !this._forgeFallbackTried) {
@@ -142,6 +175,10 @@ module.exports.mixin = {
                 this._autoForge = true;
                 this._forgeRetry = true;
                 this.uiLog('🔍 检测到服务器需要 Forge/FML，正在自动切换为 Forge 模式重连…');
+            } else if (kickedHintVer) {
+                this._autoVersionOverride = kickedHintVer;
+                this._versionRetry = true;
+                this.uiLog(`🔎 从服务器提示识别到版本不匹配，自动切换为 ${kickedHintVer} 重连…`);
             } else if (isFatalKick(reason)) {
                 this._fatalReason = text || '不可恢复的断开';
             }

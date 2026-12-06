@@ -38,14 +38,9 @@ test("candidateNames：通用命名变换规则", () => {
   has("silver_glazed_terracotta", "glazed_terracotta_silver");
 });
 
-// 对真实贴图目录抽查（prismarine-viewer 随依赖安装，dev/CI 必有；精简运行时无此包才跳过）
+// 对引擎内置贴图目录抽查（packages/engine/assets/textures，不再依赖 prismarine-viewer）
 function indexOf(version) {
-  let texRoot;
-  try {
-    texRoot = path.join(path.dirname(require.resolve("prismarine-viewer/package.json")), "public", "textures");
-  } catch {
-    return null;
-  }
+  const texRoot = path.resolve(__dirname, "../assets/textures");
   const dir = path.join(texRoot, version);
   if (!fs.existsSync(dir)) return null;
   const listing = (sub) => {

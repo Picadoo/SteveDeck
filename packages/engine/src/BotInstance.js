@@ -59,6 +59,11 @@ class BotInstance {
         this.reconnectBackoff = 1;
         this.stableTimer = null;       // 连接稳定计时器（min-uptime，稳定后才重置计数）
         this._fatalReason = null;      // 不可恢复的断开原因（命中则停止重连）
+        this._autoVersionOverride = null;
+        this._triedAutoVersions = new Set();
+        this._versionRetry = false;
+        this._activeAutoVersion = null;
+        this._versionErrorScheduled = false;
         this._lastStatusSig = null;    // 状态推送去重签名（静止挂机时避免每 2s 空推）
         this._lastStatusEmitAt = 0;
 
@@ -117,10 +122,19 @@ class BotInstance {
     // 直接坐标包移动（模组服）：实现见 instance/rawMove.js；此 getter 是开关判定，留在核心。
     get rawMoveEnabled() { return !!this.config?.settings?.rawMove; }
 
+    pickAutoFallbackVersion(useForge) {
+        const list = useForge
+            ? ['1.12.2', '1.8.8', '1.7', '1.10.2']
+            : ['1.20.1', '1.12.2', '1.16.5', '1.20.4', '1.8.8'];
+        const tried = this._triedAutoVersions || new Set();
+        return list.find((v) => !tried.has(v)) || null;
+    }
+
     async init() {
         this.cleanup();
         if (this.destroyed) return;    // 已被显式停止/删除：拒绝任何（含陈旧定时器触发的）复活(CORE-1)
         this.isExplicitlyQuitting = false;
+        this._versionErrorScheduled = false;
         const epoch = ++this._epoch;   // 本次连接世代，供下方延迟回调（自动登录等）比对
         this.uiLog(`正在连接 ${this.config.host}:${this.config.port || 25565}（版本 ${!this.config.version || this.config.version === 'auto' ? '自动识别' : this.config.version}）…`);
 
@@ -169,14 +183,24 @@ class BotInstance {
             // 版本 "auto"/未填：优先复用 probeForgeServer() 刚拿到的 SLP 协议版本（省掉 mineflayer 第二次 ping）；
             // 若未探测到受支持版本则留 undefined 交给 mineflayer 自行协商。
             const explicitVersion = this.config.version && this.config.version !== 'auto' ? this.config.version : undefined;
-            const wantVersion = explicitVersion || this._forgeProbe?.detectedVersion || undefined;
-            if (!explicitVersion && this._forgeProbe) {
-                if (this._forgeProbe.detectedVersion) {
-                    const meta = this._forgeProbe.pingVersionName ? `（服务器通告: ${this._forgeProbe.pingVersionName}）` : '';
-                    this.uiLog(`🔎 自动识别游戏版本：${this._forgeProbe.detectedVersion}${meta}；若识别有误可在编辑中手动指定`);
-                } else if (this._forgeProbe.pingVersionName || this._forgeProbe.pingProtocol !== undefined) {
-                    this.uiLog(`⚠️ 未能识别服务器通告版本（${this._forgeProbe.pingVersionName || '?'} / proto=${this._forgeProbe.pingProtocol ?? '?'}），尝试协商连接；若失败请在编辑中手动填写游戏版本`);
-                }
+            let wantVersion = explicitVersion || this._autoVersionOverride || this._forgeProbe?.detectedVersion || undefined;
+            if (!explicitVersion && !wantVersion && this._forgeProbe) {
+                // 服务器 ping 返回了非标准协议（如 proto=-1）且未带可识别版本串：
+                // 绝不把 version=undefined 交给存在 bug 的 minecraft-protocol autoVersion，直接从常用版本依次试连。
+                wantVersion = this.pickAutoFallbackVersion(useForge) || (useForge ? '1.12.2' : '1.20.1');
+                this.uiLog(`⚠️ 服务器通告了非标准协议（${this._forgeProbe.pingVersionName || '?'} / proto=${this._forgeProbe.pingProtocol ?? '?'}），先尝试使用 ${wantVersion} 连接（如不匹配将自动切换，也可在编辑中手动指定）`);
+            } else if (!explicitVersion && this._autoVersionOverride) {
+                this.uiLog(`🔎 自动版本切换尝试：${this._autoVersionOverride}`);
+            } else if (!explicitVersion && this._forgeProbe?.detectedVersion) {
+                const meta = this._forgeProbe.pingVersionName ? `（服务器通告: ${this._forgeProbe.pingVersionName}）` : '';
+                this.uiLog(`🔎 自动识别游戏版本：${this._forgeProbe.detectedVersion}${meta}；若识别有误可在编辑中手动指定`);
+            }
+            if (!explicitVersion && wantVersion) {
+                this._activeAutoVersion = wantVersion;
+                if (!this._triedAutoVersions) this._triedAutoVersions = new Set();
+                this._triedAutoVersions.add(wantVersion);
+            } else {
+                this._activeAutoVersion = null;
             }
             const viewDistance = resolveViewDistance(this.config.settings);
             this._viewDistanceRadius = effectiveChunkRadius(viewDistance);
@@ -339,7 +363,7 @@ class BotInstance {
                 // 定期裁剪超距残留区块（每 30s）：部分服忽略客户端 viewDistance 或传送后漏发 unload_chunk，及时释放内存
                 const pruneTimer = setInterval(() => {
                     const radius = this._viewDistanceRadius || 4;
-                    const limit = (this.config.settings?.lite && !this._viewerPort)
+                    const limit = (this.config.settings?.lite && !this._viewerActive && !this._viewerPort)
                         ? Math.max(2, radius + 1)
                         : radius + 2;
                     pruneDistantChunks(this.bot, limit);
@@ -370,6 +394,14 @@ class BotInstance {
             this._forgeRetry = false;
             logger.info(`[${this.config.username}] 自动切换为 Forge 模式，1.5 秒后重连`);
             this.reconnectTimer = setTimeout(() => this.init(), 1500);
+            return;
+        }
+
+        // 自动版本回退：服务端返回非标准协议或版本不匹配时快速切换候选版本重连
+        if (this._versionRetry) {
+            this._versionRetry = false;
+            logger.info(`[${this.config.username}] 自动切换版本为 ${this._autoVersionOverride}，1.2 秒后重连`);
+            this.reconnectTimer = setTimeout(() => this.init(), 1200);
             return;
         }
 
@@ -698,6 +730,11 @@ class BotInstance {
         this._forgeFallbackTried = false;
         this._forgeRetry = false;
         this._usingForge = false;
+        this._autoVersionOverride = null;
+        this._triedAutoVersions = new Set();
+        this._versionRetry = false;
+        this._activeAutoVersion = null;
+        this._versionErrorScheduled = false;
         this.reconnectAttempts = 0;
         this.reconnectBackoff = 1;
         this.cleanup();

@@ -94,6 +94,8 @@ export interface BotInstance {
   scanContainers(): any;
   scanNearbyNPCs(): any;
   interactWithNPC(idOrName: string | number): Promise<any> | any;
+  interactWithBlock?(x: number, y: number, z: number): Promise<any>;
+  attackEntityById?(entityId: number): Promise<any>;
   readBookSlot(...args: any[]): Promise<any> | any;
   writeBookSlot(slot: number, pages: string[], sign?: boolean): Promise<any>;
   holdSlot(slot: number): Promise<any> | any;
@@ -176,8 +178,9 @@ export interface BotInstance {
   runCustomJs(name: string, code: string): { ok: boolean; error?: string };
   stopCustomJs(): boolean;
 
-  // ===== 3D 视角（bot_viewer 模块挂载） =====
-  startViewer(firstPerson?: boolean, viewDistance?: number): { port: number; reused?: boolean; firstPerson?: boolean; viewDistance?: number };
+  // ===== 3D 视角（自研单端口二进制流 + bot_viewer 状态钩子） =====
+  _viewerActive?: boolean;
+  startViewer(firstPerson?: boolean, viewDistance?: number): { mode?: string; port?: number; reused?: boolean; firstPerson?: boolean; viewDistance?: number };
   stopViewer(): boolean;
 
   // ===== 供 AI 观测/工具复用 =====

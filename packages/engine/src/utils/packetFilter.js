@@ -41,7 +41,7 @@ const LITE_OTHER_ENTITY_DROP = new Set([
 function shouldDropClientPacket(inst, event, packet) {
     if (typeof event !== 'string') return false;
     const isLite = !!inst?.config?.settings?.lite;
-    const viewerOpen = !!inst?._viewerPort;
+    const viewerOpen = !!(inst?._viewerActive || inst?._viewerPort);
 
     if (event === 'update_light') {
         // 3D 视角打开时放行全部光照，避免 MC 1.14–1.17「先 update_light 后 map_chunk」导致区块全黑

@@ -13,9 +13,6 @@ COPY apps/desktop/package.json ./apps/desktop/
 COPY apps/mobile/package.json ./apps/mobile/
 COPY apps/android/package.json ./apps/android/
 
-# 补丁文件（pnpm patchedDependencies 需要，否则 install 报 ENOENT）
-COPY patches ./patches/
-
 # 安装引擎 + 网页客户端的依赖（含 protocol）
 RUN pnpm install --frozen-lockfile --filter @mcbot/engine... --filter @mcbot/ui...
 

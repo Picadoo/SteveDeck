@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.CAMERA" />
 
     <!-- 云手机/无摄像头设备仍可正常安装与运行 -->
@@ -52,12 +53,13 @@
             android:screenOrientation="portrait"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
 
-        <!-- 独立进程跑 Node 挂机引擎：与 UI/WebView 内存隔离，关界面不断线，且重启引擎可干净重建 V8 -->
+        <!-- 独立进程跑 Node 挂机引擎：与 UI/WebView 内存隔离，关界面/划掉最近任务不断线，且重启引擎可干净重建 V8 -->
         <service
             android:name=".EngineService"
             android:exported="false"
             android:foregroundServiceType="specialUse"
-            android:process=":engine">
+            android:process=":engine"
+            android:stopWithTask="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="persistent_minecraft_afk_bot_engine" />

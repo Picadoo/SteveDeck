@@ -20,6 +20,7 @@ import { buildObservation } from "./ai/observe";
 import { loadAiConfig, saveAiConfig, generateScript, runAgent } from "./ai/generate";
 import { loadNotifyConfig, saveNotifyConfig, sendNotification } from "./notify/webhook";
 import { registerTextureRoutes } from "./textures/icons";
+import { registerViewerServer } from "./viewer/viewerServer";
 
 // 版本单一来源：引擎 package.json（发版时只改它，/health、engine:info、connection-info 全跟着走）
 export const ENGINE_VERSION: string = (() => {
@@ -320,6 +321,8 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
 
   // ===== 网页客户端：UI 构建产物直接从引擎端口送出（注册在所有 API 路由之后，不抢路径）=====
   if (uiDist) {
+    // 3D 视角图集强缓存（~62KB，下载一次后 30 天内 0 网络请求）
+    app.use("/viewer", express.static(path.join(uiDist, "viewer"), { maxAge: "30d", immutable: true }));
     app.use(express.static(uiDist, { maxAge: "1h", index: "index.html" }));
     // SPA 回退：非 API/socket/贴图 的 GET+期望 HTML 请求一律回 index.html（刷新/深链不 404）。
     // 启动时读入内存缓存，避免每次页面刷新同步读盘（express5 sendFile 对绝对路径有怪异 NotFound）。
@@ -347,7 +350,13 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
   }
 
   const server = http.createServer(app);
-  const io = new IOServer(server, { cors: { origin: "*" }, maxHttpBufferSize: 4 * 1024 * 1024 });
+  const io = new IOServer(server, {
+    cors: { origin: "*" },
+    maxHttpBufferSize: 4 * 1024 * 1024,
+    // 更快感知移动端 NAT 超时 / 切网半开连接，减少僵尸断线假在线窗口
+    pingInterval: 20_000,
+    pingTimeout: 15_000,
+  });
 
   // socket 握手失败限流(CORE-6)：express-rate-limit 只管 HTTP，握手得自己挡爆破。
   // 按来源 IP 计「失败」次数的滑动窗口；成功握手不计数，故正常配对/重连不受影响。
@@ -392,6 +401,12 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
   });
 
   botManager.init(io);
+  registerViewerServer(app, io, {
+    safeEqualToken,
+    token,
+    handshakeRateExceeded,
+    noteHandshakeFail,
+  });
 
   io.on("connection", (socket) => {
     socket.emit(ServerEvents.ENGINE_INFO, {
