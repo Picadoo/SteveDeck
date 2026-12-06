@@ -1,5 +1,6 @@
 package com.stevedeck.app
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,6 +9,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -15,6 +20,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -31,6 +37,8 @@ class EngineService : Service() {
         private const val TAG = "SteveDeckService"
         private const val CHANNEL_ID = "stevedeck_engine_channel"
         private const val NOTIF_ID = 1001
+        private const val RESPAWN_ALARM_REQ_CODE = 1002
+        private const val HEALTH_FAIL_LIMIT = 3
 
         const val ACTION_START = "com.stevedeck.app.ACTION_START_ENGINE"
         const val ACTION_STOP = "com.stevedeck.app.ACTION_STOP_ENGINE"
@@ -55,11 +63,20 @@ class EngineService : Service() {
     }
 
     private val started = AtomicBoolean(false)
+    private val selfHealing = AtomicBoolean(false)
     private val lockGuard = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var serviceStartedAtMs = 0L
+    @Volatile
+    private var lastNetworkNudgeAtMs = 0L
     @Volatile
     private var stopping = false
+
+    private data class HealthSnapshot(val total: Int, val online: Int, val reconnecting: Int)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -72,6 +89,8 @@ class EngineService : Service() {
         if (intent?.action == ACTION_STOP) {
             stopping = true
             AppConfig.writeState(this, "stopped", "引擎已停止")
+            cancelRespawnAlarm()
+            unregisterNetworkMonitor()
             releaseLocks()
             stopForegroundCompat()
             stopSelf()
@@ -119,11 +138,15 @@ class EngineService : Service() {
         }
 
         if (firstStart) {
+            serviceStartedAtMs = SystemClock.elapsedRealtime()
+            cancelRespawnAlarm()
             acquireLocks()
+            registerNetworkMonitor()
             // Android ART 默认子线程栈仅 ~1MB，V8 + Mineflayer 深度模块加载/协议解析易栈溢出，显式给 4MB 栈
             Thread(null, { runEngineLoop() }, "stevedeck-node-main", 4L * 1024L * 1024L).start()
         } else {
             ensureLocksHeld()
+            registerNetworkMonitor()
         }
         return START_STICKY
     }
@@ -139,6 +162,7 @@ class EngineService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterNetworkMonitor()
         releaseLocks()
         super.onDestroy()
     }
@@ -222,34 +246,11 @@ class EngineService : Service() {
             AppConfig.appendLog(this, TAG, msg, t)
         } finally {
             if (!stopping) {
-                val crashes = AppConfig.recordEngineCrash(this)
-                if (crashes <= 3) {
-                    val codeLabel = exitCode?.toString() ?: "异常"
-                    AppConfig.appendLog(
-                        this,
-                        TAG,
-                        "引擎异常退出（exit=$codeLabel，5分钟内第 $crashes 次），将自动重建恢复",
-                    )
-                    AppConfig.writeState(this, "starting", "引擎异常退出，正在自动恢复…")
-                    updateNotification("引擎异常退出，正在自动恢复…")
-                    releaseLocks()
-                    // 不调 stopForegroundCompat() / stopSelf()，保留前台 Sticky 语义由系统重建 :engine 进程
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        Process.killProcess(Process.myPid())
-                    }, 1500L * crashes)
-                } else {
-                    val msg = "引擎在 5 分钟内连续异常退出 $crashes 次，已暂停自动拉起（防无限重启耗电），请检查「日志」"
-                    AppConfig.appendLog(this, TAG, msg)
-                    AppConfig.writeState(this, "error", msg)
-                    updateNotification("引擎多次崩溃，已停止")
-                    releaseLocks()
-                    stopForegroundCompat()
-                    stopSelf()
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        Process.killProcess(Process.myPid())
-                    }, 250)
-                }
+                val codeLabel = exitCode?.toString() ?: "异常"
+                triggerSelfHealRestart("引擎异常退出（exit=$codeLabel）", 1500L)
             } else {
+                cancelRespawnAlarm()
+                unregisterNetworkMonitor()
                 releaseLocks()
                 stopForegroundCompat()
                 stopSelf()
@@ -261,7 +262,74 @@ class EngineService : Service() {
         }
     }
 
-    private fun probeLocalHealth(port: Int, timeoutMs: Int): Boolean {
+    private fun respawnPendingIntent(): PendingIntent {
+        val intent = Intent(this, KeepAliveReceiver::class.java).setAction(KeepAliveReceiver.ACTION_RESPAWN_ENGINE)
+        return PendingIntent.getBroadcast(
+            this,
+            RESPAWN_ALARM_REQ_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun scheduleRespawnAlarm(delayMs: Long) {
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(3_000L)
+            val pi = respawnPendingIntent()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "scheduleRespawnAlarm skipped: ${t.message}")
+        }
+    }
+
+    private fun cancelRespawnAlarm() {
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            am.cancel(respawnPendingIntent())
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun triggerSelfHealRestart(reason: String, delayBaseMs: Long = 1500L) {
+        if (stopping || !selfHealing.compareAndSet(false, true)) return
+        val crashes = AppConfig.recordEngineCrash(this)
+        if (crashes <= 3) {
+            AppConfig.appendLog(
+                this,
+                TAG,
+                "$reason（5分钟内第 $crashes 次），已安排后台双保险自动拉起",
+            )
+            AppConfig.writeState(this, "starting", "引擎异常中断，正在自动恢复…")
+            updateNotification("引擎异常中断，正在自动恢复…")
+            // 通知 AlarmManager 兜底拉起，同时保留前台服务 Sticky 语义由系统重建，对抗国产 ROM 延迟
+            scheduleRespawnAlarm(5_000L + delayBaseMs * crashes)
+            unregisterNetworkMonitor()
+            releaseLocks()
+            Handler(Looper.getMainLooper()).postDelayed({
+                Process.killProcess(Process.myPid())
+            }, (delayBaseMs * crashes).coerceAtLeast(200L))
+        } else {
+            val msg = "$reason（5 分钟内连续 $crashes 次），已暂停自动拉起（防无限重启耗电），请检查「日志」"
+            AppConfig.appendLog(this, TAG, msg)
+            AppConfig.writeState(this, "error", msg)
+            updateNotification("引擎多次崩溃，已停止")
+            cancelRespawnAlarm()
+            unregisterNetworkMonitor()
+            releaseLocks()
+            stopForegroundCompat()
+            stopSelf()
+            Handler(Looper.getMainLooper()).postDelayed({
+                Process.killProcess(Process.myPid())
+            }, 250)
+        }
+    }
+
+    private fun probeLocalHealth(port: Int, timeoutMs: Int): HealthSnapshot? {
         val url = URL("http://127.0.0.1:$port/health")
         return try {
             val conn = (url.openConnection() as HttpURLConnection).apply {
@@ -270,28 +338,48 @@ class EngineService : Service() {
                 requestMethod = "GET"
             }
             val code = conn.responseCode
+            val body = if (code == 200) {
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } else {
+                ""
+            }
             conn.disconnect()
-            code == 200
+            if (code != 200) return null
+            val json = try { JSONObject(body) } catch (_: Throwable) { null }
+            val bots = json?.optJSONObject("bots")
+            HealthSnapshot(
+                total = bots?.optInt("total", 0) ?: 0,
+                online = bots?.optInt("online", 0) ?: 0,
+                reconnecting = bots?.optInt("reconnecting", 0) ?: 0,
+            )
         } catch (_: Throwable) {
-            false
+            null
+        }
+    }
+
+    private fun buildStatusLabel(cfg: AndroidEngineConfig, snap: HealthSnapshot): String {
+        val lanIp = if (cfg.lanEnabled) AppConfig.getLanIpv4() else null
+        val netPart = if (lanIp != null) "局域网 http://$lanIp:${cfg.port}" else "端口 ${cfg.port}"
+        return if (snap.total > 0) {
+            val recPart = if (snap.reconnecting > 0) " · 重连中 ${snap.reconnecting}" else ""
+            "在线 ${snap.online}/${snap.total}$recPart · $netPart"
+        } else {
+            "运行中 · 暂无机器人 · $netPart"
         }
     }
 
     private fun watchHealthAndKeepAlive(cfg: AndroidEngineConfig) {
-        // Phase 1：等待引擎 HTTP /health 就绪（最多 90s，兼容慢闪存云手机）
+        // Phase 1：等待引擎 HTTP /health 就绪（最多 90s，兼容慢闪存云手机；超时后自动走自愈恢复，不静默挂起）
         var ready = false
+        var lastNotifLabel = ""
         for (i in 0 until 180) {
             if (stopping) return
-            if (probeLocalHealth(cfg.port, timeoutMs = 800)) {
-                val lanIp = if (cfg.lanEnabled) AppConfig.getLanIpv4() else null
-                val label = if (lanIp != null) {
-                    "运行中 · 局域网 http://$lanIp:${cfg.port}"
-                } else {
-                    "运行中 · 本机端口 ${cfg.port}"
-                }
+            val snap = probeLocalHealth(cfg.port, timeoutMs = 800)
+            if (snap != null) {
+                val label = buildStatusLabel(cfg, snap)
+                lastNotifLabel = label
                 AppConfig.writeState(this, "running", label)
                 updateNotification(label)
-                AppConfig.resetEngineCrashBudget(this)
                 ready = true
                 break
             }
@@ -301,10 +389,17 @@ class EngineService : Service() {
                 return
             }
         }
-        if (!ready) return
+        if (!ready) {
+            if (!stopping) {
+                triggerSelfHealRestart("引擎启动超过 90 秒未就绪", 1000L)
+            }
+            return
+        }
 
-        // Phase 2：7×24 保活巡检（每 60s 确保锁未脱落 + /health 存活；连续 3 分钟无响应触发进程自愈重建）
+        // Phase 2：7×24 保活巡检（每 60s 确保锁未脱落 + /health 存活 + 通知栏实时更新；
+        // 连续稳定满 3 分钟再清零崩溃预算，避免进服后秒 OOM 绕过熔断；连续 3 分钟无响应触发自愈重建）
         var consecutiveFails = 0
+        var healthyConsecutiveChecks = 0
         while (!stopping && started.get()) {
             try {
                 Thread.sleep(60_000L)
@@ -313,38 +408,111 @@ class EngineService : Service() {
             }
             if (stopping || !started.get()) return
             ensureLocksHeld()
-            if (probeLocalHealth(cfg.port, timeoutMs = 2500)) {
+            val snap = probeLocalHealth(cfg.port, timeoutMs = 2500)
+            if (snap != null) {
                 consecutiveFails = 0
+                healthyConsecutiveChecks++
+                if (healthyConsecutiveChecks == 3) {
+                    AppConfig.resetEngineCrashBudget(this)
+                }
+                val label = buildStatusLabel(cfg, snap)
+                if (label != lastNotifLabel) {
+                    lastNotifLabel = label
+                    AppConfig.writeState(this, "running", label)
+                    updateNotification(label)
+                }
             } else {
+                healthyConsecutiveChecks = 0
                 consecutiveFails++
-                AppConfig.appendLog(this, TAG, "后台保活巡检：引擎 /health 无响应 ($consecutiveFails/3)")
-                if (consecutiveFails >= 3) {
-                    val crashes = AppConfig.recordEngineCrash(this)
-                    if (crashes <= 3) {
-                        AppConfig.appendLog(this, TAG, "引擎连续 3 分钟无响应（5分钟内第 $crashes 次），触发进程自愈重建")
-                        AppConfig.writeState(this, "starting", "引擎无响应，正在自动恢复…")
-                        updateNotification("引擎无响应，正在自动恢复…")
-                        releaseLocks()
-                        // 不调 stopSelf()，交由 START_STICKY 自动拉起新 :engine 进程
-                        Handler(Looper.getMainLooper()).postDelayed({
-                            Process.killProcess(Process.myPid())
-                        }, 200)
-                    } else {
-                        val msg = "引擎在 5 分钟内多次假死无响应（$crashes 次），已暂停自动拉起，请检查「日志」"
-                        AppConfig.appendLog(this, TAG, msg)
-                        AppConfig.writeState(this, "error", msg)
-                        updateNotification("引擎多次无响应，已停止")
-                        releaseLocks()
-                        stopForegroundCompat()
-                        stopSelf()
-                        Handler(Looper.getMainLooper()).postDelayed({
-                            Process.killProcess(Process.myPid())
-                        }, 250)
-                    }
+                AppConfig.appendLog(this, TAG, "后台保活巡检：引擎 /health 无响应 ($consecutiveFails/$HEALTH_FAIL_LIMIT)")
+                if (consecutiveFails >= HEALTH_FAIL_LIMIT) {
+                    triggerSelfHealRestart("引擎连续 3 分钟无响应", 250L)
                     return
                 }
             }
         }
+    }
+
+    private fun registerNetworkMonitor() {
+        if (networkCallback != null) return
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    onSystemNetworkChanged("系统网络已切换/恢复")
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(cb)
+            } else {
+                val req = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                cm.registerNetworkCallback(req, cb)
+            }
+            connectivityManager = cm
+            networkCallback = cb
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerNetworkMonitor skipped: ${t.message}")
+        }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        val cm = connectivityManager
+        val cb = networkCallback
+        connectivityManager = null
+        networkCallback = null
+        if (cm != null && cb != null) {
+            try {
+                cm.unregisterNetworkCallback(cb)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun onSystemNetworkChanged(reason: String) {
+        if (stopping || !started.get()) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - serviceStartedAtMs < 5_000L) return
+        if (now - lastNetworkNudgeAtMs < 2_500L) return
+        lastNetworkNudgeAtMs = now
+        ensureLocksHeld()
+        Thread({
+            try {
+                Thread.sleep(600)
+                if (stopping || !started.get()) return@Thread
+                val cfg = AppConfig.load(this)
+                if (cfg.mode != AppConfig.MODE_LOCAL) return@Thread
+                val url = URL("http://127.0.0.1:${cfg.port}/api/network-changed")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 2000
+                    readTimeout = 2000
+                    requestMethod = "POST"
+                    setRequestProperty("Authorization", "Bearer ${cfg.token}")
+                    setFixedLengthStreamingMode(0)
+                    doOutput = true
+                }
+                val code = conn.responseCode
+                val body = if (code == 200) {
+                    conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                } else {
+                    ""
+                }
+                conn.disconnect()
+                if (code == 200) {
+                    val nudged = try { JSONObject(body).optInt("nudged", 0) } catch (_: Throwable) { 0 }
+                    if (nudged > 0) {
+                        AppConfig.appendLog(this, TAG, "$reason：已通知引擎立即恢复 $nudged 个机器人连接")
+                    }
+                    probeLocalHealth(cfg.port, timeoutMs = 1500)?.let { snap ->
+                        val label = buildStatusLabel(cfg, snap)
+                        AppConfig.writeState(this, "running", label)
+                        updateNotification(label)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }, "stevedeck-net-nudge").start()
     }
 
     private fun ensureBundleExtracted(): File {

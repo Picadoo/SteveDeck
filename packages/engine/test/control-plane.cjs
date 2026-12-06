@@ -78,13 +78,29 @@ function emitAck(client, ev, payload) {
   await delay(400);
   check("删除后快照为空", !!got.snapshot && got.snapshot.bots.length === 0);
 
-  // 8. /health
+  // 8. /health + /api/network-changed
   try {
     const h = await fetch(`${URL}/health`).then((r) => r.json());
     // 版本号从 package.json 动态读取，测试只验证「有值」——别硬编码具体版本，升版不该炸测试
-    check("/health 返回 ok", h.status === "ok" && typeof h.version === "string" && h.version.length > 0);
+    check(
+      "/health 返回 ok 与 bots 摘要",
+      h.status === "ok" &&
+        typeof h.version === "string" &&
+        h.version.length > 0 &&
+        h.bots &&
+        typeof h.bots.total === "number" &&
+        typeof h.bots.online === "number" &&
+        typeof h.bots.reconnecting === "number",
+    );
+    const netUnauth = await fetch(`${URL}/api/network-changed`, { method: "POST" });
+    check("/api/network-changed 无令牌返回 401", netUnauth.status === 401);
+    const netOk = await fetch(`${URL}/api/network-changed`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    }).then((r) => r.json());
+    check("/api/network-changed 带令牌返回 ok", !!netOk && netOk.ok === true && typeof netOk.nudged === "number");
   } catch (_e) {
-    check("/health 返回 ok", false);
+    check("/health 与网络自愈端点", false);
   }
 
   // 9. /api/bots 需令牌

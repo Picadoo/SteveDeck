@@ -27,6 +27,7 @@ data class AndroidEngineConfig(
     val remoteUrl: String = "",
     val remoteToken: String = "",
     val batteryPromptDismissed: Boolean = false,
+    val autoStartOnBoot: Boolean = false,
 )
 
 data class ParsedRemoteTarget(
@@ -75,8 +76,9 @@ object AppConfig {
                 val remoteUrl = j.optString("remoteUrl", "").trim()
                 val remoteToken = j.optString("remoteToken", "").trim()
                 val batteryPromptDismissed = j.optBoolean("batteryPromptDismissed", false)
+                val autoStartOnBoot = j.optBoolean("autoStartOnBoot", false)
                 val mode = if (rawMode == MODE_REMOTE && remoteUrl.isNotEmpty()) MODE_REMOTE else MODE_LOCAL
-                val cfg = AndroidEngineConfig(port, token, lan, heap, mode, fullMode, remoteUrl, remoteToken, batteryPromptDismissed)
+                val cfg = AndroidEngineConfig(port, token, lan, heap, mode, fullMode, remoteUrl, remoteToken, batteryPromptDismissed, autoStartOnBoot)
                 if (j.optString("token", "").trim().isEmpty()) save(context, cfg)
                 return cfg
             } catch (_: Throwable) {
@@ -100,6 +102,7 @@ object AppConfig {
             put("remoteUrl", cfg.remoteUrl)
             put("remoteToken", cfg.remoteToken)
             put("batteryPromptDismissed", cfg.batteryPromptDismissed)
+            put("autoStartOnBoot", cfg.autoStartOnBoot)
         }
         val dest = File(context.filesDir, CONFIG_FILE)
         val tmp = File(context.filesDir, "$CONFIG_FILE.${Process.myPid()}.tmp")

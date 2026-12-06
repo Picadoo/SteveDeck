@@ -403,18 +403,29 @@ function WatchLogSection({ bot }: { bot: BotSummary }) {
   );
 }
 
-/** 行为设置：允许破坏方块寻路 / 复活后自动指令（从交互页移来；属持久行为配置，归「托管」） */
+/** 行为设置：允许破坏方块寻路 / 复活后自动指令 / 防挂机踢 / 切服恢复（属持久行为配置，归「托管」） */
 function BehaviorCard({ bot }: { bot: BotSummary }) {
   const pushToast = useStore((s) => s.pushToast);
   const [behavior, setBehavior] = useState<{
     allowDig: boolean;
     respawnCommand: string;
     returnOnDeath: boolean;
+    antiAfk: boolean;
+    rejoinCommand: string;
   } | null>(null);
   const [respawnDraft, setRespawnDraft] = useState("");
+  const [rejoinDraft, setRejoinDraft] = useState("");
   const disabled = !bot.online;
   const patchBehavior = (p: Partial<NonNullable<typeof behavior>>) =>
-    setBehavior((b) => ({ allowDig: false, respawnCommand: "", returnOnDeath: false, ...b, ...p }));
+    setBehavior((b) => ({
+      allowDig: false,
+      respawnCommand: "",
+      returnOnDeath: false,
+      antiAfk: !!bot.lite,
+      rejoinCommand: "",
+      ...b,
+      ...p,
+    }));
 
   useEffect(() => {
     let live = true;
@@ -422,6 +433,7 @@ function BehaviorCard({ bot }: { bot: BotSummary }) {
       if (live && r.ok && r.data) {
         setBehavior(r.data);
         setRespawnDraft(r.data.respawnCommand || "");
+        setRejoinDraft(r.data.rejoinCommand || "");
       }
     });
     return () => {
@@ -449,12 +461,30 @@ function BehaviorCard({ bot }: { bot: BotSummary }) {
       patchBehavior({ returnOnDeath: !on }); // 回滚
     }
   }
+  async function toggleAntiAfk(on: boolean) {
+    patchBehavior({ antiAfk: on });
+    const r = await cmd.behavior.setAntiAfk(bot.id, on);
+    if (r.ok) {
+      pushToast(on ? "已开启防挂机踢微动保活" : "已关闭防挂机踢", "success");
+    } else {
+      pushToast(r.error || "设置失败", "error");
+      patchBehavior({ antiAfk: !on });
+    }
+  }
   async function saveRespawn() {
     const c = respawnDraft.trim();
     const r = await cmd.behavior.setRespawnCmd(bot.id, c);
     if (r.ok) {
       patchBehavior({ respawnCommand: c });
       pushToast("已保存复活后指令", "success");
+    } else pushToast(r.error || "保存失败", "error");
+  }
+  async function saveRejoin() {
+    const c = rejoinDraft.trim();
+    const r = await cmd.behavior.setRejoinCmd(bot.id, c);
+    if (r.ok) {
+      patchBehavior({ rejoinCommand: c });
+      pushToast("已保存切服/回大厅自动指令", "success");
     } else pushToast(r.error || "保存失败", "error");
   }
 
@@ -464,6 +494,15 @@ function BehaviorCard({ bot }: { bot: BotSummary }) {
         <Pickaxe className="h-4 w-4 text-accent" /> 行为设置
       </h3>
       <div className="flex items-center justify-between gap-3 py-1">
+        <div className="min-w-0">
+          <div className="text-sm font-medium">防挂机踢（微动保活）</div>
+          <p className="text-[11px] leading-relaxed text-muted">
+            每隔 1.5–3.5 分钟随机轻转视角/挥手/轻跳，避免被空闲踢出；活跃执行任务时自动让位。
+          </p>
+        </div>
+        <Switch checked={!!behavior?.antiAfk} onChange={toggleAntiAfk} disabled={disabled} />
+      </div>
+      <div className="mt-2 flex items-center justify-between gap-3 border-t border-border/40 pt-2.5">
         <div className="min-w-0">
           <div className="text-sm font-medium">允许破坏方块寻路</div>
           <p className="text-[11px] leading-relaxed text-muted">
@@ -486,6 +525,23 @@ function BehaviorCard({ bot }: { bot: BotSummary }) {
             disabled={disabled}
           />
           <Button size="sm" variant="secondary" disabled={disabled} onClick={saveRespawn}>
+            保存
+          </Button>
+        </div>
+      </div>
+      <div className="mt-2 border-t border-border/40 pt-2.5">
+        <div className="text-sm font-medium">切服/回大厅自动指令</div>
+        <p className="mb-1.5 text-[11px] leading-relaxed text-muted">
+          群组服子服重启被送回大厅时自动发送（如 <code className="rounded bg-surface-2 px-1">/server survival</code>）；留空不执行。
+        </p>
+        <div className="flex gap-1.5">
+          <Input
+            value={rejoinDraft}
+            onChange={(e) => setRejoinDraft(e.target.value)}
+            placeholder="如 /server survival（留空不执行）"
+            disabled={disabled}
+          />
+          <Button size="sm" variant="secondary" disabled={disabled} onClick={saveRejoin}>
             保存
           </Button>
         </div>

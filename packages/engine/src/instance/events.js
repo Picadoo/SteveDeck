@@ -140,6 +140,22 @@ module.exports.mixin = {
             }
             logger.error(`[${this.config.username}] 核心错误:`, msg);
             this.uiLog(`连接出错: ${msg}`);
+            // 若错误发生在进服（spawn）之前（如微软正版令牌网络刷新失败、握手中断且未触发 end），
+            // 兜底调度一次重连；若紧接着收到 'end' 或成功 spawn，cleanup() 会清理此定时器避免重复重连。
+            if (!this._hasSpawned && !this.destroyed && !this.isExplicitlyQuitting && !this._preSpawnErrTimer && !this.reconnectTimer) {
+                const retryMs = this._preSpawnErrDelayMs ?? 2500;
+                this._preSpawnErrTimer = setTimeout(() => {
+                    this._preSpawnErrTimer = null;
+                    if (this._epoch !== epoch || this._hasSpawned || this.destroyed || this.isExplicitlyQuitting || this.reconnectTimer) {
+                        return;
+                    }
+                    logger.warn(`[${this.config.username}] 连接尚未建立即中断，触发自动重连`);
+                    this.uiLog('⚠️ 连接尚未建立即中断，触发自动重连…');
+                    this.cleanup();
+                    this.handleReconnect();
+                }, retryMs);
+                this._preSpawnErrTimer.unref?.();
+            }
         };
         bot.on('error', onError);
 
@@ -188,6 +204,7 @@ module.exports.mixin = {
         // 自动复活：mineflayer 默认死亡即自动重生（无需手动）。此处仅记录可见日志，
         // 并在复活后按需执行回点指令（多世界 RPG 服死亡会回主城，用 /back、/spawn 等返回）。
         const onDeath = () => {
+            this._recentDeathAt = Date.now();
             this.io.to(this._room).to('admin').emit('log', {
                 user: this.config.username, ownerId: this.config.ownerId,
                 msg: '机器人死亡，正在自动复活…', time: new Date().toLocaleTimeString(),
@@ -250,6 +267,47 @@ module.exports.mixin = {
         };
         bot.on('death', onDeath);
 
+        // 群组服（BungeeCord/Velocity）子服重启送回大厅 / 跨世界切图时 TCP 不断开，仅重发 spawn：
+        // 跳过首登与死亡 8 秒内的正常复活，按需执行回服指令并续跑循环脚本。
+        let firstSpawnSeen = false;
+        const onSpawn = () => {
+            if (!firstSpawnSeen) {
+                firstSpawnSeen = true;
+                return;
+            }
+            if (Date.now() - (this._recentDeathAt || 0) < 8000) return;
+            this._lastAlivePos = null;
+            this.wakePhysics?.();
+
+            const rejoinCmd = this.config.settings?.rejoinCommand?.trim();
+            if (rejoinCmd && Date.now() - (this._lastRejoinAt || 0) >= 30_000) {
+                this._lastRejoinAt = Date.now();
+                this.pushOneShot(() => {
+                    if (this._epoch !== epoch || !this.bot) return;
+                    if (isChatBlocked(rejoinCmd)) {
+                        logger.warn(`[${this.config.username}] 切服指令被安全过滤拦截，已跳过: ${rejoinCmd}`);
+                        return;
+                    }
+                    try {
+                        this.bot.chat(rejoinCmd);
+                        this.uiLog(`🔄 检测到切服/回大厅，自动执行: ${rejoinCmd}`);
+                    } catch (_e) { /* ignore */ }
+                }, 2500);
+            }
+
+            const activeScript = this.config.settings?.activeScript;
+            if (activeScript && this._scripts?.[activeScript] && this._runningScript == null) {
+                this.pushOneShot(() => {
+                    if (this._epoch !== epoch || !this.bot || this._runningScript != null) return;
+                    if (this._scripts?.[activeScript]) {
+                        logger.info(`[${this.config.username}] 切服后恢复循环脚本: ${activeScript}`);
+                        this.startScript(activeScript);
+                    }
+                }, 4000);
+            }
+        };
+        bot.on('spawn', onSpawn);
+
         // 提供给 cleanup()：先摘掉我们自己的核心监听（尤其是 onEnd），再让 mineflayer 触发内部 'end' 清理
         // （清除 physics 20Hz 定时器等），避免 removeAllListeners() 误杀 mineflayer 内部清理回调。
         this._detachCoreEvents = () => {
@@ -258,6 +316,7 @@ module.exports.mixin = {
             bot.removeListener('error', onError);
             bot.removeListener('kicked', onKicked);
             bot.removeListener('death', onDeath);
+            bot.removeListener('spawn', onSpawn);
         };
     },
 };

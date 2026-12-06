@@ -26,9 +26,27 @@ class Logger {
 
         // 批量缓冲落盘：避免每条日志都 open/write/close 一次磁盘文件（减少 Windows Defender 扫描与 Android 闪存 I/O）
         this._fileBuffers = new Map();
+        this._bytesSinceSizeCheck = new Map();
+        this.maxFileBytes = process.env.MCBOT_LOW_MEMORY === '1'
+            ? 2 * 1024 * 1024
+            : 10 * 1024 * 1024;
         this._flushTimer = null;
         this._cachedDate = '';
         this._cachedDateDay = -1;
+    }
+
+    _rotateIfOversized(filePath, addedBytes = 0) {
+        const checkEvery = Math.min(65536, Math.max(256, Math.floor(this.maxFileBytes / 8)));
+        const acc = (this._bytesSinceSizeCheck.get(filePath) || 0) + addedBytes;
+        this._bytesSinceSizeCheck.set(filePath, acc);
+        if (acc < checkEvery) return;
+        this._bytesSinceSizeCheck.set(filePath, 0);
+        try {
+            const st = fs.statSync(filePath);
+            if (st.size > this.maxFileBytes) {
+                fs.renameSync(filePath, `${filePath}.1`);
+            }
+        } catch (_err) { /* ignore */ }
     }
 
     _todayStr() {
@@ -84,6 +102,7 @@ class Logger {
         this._fileBuffers.clear();
         for (const [filePath, chunk] of entries) {
             if (!chunk) continue;
+            this._rotateIfOversized(filePath, Buffer.byteLength(chunk, 'utf8'));
             if (sync) {
                 try {
                     fs.appendFileSync(filePath, chunk);

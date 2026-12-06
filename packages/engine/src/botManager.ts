@@ -87,6 +87,8 @@ const SETTINGS_SANITIZERS: Record<string, (v: unknown) => unknown | undefined> =
   returnOnDeath: (v) => (typeof v === "boolean" ? v : undefined),
   // —— 假人（氛围组）——
   lite: (v) => (typeof v === "boolean" ? v : undefined),
+  antiAfk: (v) => (typeof v === "boolean" ? v : undefined),
+  rejoinCommand: (v) => (typeof v === "string" && v.length <= 256 ? v : undefined),
   registerCommand: (v) => (typeof v === "string" && v.length <= 256 ? v : undefined),
   registered: (v) => (typeof v === "boolean" ? v : undefined),
   // —— 模块开关 / 配置 ——（对象/数组按引用并入，元素形状由各模块自身防御）
@@ -676,6 +678,21 @@ class BotManager {
   stop(id: string): void {
     const inst = this.bots.get(id);
     if (inst?.stop) inst.stop();
+  }
+
+  /** 系统网络切换/恢复通知：对正在等待重连退避或建连卡死的机器人按 host 错峰立即触发恢复。 */
+  notifyNetworkChanged(): { nudged: number } {
+    const perHostCount: Record<string, number> = {};
+    let nudged = 0;
+    for (const inst of this.bots.values()) {
+      const hostKey = `${inst.config?.host || ""}:${inst.config?.port || 25565}`;
+      const n = perHostCount[hostKey] ?? 0;
+      if (inst.onNetworkChanged?.(n * 500)) {
+        perHostCount[hostKey] = n + 1;
+        nudged++;
+      }
+    }
+    return { nudged };
   }
 
   private spawn(cfg: BotConfig): void {

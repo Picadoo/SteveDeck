@@ -64,6 +64,11 @@ class BotInstance {
         this._versionRetry = false;
         this._activeAutoVersion = null;
         this._versionErrorScheduled = false;
+        this._hasSpawned = false;
+        this._connectWatchdog = null;
+        this._preSpawnErrTimer = null;
+        this._lastRejoinAt = 0;
+        this._recentDeathAt = 0;
         this._lastStatusSig = null;    // 状态推送去重签名（静止挂机时避免每 2s 空推）
         this._lastStatusEmitAt = 0;
 
@@ -134,6 +139,7 @@ class BotInstance {
         this.cleanup();
         if (this.destroyed) return;    // 已被显式停止/删除：拒绝任何（含陈旧定时器触发的）复活(CORE-1)
         this.isExplicitlyQuitting = false;
+        this._hasSpawned = false;
         this._versionErrorScheduled = false;
         const epoch = ++this._epoch;   // 本次连接世代，供下方延迟回调（自动登录等）比对
         this.uiLog(`正在连接 ${this.config.host}:${this.config.port || 25565}（版本 ${!this.config.version || this.config.version === 'auto' ? '自动识别' : this.config.version}）…`);
@@ -216,12 +222,16 @@ class BotInstance {
                 plugins: disabledMineflayerPlugins(this.config.settings),
                 hideErrors: true
             };
+            let watchdogMs = auth === 'microsoft' ? 180_000 : 45_000;
+            let armConnectWatchdog = null;
             if (auth === 'microsoft') {
                 // 正版登录：令牌缓存进引擎数据目录（跟随 /data 卷迁移，重启免重新验证）；
                 // 首次需设备码验证——把验证地址+代码推到 UI 日志，用户在任意浏览器完成即可。
                 const { dataPath } = require('./config/paths');
                 botOpts.profilesFolder = dataPath('msa-cache');
                 botOpts.onMsaCode = (data) => {
+                    watchdogMs = 15 * 60 * 1000;
+                    armConnectWatchdog?.(watchdogMs);
                     const url = (data && (data.verification_uri || data.verificationUri)) || 'https://microsoft.com/link';
                     const code = (data && (data.user_code || data.userCode)) || '(未知)';
                     const msg = `🔑 微软正版验证：浏览器打开 ${url} 输入代码 ${code}（限时约15分钟，验证一次后引擎会记住）`;
@@ -233,6 +243,39 @@ class BotInstance {
                 () => this._epoch === epoch && !this.destroyed,
                 status => { this._proxyStatus = status; this.uiLog(`SOCKS5 隧道已连接：${status.endpoint}`); }));
             this.bot = mineflayer.createBot(botOpts);
+
+            // 建连/登录超时看门狗：minecraft-protocol 的 30s keepAlive 超时仅在收到首个 keep_alive 包后才生效；
+            // 手机切网若卡在 TCP/FML/正版令牌阶段会导致永远挂起，这里负责自动回收并重连。
+            armConnectWatchdog = (ms) => {
+                if (this._connectWatchdog) {
+                    clearTimeout(this._connectWatchdog);
+                    this._connectWatchdog = null;
+                }
+                if (this.destroyed || this.isExplicitlyQuitting || this._hasSpawned) return;
+                this._connectWatchdog = setTimeout(() => {
+                    this._connectWatchdog = null;
+                    if (this._epoch !== epoch || this._hasSpawned || this.destroyed || this.isExplicitlyQuitting) return;
+                    const sec = Math.max(1, Math.round(ms / 1000));
+                    logger.warn(`[${this.config.username}] 连接/登录超时（${sec}s 未进入游戏），正在重建连接`);
+                    this.uiLog(`⚠️ 连接/登录超时（${sec}s 未进入游戏），正在重建连接…`);
+                    this.cleanup();
+                    this.handleReconnect();
+                }, ms);
+                this._connectWatchdog.unref?.();
+            };
+            armConnectWatchdog(watchdogMs);
+
+            const enableTcpKeepAlive = (sock) => {
+                try {
+                    if (sock && !sock.destroyed && typeof sock.setKeepAlive === 'function') {
+                        sock.setKeepAlive(true, 15000);
+                    }
+                } catch (_e) { /* ignore */ }
+            };
+            if (this.bot?._client) {
+                enableTcpKeepAlive(this.bot._client.socket);
+                this.bot._client.once('connect', () => enableTcpKeepAlive(this.bot?._client?.socket));
+            }
 
             // 底层封包降噪：阻断未加载区块的孤立 update_light 幽灵块；lite 假人过滤主城高频他者实体包
             attachPacketFilter(this);
@@ -260,6 +303,15 @@ class BotInstance {
 
             this.bot.once('spawn', () => {
               try {
+                this._hasSpawned = true;
+                if (this._connectWatchdog) {
+                    clearTimeout(this._connectWatchdog);
+                    this._connectWatchdog = null;
+                }
+                if (this._preSpawnErrTimer) {
+                    clearTimeout(this._preSpawnErrTimer);
+                    this._preSpawnErrTimer = null;
+                }
                 this.spawnedAt = Date.now(); // 本次在线起点（用于在线时长显示）
                 // 若服务器屏蔽了 SLP ping 但已成功进服，则缓存当前结果，避免后续断线重连再等 ping 超时
                 if (this._forgeProbe === undefined) {
@@ -290,7 +342,7 @@ class BotInstance {
                 // lite 假人（氛围组）：防挂机踢 + 视角/背包（这两个只挂函数/轻监听，重活都在用户点开时才发生），
                 // 其余功能模块（战斗/寻路/脚本等常驻监听）一律不挂，单只内存/CPU 压到最低
                 const MODULE_NAMES = this.config.settings?.lite ? ['anti_afk', 'bot_viewer', 'player_inventory'] : [
-                    'combat', 'fishing', 'scheduler', 'player_inventory',
+                    'anti_afk', 'combat', 'fishing', 'scheduler', 'player_inventory',
                     'interact', 'automine', 'trash_cleaner', 'auto_farm', 'mob_hunter',
                     'follow', 'scoreboard', 'script_engine', 'window_gui',
                     'custom_js', 'bot_viewer', 'message_monitor', 'auto_use',
@@ -454,13 +506,49 @@ class BotInstance {
 
         this.reconnectAttempts++;
         const baseDelay = this.config.settings?.reconnectDelay || 5;
-        const delay = baseDelay * this.reconnectBackoff;
+        const jitter = 0.8 + Math.random() * 0.4;
+        const delay = Math.max(2, baseDelay * this.reconnectBackoff * jitter);
         this.reconnectBackoff = Math.min(this.reconnectBackoff * 1.5, 10);
 
         logger.info(`[${this.config.username}] 将在 ${delay.toFixed(1)}秒后重连 (第${this.reconnectAttempts}次尝试)`);
         this.uiLog(`将在 ${delay.toFixed(1)} 秒后重连（第 ${this.reconnectAttempts} 次）`);
 
         this.reconnectTimer = setTimeout(() => this.init(), delay * 1000);
+    }
+
+    onNetworkChanged(staggerMs = 0) {
+        if (
+            this.destroyed ||
+            this.isExplicitlyQuitting ||
+            this._fatalReason ||
+            this.config.settings?.autoReconnect === false
+        ) {
+            return false;
+        }
+        const delayMs = Math.max(300, Number(staggerMs) || 0);
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+            this.reconnectBackoff = 1;
+            this.uiLog('🌐 检测到网络变化，立即尝试重连…');
+            this.reconnectTimer = setTimeout(() => this.init(), delayMs);
+            return true;
+        }
+        if (!this._hasSpawned && this.bot) {
+            this.uiLog('🌐 检测到网络变化，重建连接中…');
+            this.cleanup();
+            this.reconnectBackoff = 1;
+            this.reconnectTimer = setTimeout(() => this.init(), delayMs);
+            return true;
+        }
+        if (this._hasSpawned && this.bot?._client?.socket?.destroyed) {
+            this.uiLog('🌐 检测到网络变化且旧连接已失效，正在重连…');
+            this.cleanup();
+            this.reconnectBackoff = 1;
+            this.reconnectTimer = setTimeout(() => this.init(), delayMs);
+            return true;
+        }
+        return false;
     }
 
     // setupEvents（消息流/断线/降噪/踢出/死亡处理）：见 instance/events.js
@@ -639,6 +727,18 @@ class BotInstance {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
         }
+
+        if (this._connectWatchdog) {
+            clearTimeout(this._connectWatchdog);
+            this._connectWatchdog = null;
+        }
+
+        if (this._preSpawnErrTimer) {
+            clearTimeout(this._preSpawnErrTimer);
+            this._preSpawnErrTimer = null;
+        }
+
+        this._hasSpawned = false;
 
         if (this.stableTimer) {
             clearTimeout(this.stableTimer);

@@ -1,41 +1,104 @@
-// 防挂机踢（lite 假人内置）：每 2.5~5 分钟随机做一个轻量动作（跳一下 / 随机转个头），
-// 不走脚本系统、零配置、零常驻 CPU（单个 setTimeout 链）。
-// 只给 lite 假人挂载——普通 bot 有模块/脚本可用，不重复造轮子。
+// 防挂机踢（微动保活）：
+// - lite 假人默认开启（除非显式 settings.antiAfk === false）
+// - 普通模式按需开启（settings.antiAfk === true），未开启时不创建任何定时器（零常驻开销）
+// - 活跃执行挖矿/农场/追怪/跟随/寻路/身体动作时自动让位，不干扰正常操作
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
     let timer = null;
-    let jumpTimer = null;
-    let stopped = false;
+    let actionReleaseTimer = null;
+    let active = false;
+    let cleaned = false;
+
+    const releaseKeys = () => {
+        try { bot?.setControlState?.('jump', false); } catch (_e) { /* ignore */ }
+        try { bot?.setControlState?.('sneak', false); } catch (_e) { /* ignore */ }
+    };
+
+    const isTaskBusy = () => {
+        if (botInstance.isBodyBusy?.()) return true;
+        if (
+            botInstance.autoMineTask?.active ||
+            botInstance.farmTask?.active ||
+            botInstance.mobHunterTask?.active ||
+            botInstance.followTask?.active
+        ) {
+            return true;
+        }
+        if (botInstance._pathfinderLoaded && bot?.pathfinder?.goal) return true;
+        return false;
+    };
 
     const act = () => {
         try {
-            if (stopped || !bot?.entity) return;
-            if (Math.random() < 0.5) {
-                bot.setControlState('jump', true);
-                if (jumpTimer) clearTimeout(jumpTimer);
-                jumpTimer = setTimeout(() => {
-                    jumpTimer = null;
-                    if (stopped) return;
-                    try { bot.setControlState('jump', false); } catch (_e) { /* ignore */ }
-                }, 300);
-            } else {
-                const yaw = (bot.entity.yaw || 0) + (Math.random() - 0.5) * 1.2;
+            if (cleaned || !active || !bot?.entity) return;
+            if (isTaskBusy()) return;
+            const pick = Math.random();
+            if (pick < 0.34) {
+                const yaw = (bot.entity.yaw || 0) + (Math.random() - 0.5) * 0.8;
                 bot.look(yaw, bot.entity.pitch || 0, false).catch(() => {});
+                try { bot.swingArm?.('right'); } catch (_e) { /* ignore */ }
+            } else if (pick < 0.67) {
+                bot.setControlState('sneak', true);
+                if (actionReleaseTimer) clearTimeout(actionReleaseTimer);
+                actionReleaseTimer = setTimeout(() => {
+                    actionReleaseTimer = null;
+                    if (cleaned) return;
+                    try { bot.setControlState('sneak', false); } catch (_e) { /* ignore */ }
+                }, 250);
+            } else {
+                bot.setControlState('jump', true);
+                if (actionReleaseTimer) clearTimeout(actionReleaseTimer);
+                actionReleaseTimer = setTimeout(() => {
+                    actionReleaseTimer = null;
+                    if (cleaned) return;
+                    try { bot.setControlState('jump', false); } catch (_e) { /* ignore */ }
+                }, 250);
             }
         } catch (_e) { /* 动作失败无所谓，下轮再试 */ }
     };
 
     const schedule = () => {
-        if (stopped) return;
-        const delay = (150 + Math.random() * 150) * 1000; // 2.5~5 分钟随机，不踩固定节拍
-        timer = setTimeout(() => { act(); schedule(); }, delay);
+        if (cleaned || !active) return;
+        const delay = (90 + Math.random() * 120) * 1000; // 1.5~3.5 分钟随机，错开固定节拍
+        timer = setTimeout(() => {
+            timer = null;
+            act();
+            schedule();
+        }, delay);
     };
-    schedule();
+
+    const start = () => {
+        if (cleaned || active) return;
+        active = true;
+        schedule();
+    };
+
+    const stop = () => {
+        active = false;
+        if (timer) {
+            clearTimeout(timer);
+            timer = null;
+        }
+        if (actionReleaseTimer) {
+            clearTimeout(actionReleaseTimer);
+            actionReleaseTimer = null;
+        }
+        releaseKeys();
+    };
+
+    botInstance.setAntiAfk = (on) => {
+        if (on) start();
+        else stop();
+    };
+
+    const s = botInstance.config?.settings;
+    const initialOn = s?.lite ? s?.antiAfk !== false : !!s?.antiAfk;
+    if (initialOn) start();
 
     botInstance.cleanupHooks = botInstance.cleanupHooks || [];
     botInstance.cleanupHooks.push(() => {
-        stopped = true;
-        if (timer) { clearTimeout(timer); timer = null; }
-        if (jumpTimer) { clearTimeout(jumpTimer); jumpTimer = null; }
+        cleaned = true;
+        stop();
+        delete botInstance.setAntiAfk;
     });
 };

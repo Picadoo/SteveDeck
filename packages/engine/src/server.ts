@@ -105,7 +105,23 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
   });
 
   app.get("/health", (_req: Request, res: Response): void => {
-    res.json({ status: "ok", uptime: Math.floor(process.uptime()), version: ENGINE_VERSION });
+    const bots = botManager.buildSnapshot();
+    let online = 0;
+    let reconnecting = 0;
+    for (const b of bots) {
+      if (b.online) online++;
+      else if (b.reconnecting) reconnecting++;
+    }
+    res.json({
+      status: "ok",
+      uptime: Math.floor(process.uptime()),
+      version: ENGINE_VERSION,
+      bots: { total: bots.length, online, reconnecting },
+    });
+  });
+
+  app.post("/api/network-changed", authGuard, (_req: Request, res: Response): void => {
+    res.json({ ok: true, ...botManager.notifyNetworkChanged() });
   });
 
   app.get(

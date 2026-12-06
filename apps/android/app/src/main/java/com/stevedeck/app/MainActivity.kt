@@ -839,17 +839,18 @@ class MainActivity : Activity() {
     }
 
     private fun showKeepAliveDialog() {
+        val cfg = AppConfig.load(this)
         val ignored = isBatteryOptimizationIgnored()
         val state = AppConfig.readState(this)
         val engineRunning = state.phase == "running"
         val msg = buildString {
-            appendLine("独立进程前台服务（:engine）：" + if (engineRunning) "运行中 ✓" else state.message)
-            appendLine("CPU WakeLock + Wi-Fi 锁：已启用 ✓")
-            appendLine("划掉最近任务卡片保活（stopWithTask=false）：已启用 ✓")
-            appendLine("引擎异常退出自动拉起（5分钟内最多3次）：已启用 ✓")
+            appendLine("独立进程前台服务（:engine）：" + if (engineRunning) state.message.ifBlank { "运行中 ✓" } else state.message)
+            appendLine("CPU WakeLock + Wi-Fi 锁 + 切网即时恢复：已启用 ✓")
+            appendLine("防划卡 + 闹钟兜底双重自愈（5分钟内最多3次）：已启用 ✓")
+            appendLine("开机 / 更新后自动续挂：" + if (cfg.autoStartOnBoot) "已开启 ✓" else "未开启（可在「模式」菜单开启）")
             appendLine("系统电池优化白名单：" + if (ignored) "已放行（无限制）✓" else "受限（建议点击下方立即放行）⚠️")
             appendLine()
-            append("提示：国产定制系统（MIUI/ColorOS/OriginOS/HarmonyOS）除电池优化外，还建议在应用详情页开启「自启动 / 后台运行无限制」。")
+            append("防杀四步建议（MIUI/ColorOS/OriginOS/HarmonyOS）：① 电池无限制 ② 允许自启动 ③ 多任务页面下拉上锁 ④ WLAN 休眠保持连接。")
         }
         val builder = AlertDialog.Builder(this)
             .setTitle("后台 7×24 保活状态")
@@ -858,6 +859,12 @@ class MainActivity : Activity() {
             .setNeutralButton("系统应用设置") { _, _ -> openAppSettings() }
         if (!ignored) {
             builder.setNegativeButton("立即放行电池优化") { _, _ -> requestIgnoreBatteryOptimization() }
+        } else {
+            builder.setNegativeButton(if (cfg.autoStartOnBoot) "关闭开机自启" else "开启开机自启") { _, _ ->
+                val next = !cfg.autoStartOnBoot
+                AppConfig.save(this, cfg.copy(autoStartOnBoot = next))
+                Toast.makeText(this, if (next) "已开启设备开机/更新后自动续挂" else "已关闭开机自启", Toast.LENGTH_SHORT).show()
+            }
         }
         builder.show()
     }
@@ -865,11 +872,13 @@ class MainActivity : Activity() {
     private fun showModeDialog() {
         val cfg = AppConfig.load(this)
         val batteryLabel = if (isBatteryOptimizationIgnored()) "已放行 ✓" else "受限 ⚠️"
+        val bootLabel = if (cfg.autoStartOnBoot) "已开启 ✓" else "未开启"
         val items = arrayOf(
             (if (cfg.fullMode) "✓ " else "   ") + "本机全量模式（可开 3D 视角 · 512MB 堆 · 完整贴图）",
             (if (!cfg.fullMode) "✓ " else "   ") + "本机省电模式（低内存纯挂机 · 384MB 堆）",
             "   远程查看器（连接 Docker / 电脑 / 扫码）",
             "   后台保活设置（电池优化：$batteryLabel）",
+            "   开机自启挂机（当前：$bootLabel）",
         )
         AlertDialog.Builder(this)
             .setTitle("选择运行模式")
@@ -889,6 +898,15 @@ class MainActivity : Activity() {
                     }
                     2 -> showRemoteDialog()
                     3 -> showKeepAliveDialog()
+                    4 -> {
+                        val next = !cfg.autoStartOnBoot
+                        AppConfig.save(this, cfg.copy(autoStartOnBoot = next))
+                        Toast.makeText(
+                            this,
+                            if (next) "已开启开机自启挂机（需系统允许自启动权限）" else "已关闭开机自启挂机",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
                 }
             }
             .setNegativeButton("取消", null)

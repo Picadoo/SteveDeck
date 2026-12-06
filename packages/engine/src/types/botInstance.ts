@@ -65,6 +65,8 @@ export interface BotInstance {
   pushOneShot(fn: () => void, delayMs: number): void;
   saveConfig?: () => void;
   restoreModules(settings?: any): void;
+  onNetworkChanged?(staggerMs?: number): boolean;
+  setAntiAfk?(on: boolean): void;
 
   // ===== 移动 / 寻路 =====
   move(x: number, y: number, z: number, range?: number): any;

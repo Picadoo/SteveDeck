@@ -879,7 +879,13 @@ export const cmd = {
   },
   behavior: {
     get: (id: string) =>
-      emitAck<{ allowDig: boolean; respawnCommand: string; returnOnDeath: boolean }>(ClientCommands.MODULE_ACTION, {
+      emitAck<{
+        allowDig: boolean;
+        respawnCommand: string;
+        returnOnDeath: boolean;
+        antiAfk: boolean;
+        rejoinCommand: string;
+      }>(ClientCommands.MODULE_ACTION, {
         id,
         module: "behavior",
         action: "get",
@@ -904,6 +910,20 @@ export const cmd = {
         module: "behavior",
         action: "setReturnOnDeath",
         args: { on },
+      }),
+    setAntiAfk: (id: string, on: boolean) =>
+      emitAck<{ antiAfk: boolean }>(ClientCommands.MODULE_ACTION, {
+        id,
+        module: "behavior",
+        action: "setAntiAfk",
+        args: { on },
+      }),
+    setRejoinCmd: (id: string, command: string) =>
+      emitAck<{ rejoinCommand: string }>(ClientCommands.MODULE_ACTION, {
+        id,
+        module: "behavior",
+        action: "setRejoinCmd",
+        args: { command },
       }),
   },
   monitor: {

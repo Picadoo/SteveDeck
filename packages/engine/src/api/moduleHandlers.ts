@@ -592,12 +592,16 @@ function dispatchAction(
       return ok();
     }
 
-    // ===== 行为设置：寻路破坏模式 / 复活后指令 =====
+    // ===== 行为设置：寻路破坏模式 / 复活后指令 / 防挂机踢 / 切服恢复 =====
     case "behavior:get":
       return ok({
         allowDig: !!inst.config?.settings?.allowDig,
         respawnCommand: inst.config?.settings?.respawnCommand || "",
         returnOnDeath: !!inst.config?.settings?.returnOnDeath,
+        antiAfk: inst.config?.settings?.lite
+          ? inst.config?.settings?.antiAfk !== false
+          : !!inst.config?.settings?.antiAfk,
+        rejoinCommand: inst.config?.settings?.rejoinCommand || "",
       });
     case "behavior:setDig": {
       const allow = !!args.allow;
@@ -622,6 +626,22 @@ function dispatchAction(
         (s as any).returnOnDeath = on || undefined;
       });
       return ok({ returnOnDeath: on });
+    }
+    case "behavior:setAntiAfk": {
+      const on = !!args.on;
+      persistSettings(id, (s) => {
+        (s as any).antiAfk = on;
+      });
+      inst.setAntiAfk?.(on);
+      return ok({ antiAfk: on });
+    }
+    case "behavior:setRejoinCmd": {
+      const c = String(args.command || "").trim();
+      if (c && isChatBlocked(c)) return fail("该指令被安全过滤拦截，未保存");
+      persistSettings(id, (s) => {
+        (s as any).rejoinCommand = c || undefined;
+      });
+      return ok({ rejoinCommand: c });
     }
     // ===== 通用消息监听统计 =====
     case "monitor:get":

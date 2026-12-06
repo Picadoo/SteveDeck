@@ -98,6 +98,10 @@ export interface BotSettings {
    * 不挂载功能模块、不加载寻路插件——单只内存/CPU 压到最低，方便批量。
    */
   lite?: boolean;
+  /** 防挂机踢（微动保活）：普通模式按需开启，lite 假人默认开启（设 false 可关闭）。 */
+  antiAfk?: boolean;
+  /** 群组服（BungeeCord/Velocity）被切回大厅或子服重启后自动执行的指令（如 /server survival）。 */
+  rejoinCommand?: string;
   /**
    * 首次进服注册指令模板（AuthMe 类登录服）：{password}/{username} 占位替换。
    * 发送一次后引擎置 registered=true，之后每次进服走 loginCommand。
