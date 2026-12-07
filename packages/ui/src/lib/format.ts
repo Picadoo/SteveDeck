@@ -64,3 +64,13 @@ export function fmtUptime(sec: number | null | undefined): string {
   if (m > 0) return `${m}分${s}秒`;
   return `${s}秒`;
 }
+
+/** 秒 → 今日在线时长，最小单位为分钟（如 0分 / 45分 / 3时20分） */
+export function fmtDailyMinutes(sec: number | null | undefined): string {
+  if (sec == null || !Number.isFinite(sec) || sec < 0) return "—";
+  const totalMin = Math.floor(sec / 60);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h > 0) return `${h}时${m}分`;
+  return `${m}分`;
+}

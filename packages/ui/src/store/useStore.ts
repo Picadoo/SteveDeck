@@ -10,6 +10,8 @@ export interface ConnState {
   token: string;
   error?: string;
   engine?: { version: string; protocolVersion: number };
+  /** 本机内嵌挂机模式（安卓本地 / 桌面内置引擎），区分于 Docker/远程连接 */
+  localEmbedded?: boolean;
 }
 
 export type ToastTone = "error" | "success" | "info";

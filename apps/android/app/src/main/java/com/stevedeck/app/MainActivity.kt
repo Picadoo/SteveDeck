@@ -659,7 +659,7 @@ class MainActivity : Activity() {
 
         Thread({
             val healthUrl = URL("http://127.0.0.1:${cfg.port}/health")
-            val targetUrl = AppConfig.buildViewerUrl("http://127.0.0.1:${cfg.port}", cfg.token)
+            val targetUrl = AppConfig.buildViewerUrl("http://127.0.0.1:${cfg.port}", cfg.token, localEmbedded = true)
 
             val alreadyRunning = !forceStart && probeHealth(healthUrl)
             if (alreadyRunning) {

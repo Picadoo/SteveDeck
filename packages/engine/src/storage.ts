@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import { dataPath } from "./config/paths";
 import type { BotConfig } from "@mcbot/protocol";
+import type { DailyOnlineData } from "./utils/dailyOnline";
 
 /**
  * 读 JSON，区分「文件不存在」与「文件损坏」：
@@ -127,4 +128,17 @@ export function loadCustomScripts(): Record<string, unknown> {
 
 export function saveCustomScripts(scripts: Record<string, unknown>): void {
   writeJsonAtomic(customScriptsFile(), scripts);
+}
+
+// ==================== 每日在线累计（东八区 UTC+8 翻日） ====================
+function dailyOnlineFile(): string {
+  return dataPath("daily_online.json");
+}
+
+export function loadDailyOnline(): DailyOnlineData | null {
+  return readJson<DailyOnlineData | null>(dailyOnlineFile(), null);
+}
+
+export function saveDailyOnline(data: DailyOnlineData): void {
+  writeJsonAtomic(dailyOnlineFile(), data);
 }

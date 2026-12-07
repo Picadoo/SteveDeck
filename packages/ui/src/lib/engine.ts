@@ -258,7 +258,7 @@ export async function tryTauriAutoConnect(): Promise<boolean> {
     useStore.getState().pushToast(msg, "error");
     return true;
   }
-  connect(info.url, info.token ?? "");
+  connect(info.url, info.token ?? "", { localEmbedded: !isRemote });
   return true;
 }
 
@@ -551,7 +551,11 @@ function teardownSocket(preserveSession: boolean): void {
   }
 }
 
-export function connect(url: string, token: string, opts?: { preserveSession?: boolean }): void {
+export function connect(
+  url: string,
+  token: string,
+  opts?: { preserveSession?: boolean; localEmbedded?: boolean },
+): void {
   const preserve = !!opts?.preserveSession;
   teardownSocket(preserve);
   userClosed = false;
@@ -560,8 +564,14 @@ export function connect(url: string, token: string, opts?: { preserveSession?: b
     everConnected = false;
   }
 
+  const nextLocalEmbedded =
+    opts?.localEmbedded !== undefined
+      ? opts.localEmbedded
+      : preserve
+        ? useStore.getState().conn.localEmbedded
+        : false;
   const setConn = useStore.getState().setConn;
-  setConn({ status: "connecting", url, token, error: undefined });
+  setConn({ status: "connecting", url, token, error: undefined, localEmbedded: nextLocalEmbedded });
 
   socket = io(url, {
     auth: { token } as HandshakeAuth,

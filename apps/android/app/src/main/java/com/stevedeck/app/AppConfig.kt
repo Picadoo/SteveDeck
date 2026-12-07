@@ -312,9 +312,11 @@ object AppConfig {
     }
 
     /** 构造带 #mcbot= 自动配对参数的 WebView 目标地址（兼容 http 与 https）。 */
-    fun buildViewerUrl(baseUrl: String, token: String): String {
+    fun buildViewerUrl(baseUrl: String, token: String, localEmbedded: Boolean = false): String {
         val cleanBase = baseUrl.trim().trimEnd('/')
-        if (token.isBlank()) return "$cleanBase/"
+        if (token.isBlank()) {
+            return if (localEmbedded) "$cleanBase/#local=1" else "$cleanBase/"
+        }
         val connStr = when {
             cleanBase.startsWith("https://", ignoreCase = true) ->
                 "mcbot+https://${cleanBase.substring(8)}?token=$token"
@@ -323,6 +325,7 @@ object AppConfig {
             else ->
                 "mcbot://$cleanBase?token=$token"
         }
-        return "$cleanBase/#mcbot=${URLEncoder.encode(connStr, "UTF-8")}"
+        val localSuffix = if (localEmbedded) "&local=1" else ""
+        return "$cleanBase/#mcbot=${URLEncoder.encode(connStr, "UTF-8")}$localSuffix"
     }
 }

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { healthPct, healthTone, fmtBig, mcPlain, fmtUptime } from "./format";
+import { healthPct, healthTone, fmtBig, mcPlain, fmtUptime, fmtDailyMinutes } from "./format";
 
 describe("healthPct", () => {
   it("按最大生命算百分比（RPG 服可能 >20）", () => {
@@ -74,5 +74,20 @@ describe("fmtUptime", () => {
   it("null / 负数 → —", () => {
     expect(fmtUptime(null)).toBe("—");
     expect(fmtUptime(-5)).toBe("—");
+  });
+});
+
+describe("fmtDailyMinutes", () => {
+  it("以分钟为最小单位格式化今日在线时长", () => {
+    expect(fmtDailyMinutes(0)).toBe("0分");
+    expect(fmtDailyMinutes(59)).toBe("0分");
+    expect(fmtDailyMinutes(60)).toBe("1分");
+    expect(fmtDailyMinutes(2700)).toBe("45分");
+    expect(fmtDailyMinutes(3600)).toBe("1时0分");
+    expect(fmtDailyMinutes(7500)).toBe("2时5分");
+  });
+  it("null / 负数 → —", () => {
+    expect(fmtDailyMinutes(null)).toBe("—");
+    expect(fmtDailyMinutes(-10)).toBe("—");
   });
 });

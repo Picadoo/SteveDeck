@@ -26,6 +26,11 @@ async function main(): Promise<void> {
     shuttingDown = true;
     console.error(`[引擎] ${reason}，正在优雅关停…`);
     try {
+      botManager.flushDailyOnline();
+    } catch {
+      /* ignore */
+    }
+    try {
       botManager.eachInstance((inst: { stop?: () => void }) => {
         try {
           inst.stop?.();

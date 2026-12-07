@@ -14,7 +14,10 @@ import {
   saveScripts as saveScriptsFile,
   loadCustomScripts as loadCustomScriptsFile,
   saveCustomScripts as saveCustomScriptsFile,
+  loadDailyOnline,
+  saveDailyOnline,
 } from "./storage";
+import { DailyOnlineTracker } from "./utils/dailyOnline";
 import { maxHealthOf } from "./utils/botStats";
 
 import type { BotInstance, BotInstanceCtor } from "./types/botInstance";
@@ -144,6 +147,9 @@ class BotManager {
   private configById = new Map<string, BotConfig>(); // id -> BotConfig（O(1) 热路径查找）
   private recentChat = new Map<string, string[]>(); // id -> 服务器聊天
   private recentOps = new Map<string, string[]>(); // id -> 机器人操作日志
+  private dailyOnline = new DailyOnlineTracker();
+  private dailyOnlineTimer: ReturnType<typeof setInterval> | null = null;
+  private lastDailySaveAt = 0;
 
   private hasClients(): boolean {
     const count = this.io?.engine?.clientsCount;
@@ -175,7 +181,36 @@ class BotManager {
     this.io = io;
     this.configs = loadBots();
     this.configById = new Map(this.configs.map((c) => [c.id, c]));
+    this.dailyOnline = new DailyOnlineTracker({ initial: loadDailyOnline() });
+    if (this.dailyOnlineTimer) clearInterval(this.dailyOnlineTimer);
+    this.dailyOnlineTimer = setInterval(() => this.tickDailyOnline(false), 30_000);
+    this.dailyOnlineTimer.unref?.();
     logger.info(`[BotManager] 已加载 ${this.configs.length} 个机器人配置`);
+  }
+
+  private getOnlineIds(): string[] {
+    const ids: string[] = [];
+    for (const [id, inst] of this.bots.entries()) {
+      if (inst?.bot?.entity) ids.push(id);
+    }
+    return ids;
+  }
+
+  private tickDailyOnline(forceSave: boolean): void {
+    const { changed, dirty } = this.dailyOnline.advanceAll(this.getOnlineIds());
+    if (dirty && (forceSave || changed || Date.now() - this.lastDailySaveAt >= 60_000)) {
+      try {
+        saveDailyOnline(this.dailyOnline.snapshotForDisk());
+        this.dailyOnline.markSaved();
+        this.lastDailySaveAt = Date.now();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  flushDailyOnline(): void {
+    this.tickDailyOnline(true);
   }
 
   // ============ 广播 + 事件翻译 ============
@@ -283,6 +318,7 @@ class BotManager {
     // 显式带上 inst：TS 靠这个别名条件把后文的 inst 收窄为非空（bot 存在必然 inst 存在）
     // biome-ignore lint/complexity/useOptionalChain: 换成 bot?.entity 会断掉 TS 的别名收窄链（inst 变 possibly undefined）
     const online = !!(inst && bot && bot.entity);
+    this.dailyOnline.syncOne(cfg.id, online);
     return {
       id: cfg.id,
       username: cfg.username,
@@ -292,6 +328,7 @@ class BotManager {
       version: (online && bot.version) || (cfg.version !== "auto" ? cfg.version : undefined),
       note: cfg.note ?? null,
       uptime: online ? Math.floor((Date.now() - (inst.spawnedAt || Date.now())) / 1000) : null,
+      todayOnlineSec: this.dailyOnline.getTodaySec(cfg.id, online),
       online,
       health: online ? Math.round(bot.health) : null,
       maxHealth: online ? maxHealthOf(bot) : null,
@@ -560,6 +597,8 @@ class BotManager {
       this.bots.delete(id);
     }
     this.dropLogs(id); // CORE-2/API-8: 回收 per-bot 聊天/操作日志缓冲，避免删后残留键
+    this.dailyOnline.remove(id);
+    this.flushDailyOnline();
     const before = this.configs.length;
     this.configs = this.configs.filter((c) => c.id !== id);
     this.configById.delete(id);
@@ -678,6 +717,8 @@ class BotManager {
   stop(id: string): void {
     const inst = this.bots.get(id);
     if (inst?.stop) inst.stop();
+    this.dailyOnline.syncOne(id, false);
+    this.flushDailyOnline();
   }
 
   /** 系统网络切换/恢复通知：对正在等待重连退避或建连卡死的机器人按 host 错峰立即触发恢复。 */

@@ -33,7 +33,7 @@ import { usePoll } from "@/lib/usePoll";
 import McText from "@/components/McText";
 import { cnMob } from "@/lib/mobNames";
 import { classifyNearby, KIND_ORDER, KIND_LABEL, KIND_COLOR, type NearbyKind } from "@/lib/entityKind";
-import { healthBar, healthTone, fmtUptime, fmtBig } from "@/lib/format";
+import { healthBar, healthTone, fmtUptime, fmtDailyMinutes, fmtBig } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import type { BotSummary, Observation } from "@mcbot/protocol";
 
@@ -285,7 +285,12 @@ export default function OverviewTab({ bot }: { bot: BotSummary }) {
             label="经验等级"
             value={`${self?.xpLevel ?? bot.level ?? 0}`}
           />
-          <StatTile icon={<Clock className="h-4 w-4 text-success" />} label="在线时长" value={fmtUptime(bot.uptime)} />
+          <StatTile
+            icon={<Clock className="h-4 w-4 text-success" />}
+            label="在线时长"
+            value={fmtUptime(bot.uptime)}
+            sub={bot.todayOnlineSec != null ? `今日 ${fmtDailyMinutes(bot.todayOnlineSec)}` : undefined}
+          />
         </div>
       )}
 

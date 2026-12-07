@@ -70,13 +70,19 @@ export default function SettingsDialog({ open, onClose }: { open: boolean; onClo
     <Modal open={open} onClose={onClose} title="设置">
       <div className="space-y-5">
         <Section title="当前引擎">
-          <Row k="地址" v={conn.url.replace(/^https?:\/\//, "") || "—"} />
+          {conn.localEmbedded ? (
+            <Row k="模式" v="本机挂机" />
+          ) : (
+            <Row k="地址" v={conn.url.replace(/^https?:\/\//, "") || "—"} />
+          )}
           <Row k="版本" v={conn.engine?.version ? `v${conn.engine.version}` : "—"} />
           <Row
             k="状态"
             v={
               conn.status === "online"
-                ? "已连接"
+                ? conn.localEmbedded
+                  ? "运行中"
+                  : "已连接"
                 : conn.status === "connecting"
                   ? "连接中"
                   : conn.status === "error"
@@ -153,20 +159,22 @@ export default function SettingsDialog({ open, onClose }: { open: boolean; onClo
               ))}
             </div>
           </div>
-          <div className="flex items-center justify-between">
-            <span className="text-sm">切换 / 断开引擎</span>
-            <Button
-              size="sm"
-              variant="danger"
-              onClick={() => {
-                disconnect();
-                forgetConn();
-                onClose();
-              }}
-            >
-              <LogOut className="h-3.5 w-3.5" /> 断开
-            </Button>
-          </div>
+          {!conn.localEmbedded && (
+            <div className="flex items-center justify-between">
+              <span className="text-sm">切换 / 断开引擎</span>
+              <Button
+                size="sm"
+                variant="danger"
+                onClick={() => {
+                  disconnect();
+                  forgetConn();
+                  onClose();
+                }}
+              >
+                <LogOut className="h-3.5 w-3.5" /> 断开
+              </Button>
+            </div>
+          )}
         </Section>
       </div>
     </Modal>

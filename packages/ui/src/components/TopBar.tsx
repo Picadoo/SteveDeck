@@ -14,6 +14,7 @@ export default function TopBar({
   onToggleNav: () => void;
 }) {
   const connStatus = useStore((s) => s.conn.status);
+  const localEmbedded = useStore((s) => !!s.conn.localEmbedded);
   const theme = useStore((s) => s.theme);
   const toggleTheme = useStore((s) => s.toggleTheme);
   // 订阅原始字段，避免每 2s 的 BOT_STATUS 导致 TopBar 与其子树反复重渲
@@ -44,7 +45,17 @@ export default function TopBar({
         </div>
         <div className="no-drag flex items-center gap-2">
           <UpdateBadge />
-          {connStatus === "connecting" ? (
+          {localEmbedded ? (
+            connStatus === "connecting" ? (
+              <Badge tone="warning">
+                <Loader2 className="h-3 w-3 animate-spin" /> 启动中
+              </Badge>
+            ) : connStatus === "online" ? null : (
+              <Badge tone="danger">
+                <WifiOff className="h-3 w-3" /> 引擎异常
+              </Badge>
+            )
+          ) : connStatus === "connecting" ? (
             <Badge tone="warning">
               <Loader2 className="h-3 w-3 animate-spin" /> 连接中
             </Badge>

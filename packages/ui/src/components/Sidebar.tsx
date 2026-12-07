@@ -5,7 +5,7 @@ import { StatusDot, IconButton, Badge } from "@/components/ui/primitives";
 import { cn } from "@/lib/cn";
 import { disconnect } from "@/lib/engine";
 import { usePoll } from "@/lib/usePoll";
-import { healthPct, healthTone } from "@/lib/format";
+import { healthPct, healthTone, fmtDailyMinutes } from "@/lib/format";
 import AddBotDialog from "@/features/bot/AddBotDialog";
 import BatchAddDialog from "@/features/bot/BatchAddDialog";
 import type { BotSummary } from "@mcbot/protocol";
@@ -172,15 +172,19 @@ export default function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         )}
       </div>
 
-      {/* 底部：引擎信息 + 断开 */}
+      {/* 底部：引擎信息 + 断开（本机挂机模式隐藏地址和断开，避免误触切到远程配置页） */}
       <div className="border-t border-border px-3 py-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
             <div className="truncate text-[11px] font-medium text-fg">
-              {conn.url.replace(/^https?:\/\//, "") || "—"}
+              {conn.localEmbedded ? "本机挂机" : conn.url.replace(/^https?:\/\//, "") || "—"}
             </div>
             <div className="text-[10px] text-muted">
-              引擎 {conn.engine?.version ? `v${conn.engine.version}` : ""}
+              {conn.localEmbedded
+                ? conn.engine?.version
+                  ? `v${conn.engine.version}`
+                  : "本机引擎"
+                : `引擎 ${conn.engine?.version ? `v${conn.engine.version}` : ""}`}
             </div>
             {engineStats && (
               <div className="flex items-center gap-1 text-[10px] tabular-nums text-muted" title="引擎进程自身占用（每 5 秒刷新）">
@@ -188,9 +192,11 @@ export default function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
               </div>
             )}
           </div>
-          <IconButton onClick={() => disconnect()} title="断开连接">
-            <LogOut className="h-4 w-4" />
-          </IconButton>
+          {!conn.localEmbedded && (
+            <IconButton onClick={() => disconnect()} title="断开连接">
+              <LogOut className="h-4 w-4" />
+            </IconButton>
+          )}
         </div>
       </div>
 
@@ -229,8 +235,9 @@ const BotRow = memo(function BotRow({
             </span>
           )}
         </div>
-        <div className="truncate text-[11px] text-muted">
+        <div className="truncate text-[11px] tabular-nums text-muted" title="今日在线时长">
           {bot.online ? `等级 ${bot.level ?? 0}` : "离线"}
+          {bot.todayOnlineSec != null ? ` · ${fmtDailyMinutes(bot.todayOnlineSec)}` : ""}
         </div>
       </div>
       {bot.online ? (

@@ -363,6 +363,8 @@ export interface BotSummary {
   note?: string | null;
   /** 本次在线时长（秒）；离线为 null */
   uptime?: number | null;
+  /** 今日累计在线时长（秒，按东八区 00:00 翻日；持久化跨重连/重启） */
+  todayOnlineSec?: number;
   online: boolean;
   health: number | null;
   /** 最大生命（RPG 服可能 >20）。用于把生命显示为百分比 */

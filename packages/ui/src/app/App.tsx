@@ -13,6 +13,7 @@ import ErrorBoundary from "@/components/ErrorBoundary";
 import { startUpdateWatcher } from "@/lib/updater";
 
 const NAV_KEY = "mcbot.nav";
+const LOCAL_EMBED_KEY = "mcbot.localEmbedded";
 const isDesktop = () => typeof window !== "undefined" && window.matchMedia("(min-width: 768px)").matches;
 
 export default function App() {
@@ -47,8 +48,15 @@ export default function App() {
       if (m) {
         const parsed = parseConnectionString(decodeURIComponent(m[1]));
         if (parsed) {
+          const isLocalFlag = /(?:^|[#&])local=1(?:&|$)/.test(window.location.hash);
+          try {
+            if (isLocalFlag) sessionStorage.setItem(LOCAL_EMBED_KEY, "1");
+            else sessionStorage.removeItem(LOCAL_EMBED_KEY);
+          } catch {
+            /* ignore */
+          }
           history.replaceState(null, "", window.location.pathname + window.location.search);
-          connect(parsed.url, parsed.token || "");
+          connect(parsed.url, parsed.token || "", { localEmbedded: isLocalFlag });
           return;
         }
       }
@@ -62,7 +70,16 @@ export default function App() {
       const viaTauri = await tryTauriAutoConnect();
       if (cancelled || viaTauri) return;
       const saved = loadSaved();
-      if (saved) connect(saved.url, saved.token);
+      if (saved) {
+        const isLocalHost = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(saved.url);
+        let wasLocalEmbedded = false;
+        try {
+          wasLocalEmbedded = sessionStorage.getItem(LOCAL_EMBED_KEY) === "1";
+        } catch {
+          /* ignore */
+        }
+        connect(saved.url, saved.token, { localEmbedded: isLocalHost && wasLocalEmbedded });
+      }
     })();
     return () => {
       cancelled = true;
