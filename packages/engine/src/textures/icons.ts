@@ -1,5 +1,5 @@
 // 物品/方块图标解析与静态贴图服务（从 server.ts 抽出）。
-// 贴图源：prismarine-viewer 自带的逐版本 PNG（textures/<版本>/items|blocks/*.png）。
+// 贴图源：引擎内置逐版本精简 PNG 资产（assets/textures/<版本>/items|blocks/*.png）。
 // 两大难点：
 //  1) 版本目录只有 16 个固定名（1.12.2/1.16.4/…），而服务器真实版本是任意小版本
 //     （1.16.5/1.19.2/1.20.4…）——此前精确匹配不到就全量 404，背包整页灰图标。
@@ -331,29 +331,22 @@ export function resolveTextureVersion(requested: string, available: string[]): s
 
 /**
  * 挂载贴图静态服务与图标解析端点（无需鉴权——仅公开贴图）。
- * 精简版引擎缺 prismarine-viewer 时静默跳过（前端 <img> 404 后回退到图标字形）。
+ * 精简版引擎缺内置贴图资产目录时静默跳过（前端 <img> 404 后回退到图标字形）。
  */
 export function registerTextureRoutes(app: Express): void {
-  // 优先使用引擎内置精简贴图资产（1.12.2 & 1.16.4 blocks/items，零 prismarine-viewer 依赖）
+  // 使用引擎内置精简贴图资产（1.12.2 & 1.16.4 blocks/items，零外部重型依赖）
   const candidates = [
     path.resolve(__dirname, "../../assets/textures"),
     path.resolve(process.cwd(), "assets/textures"),
   ];
-  let texRoot = candidates.find((p) => {
+  const texRoot = candidates.find((p) => {
     try {
       return fs.existsSync(p) && fs.statSync(p).isDirectory();
     } catch {
       return false;
     }
   });
-  if (!texRoot) {
-    try {
-      const pvDir = path.dirname(require.resolve("prismarine-viewer/package.json"));
-      texRoot = path.join(pvDir, "public", "textures");
-    } catch {
-      return; // 无贴图资产时静默跳过（前端 <img> 404 后回退到图标字形）
-    }
-  }
+  if (!texRoot) return; // 无贴图资产时静默跳过（前端 <img> 404 后回退到图标字形）
 
   const express = require("express") as typeof import("express");
 

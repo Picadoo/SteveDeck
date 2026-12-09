@@ -5,6 +5,7 @@ import {
   type BotConfigInput,
   type BotSummary,
   type DataBundle,
+  type LogLine,
   ServerEvents,
 } from "@mcbot/protocol";
 import {
@@ -16,6 +17,8 @@ import {
   saveCustomScripts as saveCustomScriptsFile,
   loadDailyOnline,
   saveDailyOnline,
+  loadBotLogs,
+  saveBotLogs,
 } from "./storage";
 import { DailyOnlineTracker } from "./utils/dailyOnline";
 import { maxHealthOf } from "./utils/botStats";
@@ -140,6 +143,11 @@ interface EmitChain {
   engine?: { clientsCount?: number };
 }
 
+const MAX_LOG_HISTORY = 300;
+const MAX_LITE_LOG_HISTORY = 120;
+const MAX_DISK_LOG_HISTORY = 200;
+const MAX_LITE_DISK_LOG_HISTORY = 80;
+
 class BotManager {
   private io!: IOServer;
   private bots = new Map<string, BotInstance>(); // id -> BotInstance
@@ -147,6 +155,11 @@ class BotManager {
   private configById = new Map<string, BotConfig>(); // id -> BotConfig（O(1) 热路径查找）
   private recentChat = new Map<string, string[]>(); // id -> 服务器聊天
   private recentOps = new Map<string, string[]>(); // id -> 机器人操作日志
+  private logHistory = new Map<string, LogLine[]>(); // id -> 后台持续记录的结构化日志（无论页面是否打开）
+  private nextLogEid = 1;
+  private botLogsDirty = false;
+  private botLogsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private botLogsSaveDueAt = 0;
   private dailyOnline = new DailyOnlineTracker();
   private dailyOnlineTimer: ReturnType<typeof setInterval> | null = null;
   private lastDailySaveAt = 0;
@@ -177,10 +190,137 @@ class BotManager {
     return this.configById.get(id);
   }
 
+  private normalizeLogLevel(payload: any): LogLine["level"] {
+    if (payload?.actionbar) return "actionbar";
+    if (payload?.chat) return "chat";
+    if (payload?.level === "warn" || payload?.level === "error" || payload?.level === "info") {
+      return payload.level;
+    }
+    return "info";
+  }
+
+  private scheduleBotLogsSave(delayMs: number): void {
+    const dueAt = Date.now() + delayMs;
+    if (this.botLogsSaveTimer !== null) {
+      if (dueAt >= this.botLogsSaveDueAt - 100) return;
+      clearTimeout(this.botLogsSaveTimer);
+      this.botLogsSaveTimer = null;
+    }
+    this.botLogsSaveDueAt = dueAt;
+    this.botLogsSaveTimer = setTimeout(() => {
+      this.botLogsSaveTimer = null;
+      this.botLogsSaveDueAt = 0;
+      this.flushBotLogs();
+    }, delayMs);
+    this.botLogsSaveTimer.unref?.();
+  }
+
+  private recordBotLog(cfg: BotConfig, raw: Omit<LogLine, "eid">, important = false): LogLine {
+    const entry: LogLine = {
+      eid: this.nextLogEid++,
+      time: raw.time,
+      text: raw.text,
+      level: raw.level ?? "info",
+    };
+    if (raw.kind) entry.kind = raw.kind;
+    if (raw.segments && raw.segments.length > 0) entry.segments = raw.segments;
+    const cap = cfg.settings?.lite ? MAX_LITE_LOG_HISTORY : MAX_LOG_HISTORY;
+    const arr = this.logHistory.get(cfg.id) ?? [];
+    arr.push(entry);
+    while (arr.length > cap) arr.shift();
+    this.logHistory.set(cfg.id, arr);
+    this.botLogsDirty = true;
+    this.scheduleBotLogsSave(important ? 1000 : 10_000);
+    return entry;
+  }
+
+  flushBotLogs(): void {
+    if (this.botLogsSaveTimer) {
+      clearTimeout(this.botLogsSaveTimer);
+      this.botLogsSaveTimer = null;
+      this.botLogsSaveDueAt = 0;
+    }
+    if (!this.botLogsDirty) return;
+    this.botLogsDirty = false;
+    const bots: Record<string, LogLine[]> = {};
+    for (const [id, arr] of this.logHistory.entries()) {
+      if (arr.length === 0) continue;
+      const cfg = this.configById.get(id);
+      if (!cfg) continue;
+      const diskCap = cfg.settings?.lite ? MAX_LITE_DISK_LOG_HISTORY : MAX_DISK_LOG_HISTORY;
+      const slice = arr.length > diskCap ? arr.slice(arr.length - diskCap) : arr.slice();
+      bots[id] = slice.map((l) => {
+        const out: LogLine = { eid: l.eid, time: l.time, text: l.text, level: l.level };
+        if (l.kind) out.kind = l.kind;
+        if (l.segments && l.segments.length > 0) out.segments = l.segments;
+        return out;
+      });
+    }
+    saveBotLogs({ nextEid: this.nextLogEid, bots });
+  }
+
+  getLogHistorySnapshot(): Record<string, LogLine[]> {
+    const out: Record<string, LogLine[]> = {};
+    for (const [id, arr] of this.logHistory.entries()) {
+      if (arr.length > 0 && this.configById.has(id)) {
+        out[id] = arr.slice();
+      }
+    }
+    return out;
+  }
+
   init(io: IOServer): void {
     this.io = io;
     this.configs = loadBots();
     this.configById = new Map(this.configs.map((c) => [c.id, c]));
+    if (this.botLogsSaveTimer) {
+      clearTimeout(this.botLogsSaveTimer);
+      this.botLogsSaveTimer = null;
+    }
+    this.botLogsSaveDueAt = 0;
+    this.botLogsDirty = false;
+    this.logHistory.clear();
+    this.recentChat.clear();
+    this.recentOps.clear();
+    let maxEid = 0;
+    const loadedLogs = loadBotLogs();
+    if (loadedLogs?.bots && typeof loadedLogs.bots === "object") {
+      for (const [id, rawLines] of Object.entries(loadedLogs.bots)) {
+        const cfg = this.configById.get(id);
+        if (!cfg || !Array.isArray(rawLines) || rawLines.length === 0) continue;
+        const cap = cfg.settings?.lite ? MAX_LITE_LOG_HISTORY : MAX_LOG_HISTORY;
+        const cleaned: LogLine[] = [];
+        for (const raw of rawLines) {
+          if (!raw || typeof raw !== "object" || typeof raw.text !== "string") continue;
+          const line: LogLine = {
+            time: typeof raw.time === "string" ? raw.time : "",
+            text: raw.text,
+          };
+          if (typeof raw.eid === "number" && Number.isFinite(raw.eid)) {
+            line.eid = raw.eid;
+            if (raw.eid > maxEid) maxEid = raw.eid;
+          }
+          if (
+            raw.level === "info" ||
+            raw.level === "warn" ||
+            raw.level === "error" ||
+            raw.level === "chat" ||
+            raw.level === "actionbar"
+          ) {
+            line.level = raw.level;
+          }
+          if (raw.kind === "death" || raw.kind === "kick") line.kind = raw.kind;
+          if (Array.isArray(raw.segments) && raw.segments.length > 0) line.segments = raw.segments;
+          cleaned.push(line);
+        }
+        if (cleaned.length > 0) {
+          this.logHistory.set(id, cleaned.length > cap ? cleaned.slice(cleaned.length - cap) : cleaned);
+        }
+      }
+    }
+    const savedNext =
+      typeof loadedLogs?.nextEid === "number" && Number.isFinite(loadedLogs.nextEid) ? loadedLogs.nextEid : 1;
+    this.nextLogEid = Math.max(1, savedNext, maxEid + 1);
     this.dailyOnline = new DailyOnlineTracker({ initial: loadDailyOnline() });
     if (this.dailyOnlineTimer) clearInterval(this.dailyOnlineTimer);
     this.dailyOnlineTimer = setInterval(() => this.tickDailyOnline(false), 30_000);
@@ -213,6 +353,14 @@ class BotManager {
     this.tickDailyOnline(true);
   }
 
+  private resolveBotForPayload(botId: string | undefined, payload: any): BotConfig | undefined {
+    return (
+      (botId ? this.findById(botId) : undefined) ??
+      this.findById(payload?._bid) ??
+      this.findByUsername(payload?.user)
+    );
+  }
+
   // ============ 广播 + 事件翻译 ============
   // botId 给定时，把它注入每个事件 payload（_bid），翻译层据此按「ID」路由，
   // 从而支持同一用户名挂在不同服务器（addBot 允许同名不同 host）。
@@ -222,18 +370,70 @@ class BotManager {
       to: () => chain,
       emit(event: string, payload: any) {
         const hasWatchers = self.hasClients();
-        // 无人连接时的无损短路：仅需对 log 更新 recentChat/recentOps（供 AI 观测），
-        // 其余事件跳过构造 BotSummary 与 Socket.IO 序列化/派发。
-        if (!hasWatchers) {
-          if (event === "log") {
-            const cfg = (botId ? self.findById(botId) : undefined) ?? self.findById(payload?._bid) ?? self.findByUsername(payload?.user);
-            if (cfg) {
-              const isMsg = !!payload?.chat || !!payload?.actionbar;
-              self.pushLine(isMsg ? self.recentChat : self.recentOps, cfg.id, payload?.msg);
-            }
+        // 日志与错误不受「是否有前端观看」门控：引擎后台挂机期间始终持续写入缓冲与落盘，
+        // 用户随时打开页面即可看到重连/掉线/错误历史。
+        if (event === "log") {
+          const cfg = self.resolveBotForPayload(botId, payload);
+          const level = self.normalizeLogLevel(payload);
+          const isMsg = level === "chat" || level === "actionbar";
+          const text = typeof payload?.msg === "string" ? payload.msg : String(payload?.msg ?? "");
+          const time = typeof payload?.time === "string" ? payload.time : new Date().toLocaleTimeString();
+          const important =
+            !!payload?.important || level === "warn" || level === "error" || !!payload?.kind;
+          let recorded: LogLine | null = null;
+          if (cfg) {
+            self.pushLine(isMsg ? self.recentChat : self.recentOps, cfg.id, text);
+            recorded = self.recordBotLog(
+              cfg,
+              {
+                time,
+                text,
+                level,
+                segments: payload?.segments,
+                kind: payload?.kind,
+              },
+              important,
+            );
           }
+          if (!hasWatchers) return;
+          self.io.emit(ServerEvents.BOT_LOG, {
+            id: cfg?.id ?? null,
+            line: recorded ?? {
+              time,
+              text,
+              level,
+              segments: payload?.segments,
+              kind: payload?.kind,
+            },
+          });
           return;
         }
+        if (event === "bot_error") {
+          const cfg = self.resolveBotForPayload(botId, payload);
+          const errorText =
+            typeof payload?.error === "string" ? payload.error : String(payload?.error ?? "");
+          const recorded =
+            cfg && errorText
+              ? self.recordBotLog(
+                  cfg,
+                  {
+                    time: new Date().toLocaleTimeString(),
+                    text: errorText,
+                    level: "error",
+                  },
+                  true,
+                )
+              : null;
+          if (!hasWatchers) return;
+          self.io.emit(ServerEvents.BOT_ERROR, {
+            id: cfg?.id ?? null,
+            error: payload?.error,
+            ...(recorded?.eid !== undefined ? { eid: recorded.eid } : {}),
+          });
+          return;
+        }
+        // 无人连接时的无损短路：跳过 status/模块透传的 BotSummary 构造与 Socket.IO 序列化/派发。
+        if (!hasWatchers) return;
         const p =
           botId && payload && typeof payload === "object" ? { ...payload, _bid: botId } : payload;
         const t = self.translate(event, p);
@@ -264,30 +464,6 @@ class BotManager {
       const cfg = this.findById(payload?._bid) ?? this.findByUsername(payload?.user);
       if (!cfg) return null;
       return { event: ServerEvents.BOT_STATUS, payload: { bot: this.buildSummary(cfg) } };
-    }
-    if (event === "log") {
-      const cfg = this.findById(payload?._bid) ?? this.findByUsername(payload?.user);
-      const isChat = !!payload?.chat;
-      const isActionBar = !!payload?.actionbar;
-      // actionbar 与聊天同归「消息」类（recentChat），不算操作日志
-      if (cfg) this.pushLine(isChat || isActionBar ? this.recentChat : this.recentOps, cfg.id, payload?.msg);
-      return {
-        event: ServerEvents.BOT_LOG,
-        payload: {
-          id: cfg?.id ?? null,
-          line: {
-            time: payload?.time,
-            text: payload?.msg,
-            level: isActionBar ? "actionbar" : isChat ? "chat" : "info",
-            segments: payload?.segments, // 可点击/可悬浮聊天片段（有则前端渲染按钮/悬浮）
-            kind: payload?.kind, // 结构化事件标记（death/kick）：UI 通知按它识别，不再匹配文案
-          },
-        },
-      };
-    }
-    if (event === "bot_error") {
-      const cfg = this.findById(payload?._bid) ?? this.findByUsername(payload?.user);
-      return { event: ServerEvents.BOT_ERROR, payload: { id: cfg?.id ?? null, error: payload?.error } };
     }
     return null;
   }
@@ -596,7 +772,11 @@ class BotManager {
       }
       this.bots.delete(id);
     }
-    this.dropLogs(id); // CORE-2/API-8: 回收 per-bot 聊天/操作日志缓冲，避免删后残留键
+    this.dropLogs(id); // CORE-2/API-8: 回收 per-bot 聊天/操作/历史日志缓冲，避免删后残留键
+    if (this.logHistory.delete(id)) {
+      this.botLogsDirty = true;
+      this.scheduleBotLogsSave(1000);
+    }
     this.dailyOnline.remove(id);
     this.flushDailyOnline();
     const before = this.configs.length;

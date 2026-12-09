@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import { RefreshCw, Hand } from "lucide-react";
+import { RefreshCw, Hand, Bot, Eye, Minimize2, Maximize2, AlertTriangle, X } from "lucide-react";
 import { useStore } from "@/store/useStore";
 import { cmd } from "@/lib/engine";
 import Modal from "@/components/ui/Modal";
@@ -9,7 +9,9 @@ import ChatOverlay from "./ChatOverlay";
 import { ItemIcon } from "@/components/ItemIcon";
 import { MC_TIP_CLASS, McItemTipBody } from "./inventory/McItemTip";
 import { mcPlain } from "@/lib/format";
+import { useConfirmClick } from "@/lib/useConfirmClick";
 import { cn } from "@/lib/cn";
+import { resolveGuiWindowMode } from "./guiWindowState";
 import type { BotSummary, WindowSlot } from "@mcbot/protocol";
 
 type Hover = { it: WindowSlot; x: number; y: number };
@@ -17,7 +19,7 @@ type Hover = { it: WindowSlot; x: number; y: number };
 // 数字描边（仿原版数量角标）
 const NUM_SHADOW = "1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000";
 
-/** 服务器打开的窗口/GUI（箱子、菜单）——贴图网格、悬浮看完整信息、点击即操作 */
+/** 服务器打开的窗口/GUI（箱子、菜单）——脚本操作时非阻塞条提示防打断，人工操作时弹窗点击 */
 export default function GuiWindow({ bot }: { bot: BotSummary }) {
   // 键优先 bot.id；回退 username 兼容无 _bid 的旧引擎（与 engine.ts 存储键、store.removeBot 双键清理一致）
   const win = useStore((s) => s.windows[bot.id] ?? s.windows[bot.username]);
@@ -25,9 +27,17 @@ export default function GuiWindow({ bot }: { bot: BotSummary }) {
   const pushToast = useStore((s) => s.pushToast);
   const [hover, setHover] = useState<Hover | null>(null);
   const [clicking, setClicking] = useState(false);
+  const [autoExpanded, setAutoExpanded] = useState(false);
+  const [manualMinimized, setManualMinimized] = useState(false);
   const clickPending = useRef(false);
 
-  // 刷新/切换账号后自动恢复：若服务端此刻有打开的窗口，拉回来重新弹出
+  const hasWin = !!win;
+  useEffect(() => {
+    setAutoExpanded(false);
+    setManualMinimized(false);
+  }, [bot.id, hasWin]);
+
+  // 刷新/切换账号后自动恢复：若服务端此刻有打开的窗口，拉回来更新前端状态
   // （预览是静态构建包，刷新会丢失前端窗口状态；服务端的窗口仍在）
   useEffect(() => {
     if (!bot.online) return;
@@ -86,14 +96,70 @@ export default function GuiWindow({ bot }: { bot: BotSummary }) {
     if (closeTimerRef.current != null) clearTimeout(closeTimerRef.current);
   }, []);
 
-  if (!win) return null;
-
-  const texBase = `${connUrl.replace(/\/+$/, "")}/textures/${bot.version || "1.12.2"}`;
   const setWin = useStore.getState().setWindow;
-  const close = () => {
+  const closeGameWindow = () => {
+    doClose();
     cmd.window.close(bot.id);
     setWin(bot.id, null);
   };
+  const confirmCloseAuto = useConfirmClick(closeGameWindow, 2500, `${bot.id}:${win?.id ?? ""}`);
+
+  const mode = resolveGuiWindowMode(win, autoExpanded, manualMinimized);
+  if (mode === "hidden" || !win) return null;
+
+  const isAutomated = !!win.automated;
+  const collapseAuto = () => {
+    doClose();
+    setAutoExpanded(false);
+  };
+  const minimizeManual = () => {
+    doClose();
+    setManualMinimized(true);
+  };
+
+  if (mode === "banner") {
+    return (
+      <div
+        className={cn(
+          "flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5 text-xs",
+          isAutomated
+            ? "border-accent/30 bg-accent/10 text-fg"
+            : "border-border bg-surface-2/60 text-fg",
+        )}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {isAutomated ? (
+            <Bot className="h-3.5 w-3.5 shrink-0 text-accent" />
+          ) : (
+            <Maximize2 className="h-3.5 w-3.5 shrink-0 text-muted" />
+          )}
+          <span className="truncate">
+            {isAutomated
+              ? `${win.automatedBy || "自动任务"} 正在操作界面「${win.title}」`
+              : `界面已打开「${win.title}」`}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {isAutomated ? (
+            <Button type="button" size="sm" variant="secondary" onClick={() => setAutoExpanded(true)}>
+              <Eye className="h-3.5 w-3.5" /> 查看画面
+            </Button>
+          ) : (
+            <>
+              <Button type="button" size="sm" variant="secondary" onClick={() => setManualMinimized(false)}>
+                <Maximize2 className="h-3.5 w-3.5" /> 展开
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={closeGameWindow}>
+                <X className="h-3.5 w-3.5" /> 关闭界面
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const texBase = `${connUrl.replace(/\/+$/, "")}/textures/${bot.version || "1.12.2"}`;
   const click = async (slot: number, button = 0, mode = 0) => {
     if (clickPending.current) return; // 同一渲染帧内的连点也必须拦住
     clickPending.current = true;
@@ -129,20 +195,48 @@ export default function GuiWindow({ bot }: { bot: BotSummary }) {
   return (
     <Modal
       open
-      onClose={close}
+      onClose={isAutomated ? collapseAuto : closeGameWindow}
       title={win.title}
       size="lg"
       footer={
         <>
-          <Button variant="ghost" onClick={refresh}>
+          <Button type="button" variant="ghost" onClick={refresh}>
             <RefreshCw className="h-3.5 w-3.5" /> 刷新
           </Button>
-          <Button variant="secondary" onClick={close}>
-            关闭界面
-          </Button>
+          {isAutomated ? (
+            <>
+              <Button type="button" variant="secondary" onClick={collapseAuto}>
+                <Minimize2 className="h-3.5 w-3.5" /> 收起（不关游戏窗口）
+              </Button>
+              <Button
+                type="button"
+                variant={confirmCloseAuto.arming ? "danger" : "ghost"}
+                onClick={confirmCloseAuto.onClick}
+              >
+                {confirmCloseAuto.arming ? "确认关闭游戏窗口?" : "强制关闭窗口"}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button type="button" variant="ghost" onClick={minimizeManual}>
+                <Minimize2 className="h-3.5 w-3.5" /> 先收起
+              </Button>
+              <Button type="button" variant="secondary" onClick={closeGameWindow}>
+                关闭界面
+              </Button>
+            </>
+          )}
         </>
       }
     >
+      {isAutomated && (
+        <div className="mb-2.5 flex items-start gap-2 rounded-lg border border-accent/30 bg-accent/10 px-3 py-2 text-[11px] text-fg">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
+          <span>
+            {win.automatedBy || "自动任务"} 正在操作此界面；点空白处或「收起」不会中断脚本，手动点击槽位可能干扰自动流程。
+          </span>
+        </div>
+      )}
       <p className="mb-2.5 text-[11px] text-muted">
         左键点/拿起 · 右键拿一半/放一个 · Shift+左键快速移动 · 悬浮看详情（菜单按钮直接点即可）
       </p>

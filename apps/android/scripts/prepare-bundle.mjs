@@ -1,8 +1,8 @@
 // 生成安卓自包含引擎包（engine-bundle.zip + engine-bundle.meta.json）：
-//   用法: node prepare-bundle.mjs [full|slim]（默认 full：含 3D 视角与物品贴图，无原生 .node 依赖）
-//   pnpm deploy（hoisted 扁平无符号链接）→ 删 bedrock 各版本数据 → 删服务端用不到的 canvas/three
-//   → full 模式保留 prismarine-viewer 网页渲染服务、预修补 worker.js（零 60MB 内存驻留）并智能裁剪材质；
-//     slim 模式移除 prismarine-viewer（极致轻量化纯挂机）
+//   用法: node prepare-bundle.mjs [full|slim]（默认 full：含自研轻量 3D 视角与物品贴图，无原生 .node 依赖）
+//   pnpm deploy（hoisted 扁平无符号链接）→ 删 bedrock 各版本数据 → 删无用构建产物
+//   → full 模式保留自研轻量 3D 视角与 1.12.2/1.16.4 物品贴图；
+//     slim 模式裁剪物品贴图（仍保留自研轻量 3D 视角流，进一步压小文件数与体积）
 //   → 裁开发产物（src/test/@types/.d.ts/.map）→ 修补无 ICU 不兼容正则 → 打入 packages/ui/dist → 单文件 zip。
 //
 // 为什么压成单文件 zip 而不是散放 assets/：

@@ -9,6 +9,10 @@ export type ViewerPickResult =
   | { type: "entity"; id: number; kind: number; name: string; x: number; y: number; z: number; dist: number }
   | { type: "block"; x: number; y: number; z: number; nx: number; ny: number; nz: number; dist: number };
 
+export type ViewerSelectedEntitySync =
+  | { type: "removed"; id: number }
+  | { type: "updated"; id: number; name: string; kind: number; x: number; y: number; z: number; dist: number };
+
 export interface LightViewerCanvasProps {
   connUrl: string;
   token: string;
@@ -16,10 +20,13 @@ export interface LightViewerCanvasProps {
   firstPerson: boolean;
   viewDist: number;
   flatColor: boolean;
+  showNameplates?: boolean;
+  resetOrbitSeq?: number;
   reloadKey: number;
   selectedTarget?: SelectedTarget;
   pickCenterReq?: { seq: number; mode: "select" | "quickUse" } | null;
   onPick?: (target: ViewerPickResult | null, mode: "select" | "quickUse") => void;
+  onSelectedEntitySync?: (ev: ViewerSelectedEntitySync) => void;
   onCamYaw?: (yaw: number) => void;
   onTrafficKb?: (kb: number) => void;
 }
@@ -38,10 +45,13 @@ export default function LightViewerCanvas({
   firstPerson,
   viewDist,
   flatColor,
+  showNameplates = true,
+  resetOrbitSeq = 0,
   reloadKey,
   selectedTarget,
   pickCenterReq,
   onPick,
+  onSelectedEntitySync,
   onCamYaw,
   onTrafficKb,
 }: LightViewerCanvasProps) {
@@ -61,12 +71,16 @@ export default function LightViewerCanvas({
 
   const onPickRef = useRef(onPick);
   onPickRef.current = onPick;
+  const onSelectedEntitySyncRef = useRef(onSelectedEntitySync);
+  onSelectedEntitySyncRef.current = onSelectedEntitySync;
   const onCamYawRef = useRef(onCamYaw);
   onCamYawRef.current = onCamYaw;
   const onTrafficRef = useRef(onTrafficKb);
   onTrafficRef.current = onTrafficKb;
   const flatColorRef = useRef(flatColor);
   flatColorRef.current = flatColor;
+  const showNameplatesRef = useRef(showNameplates);
+  showNameplatesRef.current = showNameplates;
   const firstPersonRef = useRef(firstPerson);
   firstPersonRef.current = firstPerson;
   const viewDistRef = useRef(viewDist);
@@ -83,6 +97,19 @@ export default function LightViewerCanvas({
   useEffect(() => {
     rendererRef.current?.setSelectedTarget(selectedTarget ?? null);
   }, [selectedTarget]);
+
+  // 名牌显隐瞬切
+  useEffect(() => {
+    const r = rendererRef.current;
+    if (r) r.showNameplates = showNameplates !== false;
+  }, [showNameplates]);
+
+  // 第三人称镜头复位（不断开连接）
+  useEffect(() => {
+    if (resetOrbitSeq > 0) {
+      rendererRef.current?.resetOrbit();
+    }
+  }, [resetOrbitSeq]);
 
   // 第一人称准心点击/右键触发中心拾取
   useEffect(() => {
@@ -155,6 +182,7 @@ export default function LightViewerCanvas({
     const base = connUrl.replace(/\/+$/, "");
     renderer.firstPerson = firstPersonRef.current;
     renderer.viewDistance = viewDistRef.current;
+    renderer.showNameplates = showNameplatesRef.current !== false;
     renderer.setFlatColorMode(flatColorRef.current);
     renderer.setSelectedTarget(selectedTargetRef.current);
     // 图集优先相对路径，失败回退到主引擎同源路径（仅 62.5KB，强缓存后 0 流量）
@@ -397,19 +425,26 @@ export default function LightViewerCanvas({
         // Android WebView pauseTimers() 期间 socket.active 仍可能为 true，不能跳过主动 connect()
         socket.connect();
         scheduleResumeVerify(2500, true);
-      } else if (fromAppResume) {
-        // 已连态刚恢复定时器：1.5s 后复查一次是否暴露为僵尸断线
-        scheduleResumeVerify(1500, false);
+      } else {
+        socket.emit("viewer:resume");
+        if (fromAppResume) {
+          // 已连态刚恢复定时器：1.5s 后复查一次是否暴露为僵尸断线
+          scheduleResumeVerify(1500, false);
+        }
       }
     };
-    const onVisibilityResume = () => {
-      if (!document.hidden) kickViewerSocket(false);
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (socket.connected) socket.emit("viewer:pause");
+      } else {
+        kickViewerSocket(false);
+      }
     };
     const onAppResume = () => {
       kickViewerSocket(true);
     };
     if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibilityResume);
+      document.addEventListener("visibilitychange", onVisibilityChange);
     }
     if (typeof window !== "undefined") {
       window.addEventListener("stevedeck:resume", onAppResume);
@@ -421,6 +456,10 @@ export default function LightViewerCanvas({
         if (!res?.ok) {
           setStatus("error");
           setErrMsg(res?.error || "视角启动失败");
+          return;
+        }
+        if (typeof document !== "undefined" && document.hidden && socket.connected) {
+          socket.emit("viewer:pause");
         }
       });
     });
@@ -581,6 +620,7 @@ export default function LightViewerCanvas({
           renderer.updateSelf(x, y, z, yaw, pitch);
         }
         if (frame.a) {
+          const curSel = selectedTargetRef.current;
           for (const [id, kind, x, y, z, yaw, w, h, name, hasSkin, skinName] of frame.a) {
             const skinKey = skinName || name;
             renderer.upsertEntity(
@@ -595,6 +635,11 @@ export default function LightViewerCanvas({
               name,
               hasSkin && skinKey ? skinUrlFor(skinKey) : undefined,
             );
+            if (curSel?.type === "entity" && curSel.id === id) {
+              const sp = renderer.getSelfPos();
+              const dist = Math.round(Math.hypot(x - sp.x, y - sp.y, z - sp.z) * 10) / 10;
+              onSelectedEntitySyncRef.current?.({ type: "updated", id, name, kind, x, y, z, dist });
+            }
           }
         }
         if (frame.m) {
@@ -603,7 +648,13 @@ export default function LightViewerCanvas({
           }
         }
         if (frame.d) {
-          for (const id of frame.d) renderer.removeEntity(id);
+          const curSel = selectedTargetRef.current;
+          for (const id of frame.d) {
+            renderer.removeEntity(id);
+            if (curSel?.type === "entity" && curSel.id === id) {
+              onSelectedEntitySyncRef.current?.({ type: "removed", id });
+            }
+          }
         }
       },
     );
@@ -620,7 +671,7 @@ export default function LightViewerCanvas({
       glCanvas.removeEventListener("webglcontextrestored", onContextRestored);
       window.removeEventListener("resize", onWinResize);
       if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibilityResume);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
       }
       if (typeof window !== "undefined") {
         window.removeEventListener("stevedeck:resume", onAppResume);

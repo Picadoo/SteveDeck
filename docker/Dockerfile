@@ -22,8 +22,9 @@ COPY packages/engine ./packages/engine
 COPY packages/ui ./packages/ui
 RUN pnpm --filter @mcbot/protocol build && pnpm --filter @mcbot/engine build && pnpm --filter @mcbot/ui build
 
-# 生成自包含部署目录（仅生产依赖）
-RUN pnpm --filter @mcbot/engine deploy --prod --legacy /app/deploy
+# 生成自包含部署目录（仅生产依赖），并裁剪用不到的基岩版数据（保留 bedrock/common 供 minecraft-data 加载）
+RUN pnpm --filter @mcbot/engine deploy --prod --legacy /app/deploy && \
+  node -e "const fs=require('fs'),p=require('path');for(const r of ['/app/deploy/node_modules','/app/deploy/node_modules/.pnpm']){if(!fs.existsSync(r))continue;const dirs=r.endsWith('.pnpm')?fs.readdirSync(r).filter(n=>n.startsWith('minecraft-data@')).map(n=>p.join(r,n,'node_modules/minecraft-data')):[p.join(r,'minecraft-data')];for(const md of dirs){const bd=p.join(md,'minecraft-data/data/bedrock');if(!fs.existsSync(bd))continue;for(const d of fs.readdirSync(bd))if(d!=='common')fs.rmSync(p.join(bd,d),{recursive:true,force:true});}}"
 
 # ===================== 运行阶段 =====================
 FROM node:22-slim AS runtime

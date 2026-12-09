@@ -78,7 +78,12 @@ module.exports.mixin = {
         bot.on('message', onMessage);
 
         const onEnd = () => {
+            if (this.bot !== bot) return;
             logger.warn(`[${this.config.username}] 连接已断开`);
+            logger.flush();
+            if (!this.isExplicitlyQuitting && !this.destroyed) {
+                this.uiLog('⚠️ 与服务器连接已断开', { level: 'warn', important: true });
+            }
             this.io.to(this._room).to('admin').emit('status', {
                 user: this.config.username,
                 ownerId: this.config.ownerId,
@@ -139,7 +144,8 @@ module.exports.mixin = {
                 return;
             }
             logger.error(`[${this.config.username}] 核心错误:`, msg);
-            this.uiLog(`连接出错: ${msg}`);
+            logger.flush();
+            this.uiLog(`连接出错: ${msg}`, { level: 'error', important: true });
             // 若错误发生在进服（spawn）之前（如微软正版令牌网络刷新失败、握手中断且未触发 end），
             // 兜底调度一次重连；若紧接着收到 'end' 或成功 spawn，cleanup() 会清理此定时器避免重复重连。
             if (!this._hasSpawned && !this.destroyed && !this.isExplicitlyQuitting && !this._preSpawnErrTimer && !this.reconnectTimer) {
@@ -150,7 +156,8 @@ module.exports.mixin = {
                         return;
                     }
                     logger.warn(`[${this.config.username}] 连接尚未建立即中断，触发自动重连`);
-                    this.uiLog('⚠️ 连接尚未建立即中断，触发自动重连…');
+                    logger.flush();
+                    this.uiLog('⚠️ 连接尚未建立即中断，触发自动重连…', { level: 'warn', important: true });
                     this.cleanup();
                     this.handleReconnect();
                 }, retryMs);
@@ -163,11 +170,14 @@ module.exports.mixin = {
         const onKicked = (reason) => {
             const text = extractText(reason).replace(/§./gi, '').trim();
             logger.warn(`[${this.config.username}] 被踢出: ${text || '(无原因)'}`);
+            logger.flush();
             // kind 是结构化事件标记：UI 桌面通知按它识别（不再靠匹配中文文案——改文案曾会静默弄哑通知）
             this.io.to(this._room).to('admin').emit('log', {
                 user: this.config.username, ownerId: this.config.ownerId,
                 msg: `被服务器踢出: ${text || '(无原因)'}`, time: new Date().toLocaleTimeString(),
-                kind: 'kick'
+                level: 'warn',
+                kind: 'kick',
+                important: true,
             });
             this.notifyEvent('kick', `被服务器踢出：${text || '(无原因)'}`);
             // 维护型（白名单类）优先：降级为低频重试而非永久停止——服务器维护重启时临时开

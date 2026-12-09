@@ -4,6 +4,8 @@ import { startEngine, ENGINE_VERSION } from "../server";
 import { buildConnectionInfo } from "../net/connectionInfo";
 import { botManager } from "../botManager";
 
+const logger = require("../utils/logger");
+
 // 进程级兜底：单个机器人/脚本/模块的异步异常（定时器/事件回调里抛错）不应拖垮整个引擎进程（所有机器人）。
 // 记录但不退出——长期运行的多机器人管理器宁可隔离单点故障，也不要全体掉线。
 process.on("unhandledRejection", (reason) => {
@@ -38,6 +40,16 @@ async function main(): Promise<void> {
           /* 单个实例停止失败不影响其它 */
         }
       });
+    } catch {
+      /* ignore */
+    }
+    try {
+      botManager.flushBotLogs();
+    } catch {
+      /* ignore */
+    }
+    try {
+      logger.flush(true);
     } catch {
       /* ignore */
     }

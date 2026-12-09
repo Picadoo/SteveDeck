@@ -59,7 +59,10 @@ export interface BotInstance {
   stop(): void;
   reconnect(): void;
   cleanup(): void;
-  uiLog(msg: string): void;
+  uiLog(
+    msg: string,
+    opts?: { level?: "info" | "warn" | "error"; kind?: "death" | "kick"; important?: boolean },
+  ): void;
   notifyEvent(kind: "death" | "kick" | "offline" | "online", message: string): void;
   hasWatchers(): boolean;
   pushOneShot(fn: () => void, delayMs: number): void;
@@ -90,6 +93,8 @@ export interface BotInstance {
   getWindow(): any;
   clickWindowSlot(slot: number, button?: number, mode?: number, expectedWindowId?: number): Promise<any> | any;
   closeGui(): boolean | void;
+  getAutoGuiSource?(): string | null;
+  withAutoGui?<T>(label: string, fn: () => Promise<T> | T): Promise<T>;
   openContainerAt(x: number, y: number, z: number): Promise<any> | any;
   exploreMenuItem(item: string, opts?: { keep?: boolean; clickPath?: string[] }): Promise<any>;
   listMenuCandidates(): any[];

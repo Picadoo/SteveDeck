@@ -10,7 +10,7 @@ import AddBotDialog from "@/features/bot/AddBotDialog";
 import BatchAddDialog from "@/features/bot/BatchAddDialog";
 import type { BotSummary } from "@mcbot/protocol";
 
-export default function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
+export default function Sidebar({ visible = true, onNavigate }: { visible?: boolean; onNavigate?: () => void }) {
   const bots = useStore((s) => s.bots);
   const selectedId = useStore((s) => s.selectedId);
   const setSelected = useStore((s) => s.setSelected);
@@ -19,7 +19,7 @@ export default function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const [batchOpen, setBatchOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
 
-  // 引擎进程资源占用（只看本软件，不看宿主机其他程序）：5s 轮询，页面后台暂停；旧引擎无端点则不显示
+  // 引擎进程资源占用（只看本软件，不看宿主机其他程序）：侧栏可见时每 8s 轮询，侧栏收起或页面后台暂停
   const [engineStats, setEngineStats] = useState<{ cpuPct: number; rssMB: number } | null>(null);
   usePoll(
     async (alive) => {
@@ -37,8 +37,8 @@ export default function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         /* 引擎暂不可达：保留上次值 */
       }
     },
-    5000,
-    { enabled: conn.status === "online", deps: [conn.url, conn.token, conn.status] },
+    8000,
+    { enabled: conn.status === "online" && visible, deps: [conn.url, conn.token, conn.status, visible] },
   );
 
   // 稳定引用：行内闭包会让 memo(BotRow) 永远不等价。

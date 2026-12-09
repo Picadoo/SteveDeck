@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { BotStatus, BotSummary, LogLine, InventoryItem, WindowState, MonitorStat } from "@mcbot/protocol";
-import { MAX_LITE_LOG_LINES, MAX_LOG_LINES, pushLogLine, pushLogLines } from "@/lib/logBuffer";
+import { MAX_LITE_LOG_LINES, MAX_LOG_LINES, mergeLogHistory, pushLogLine, pushLogLines } from "@/lib/logBuffer";
 
 export type ConnStatus = "disconnected" | "connecting" | "online" | "error";
 
@@ -84,6 +84,7 @@ interface AppState {
   resetSession: () => void;
   appendLog: (id: string, line: LogLine) => void;
   appendLogsBatch: (entries: Array<{ id: string; line: LogLine }>) => void;
+  mergeLogsHistory: (history: Record<string, LogLine[]>) => void;
   clearLog: (id: string) => void;
   setSelected: (id: string | null) => void;
 }
@@ -332,6 +333,26 @@ export const useStore = create<AppState>((set, get) => ({
         nextLogs[id] = pushLogLines(nextLogs[id] ?? [], lines, cap);
       }
       return { logs: nextLogs };
+    });
+  },
+  mergeLogsHistory: (history) => {
+    const entries = Object.entries(history || {});
+    if (entries.length === 0) return;
+    set((s) => {
+      let changed = false;
+      const nextLogs = { ...s.logs };
+      for (const [id, lines] of entries) {
+        if (!Array.isArray(lines) || lines.length === 0) continue;
+        const isLite = s.bots.some((b) => b.id === id && b.lite);
+        const cap = isLite ? MAX_LITE_LOG_LINES : MAX_LOG_LINES;
+        const prev = nextLogs[id] ?? [];
+        const merged = mergeLogHistory(prev, lines, cap);
+        if (merged !== prev) {
+          nextLogs[id] = merged;
+          changed = true;
+        }
+      }
+      return changed ? { logs: nextLogs } : {};
     });
   },
   clearLog: (id) => set((s) => ({ logs: { ...s.logs, [id]: [] } })),

@@ -6,7 +6,14 @@ const assert = require('node:assert');
 const { isChatBlocked } = require('../src/utils/chatSafety.js');
 const { isFatalKick, isForgeRequiredKick, isMaintenanceKick, extractText } = require('../src/utils/reconnectPolicy.js');
 const { slotText, findMatchingSlot } = require('../src/utils/guiMatch.js');
-const { stripMcCodes, flattenChatComponent, entityDisplayName, isArmorStand, hologramNameFor } = require('../src/utils/entityName.js');
+const {
+  stripMcCodes,
+  flattenChatComponent,
+  entityDisplayName,
+  extractCustomEntityName,
+  isArmorStand,
+  hologramNameFor,
+} = require('../src/utils/entityName.js');
 
 // ===== chatSafety =====
 
@@ -106,17 +113,36 @@ test('entityName：洗码 / 组件展平（含 1.20.3+ NBT 形态）', () => {
 
 test('entityName：显示名解析优先级与回退', () => {
   assert.equal(entityDisplayName({ metadata: { 2: '§6金币猪' } }), '金币猪', 'metadata 字符串名牌');
+  assert.equal(entityDisplayName({ metadata: { 2: '{"text":"§b传送使者"}' } }), '传送使者', 'JSON 字符串名牌应正确解析而非残余键值');
   assert.equal(entityDisplayName({ metadata: { 2: { text: '§bBoss', extra: ['·一阶'] } } }), 'Boss·一阶', 'metadata 组件名牌');
   assert.equal(entityDisplayName({ name: 'zombie' }), 'zombie', '回退类型名');
   assert.equal(entityDisplayName(null, 'unknown'), 'unknown', '空实体回退 fallback');
 });
 
-test('entityName：盔甲架判定与全息名牌联想', () => {
+test('entityName：extractCustomEntityName 不回退实体类型名且支持 text_display', () => {
+  assert.equal(extractCustomEntityName({ name: 'armor_stand' }), '', '无名盔甲架不返回 armor_stand');
+  assert.equal(extractCustomEntityName({ name: 'zombie' }), '', '普通僵尸无名牌返回空');
+  assert.equal(extractCustomEntityName({ name: 'player', customName: 'CIT-a1b2c3' }), '', '过滤 Citizens 占位名');
+  assert.equal(
+    extractCustomEntityName({ name: 'text_display', metadata: { 23: '{"text":"§e活动商人"}' } }),
+    '活动商人',
+    '1.19.4+ text_display metadata[23]',
+  );
+  assert.equal(
+    extractCustomEntityName({ name: 'zombie', metadata: { 2: { text: '§c守卫', extra: [{ text: ' Lv.5' }] } } }),
+    '守卫 Lv.5',
+  );
+});
+
+test('entityName：盔甲架判定与全息名牌联想（多匹配取最近）', () => {
   assert.equal(isArmorStand({ name: 'armor_stand' }), true);
   assert.equal(isArmorStand({ name: 'armorstand' }), true);
   assert.equal(isArmorStand({ name: 'zombie' }), false);
-  const stands = [{ pos: { x: 10, y: 66, z: 10 }, name: '精英怪' }];
-  assert.equal(hologramNameFor({ position: { x: 10.5, y: 64.5, z: 10 } }, stands), '精英怪', '头顶 1.6 格内命中');
+  const stands = [
+    { pos: { x: 11.2, y: 66, z: 10 }, name: '远处NPC' },
+    { pos: { x: 10.1, y: 66.2, z: 10 }, name: '精英怪' },
+  ];
+  assert.equal(hologramNameFor({ position: { x: 10.0, y: 64.0, z: 10 }, height: 1.8 }, stands), '精英怪', '多个全息命中时取水平最近者');
   assert.equal(hologramNameFor({ position: { x: 20, y: 64, z: 20 } }, stands), null, '距离外不命中');
 });
 

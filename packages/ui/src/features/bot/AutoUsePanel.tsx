@@ -15,6 +15,7 @@ const TRIGGERS: { key: TrigType; label: string }[] = [
   { key: "health_below", label: "血量低于" },
   { key: "effect_missing", label: "缺少效果" },
   { key: "interval", label: "每隔(秒)" },
+  { key: "mob_near", label: "附近有怪" },
 ];
 const MATCH_BY: { key: AutoUseRule["match"]["by"]; label: string }[] = [
   { key: "category", label: "类别" },
@@ -57,7 +58,10 @@ function ruleSummary(r: AutoUseRule): string {
   if (t.type === "food_below") trig = `饱食<${t.value}`;
   else if (t.type === "health_below") trig = `血量<${t.value}`;
   else if (t.type === "effect_missing") trig = `缺「${t.effect || "?"}」`;
-  else trig = `每 ${t.everySec}s`;
+  else if (t.type === "mob_near") {
+    const r = t.range ?? 4;
+    trig = t.keyword ? `${r}格内有「${t.keyword}」` : `${r}格内有怪`;
+  } else trig = `每 ${t.everySec}s`;
 
   const m = r.match;
   let item = "";
@@ -281,6 +285,7 @@ function RuleEditor({
     if (type === "food_below") set({ trigger: { type, value: 17 } });
     else if (type === "health_below") set({ trigger: { type, value: 10 } });
     else if (type === "effect_missing") set({ trigger: { type, effect: "" } });
+    else if (type === "mob_near") set({ trigger: { type, range: 4, keyword: "" } });
     else set({ trigger: { type, everySec: 60 } });
   }
   function changeMatchBy(by: AutoUseRule["match"]["by"]) {
@@ -348,6 +353,21 @@ function RuleEditor({
           <Field label="每隔多少秒触发一次">
             <NumIn value={t.everySec} min={1} onChange={(v) => setTrig({ everySec: v })} />
           </Field>
+        )}
+        {t.type === "mob_near" && (
+          <div className="flex flex-wrap items-end gap-4">
+            <Field label="触发距离（格，默认 4）">
+              <NumIn value={t.range ?? 4} min={1} max={16} onChange={(v) => setTrig({ range: v })} />
+            </Field>
+            <Field label="怪物名关键词（可选，留空=任意怪）">
+              <Input
+                value={t.keyword ?? ""}
+                onChange={(e) => setTrig({ keyword: e.target.value })}
+                placeholder="如 玉髓灵兔"
+                className="w-44 text-xs"
+              />
+            </Field>
+          </div>
         )}
 
         {/* 物品匹配 */}

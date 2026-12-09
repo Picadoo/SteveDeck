@@ -57,6 +57,12 @@ interface GpuSection {
   tVbo: WebGLBuffer | null;
   tIbo: WebGLBuffer | null;
   tCount: number;
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxX: number;
+  maxY: number;
+  maxZ: number;
 }
 
 // ===== 轻量 4x4 列主序矩阵工具 =====
@@ -288,10 +294,49 @@ void main() {
 }
 `;
 
-// 往动态实体缓冲里追加一个旋转后的彩色方盒（支持本地偏移 + Y 轴旋转）
+// 复用动态顶点/索引缓冲（实体渲染零每帧数组分配）
+class DynMeshBuilder {
+  verts = new Float32Array(1024 * 8);
+  indices = new Uint16Array(1536 * 3);
+  vCount = 0;
+  iCount = 0;
+
+  reset(): void {
+    this.vCount = 0;
+    this.iCount = 0;
+  }
+
+  ensure(addVerts: number, addIdx: number): void {
+    const needV = (this.vCount + addVerts) * 8;
+    if (needV > this.verts.length) {
+      let nextLen = this.verts.length;
+      while (nextLen < needV) nextLen *= 2;
+      const next = new Float32Array(nextLen);
+      next.set(this.verts.subarray(0, this.vCount * 8));
+      this.verts = next;
+    }
+    const needI = this.iCount + addIdx;
+    if (needI > this.indices.length) {
+      let nextLen = this.indices.length;
+      while (nextLen < needI) nextLen *= 2;
+      const next = new Uint16Array(nextLen);
+      next.set(this.indices.subarray(0, this.iCount));
+      this.indices = next;
+    }
+  }
+
+  vertsSubarray(): Float32Array {
+    return this.verts.subarray(0, this.vCount * 8);
+  }
+
+  indicesSubarray(): Uint16Array {
+    return this.indices.subarray(0, this.iCount);
+  }
+}
+
+// 往动态实体缓冲里追加一个旋转后的彩色方盒（标量写入 TypedArray，零 GC 分配）
 function pushBox(
-  verts: number[],
-  indices: number[],
+  mesh: DynMeshBuilder,
   cx: number,
   cy: number,
   cz: number,
@@ -305,100 +350,94 @@ function pushBox(
   r: number,
   g: number,
   b: number,
-  uvBox?: [number, number, number, number], // [u0, v0, u1, v1]
+  u0 = 0.01,
+  v0 = 0.01,
+  u1 = 0.99,
+  v1 = 0.99,
 ): void {
+  mesh.ensure(24, 36);
   const sin = Math.sin(yaw);
   const cos = Math.cos(yaw);
-  const xf = (x: number, y: number, z: number): [number, number, number] => [
-    cx + x * cos + z * sin,
-    cy + y,
-    cz - x * sin + z * cos,
-  ];
-  const u0 = uvBox ? uvBox[0] : 0.01;
-  const v0 = uvBox ? uvBox[1] : 0.01;
-  const u1 = uvBox ? uvBox[2] : 0.99;
-  const v1 = uvBox ? uvBox[3] : 0.99;
+  const verts = mesh.verts;
+  const indices = mesh.indices;
+  let vBase = mesh.vCount;
+  let vOff = vBase * 8;
+  let iOff = mesh.iCount;
 
-  const faces: Array<[Array<[number, number, number]>, number]> = [
-    // +Y
-    [
-      [
-        [lx0, ly1, lz1],
-        [lx1, ly1, lz1],
-        [lx1, ly1, lz0],
-        [lx0, ly1, lz0],
-      ],
-      1.0,
-    ],
-    // -Y
-    [
-      [
-        [lx0, ly0, lz0],
-        [lx1, ly0, lz0],
-        [lx1, ly0, lz1],
-        [lx0, ly0, lz1],
-      ],
-      0.55,
-    ],
-    // +Z
-    [
-      [
-        [lx0, ly0, lz1],
-        [lx1, ly0, lz1],
-        [lx1, ly1, lz1],
-        [lx0, ly1, lz1],
-      ],
-      0.85,
-    ],
-    // -Z (MC 实体正面朝 -Z)
-    [
-      [
-        [lx1, ly0, lz0],
-        [lx0, ly0, lz0],
-        [lx0, ly1, lz0],
-        [lx1, ly1, lz0],
-      ],
-      0.92,
-    ],
-    // +X
-    [
-      [
-        [lx1, ly0, lz1],
-        [lx1, ly0, lz0],
-        [lx1, ly1, lz0],
-        [lx1, ly1, lz1],
-      ],
-      0.72,
-    ],
-    // -X
-    [
-      [
-        [lx0, ly0, lz0],
-        [lx0, ly0, lz1],
-        [lx0, ly1, lz1],
-        [lx0, ly1, lz0],
-      ],
-      0.72,
-    ],
-  ];
-
-  for (const [pts, sh] of faces) {
-    const base = verts.length >> 3;
-    const p0 = xf(pts[0][0], pts[0][1], pts[0][2]);
-    const p1 = xf(pts[1][0], pts[1][1], pts[1][2]);
-    const p2 = xf(pts[2][0], pts[2][1], pts[2][2]);
-    const p3 = xf(pts[3][0], pts[3][1], pts[3][2]);
+  const pushFace = (
+    x0: number, y0: number, z0: number,
+    x1: number, y1: number, z1: number,
+    x2: number, y2: number, z2: number,
+    x3: number, y3: number, z3: number,
+    sh: number,
+  ) => {
     const cr = r * sh;
     const cg = g * sh;
     const cb = b * sh;
-    verts.push(
-      p0[0], p0[1], p0[2], u0, v1, cr, cg, cb,
-      p1[0], p1[1], p1[2], u1, v1, cr, cg, cb,
-      p2[0], p2[1], p2[2], u1, v0, cr, cg, cb,
-      p3[0], p3[1], p3[2], u0, v0, cr, cg, cb,
-    );
-    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
-  }
+
+    verts[vOff] = cx + x0 * cos + z0 * sin;
+    verts[vOff + 1] = cy + y0;
+    verts[vOff + 2] = cz - x0 * sin + z0 * cos;
+    verts[vOff + 3] = u0;
+    verts[vOff + 4] = v1;
+    verts[vOff + 5] = cr;
+    verts[vOff + 6] = cg;
+    verts[vOff + 7] = cb;
+
+    verts[vOff + 8] = cx + x1 * cos + z1 * sin;
+    verts[vOff + 9] = cy + y1;
+    verts[vOff + 10] = cz - x1 * sin + z1 * cos;
+    verts[vOff + 11] = u1;
+    verts[vOff + 12] = v1;
+    verts[vOff + 13] = cr;
+    verts[vOff + 14] = cg;
+    verts[vOff + 15] = cb;
+
+    verts[vOff + 16] = cx + x2 * cos + z2 * sin;
+    verts[vOff + 17] = cy + y2;
+    verts[vOff + 18] = cz - x2 * sin + z2 * cos;
+    verts[vOff + 19] = u1;
+    verts[vOff + 20] = v0;
+    verts[vOff + 21] = cr;
+    verts[vOff + 22] = cg;
+    verts[vOff + 23] = cb;
+
+    verts[vOff + 24] = cx + x3 * cos + z3 * sin;
+    verts[vOff + 25] = cy + y3;
+    verts[vOff + 26] = cz - x3 * sin + z3 * cos;
+    verts[vOff + 27] = u0;
+    verts[vOff + 28] = v0;
+    verts[vOff + 29] = cr;
+    verts[vOff + 30] = cg;
+    verts[vOff + 31] = cb;
+
+    indices[iOff] = vBase;
+    indices[iOff + 1] = vBase + 1;
+    indices[iOff + 2] = vBase + 2;
+    indices[iOff + 3] = vBase;
+    indices[iOff + 4] = vBase + 2;
+    indices[iOff + 5] = vBase + 3;
+
+    vBase += 4;
+    vOff += 32;
+    iOff += 6;
+  };
+
+  // +Y
+  pushFace(lx0, ly1, lz1, lx1, ly1, lz1, lx1, ly1, lz0, lx0, ly1, lz0, 1.0);
+  // -Y
+  pushFace(lx0, ly0, lz0, lx1, ly0, lz0, lx1, ly0, lz1, lx0, ly0, lz1, 0.55);
+  // +Z
+  pushFace(lx0, ly0, lz1, lx1, ly0, lz1, lx1, ly1, lz1, lx0, ly1, lz1, 0.85);
+  // -Z (MC 实体正面朝 -Z)
+  pushFace(lx1, ly0, lz0, lx0, ly0, lz0, lx0, ly1, lz0, lx1, ly1, lz0, 0.92);
+  // +X
+  pushFace(lx1, ly0, lz1, lx1, ly0, lz0, lx1, ly1, lz0, lx1, ly1, lz1, 0.72);
+  // -X
+  pushFace(lx0, ly0, lz0, lx0, ly0, lz1, lx0, ly1, lz1, lx0, ly1, lz0, 0.72);
+
+  mesh.vCount = vBase;
+  mesh.iCount = iOff;
 }
 
 const SKY_RGB: [number, number, number] = [0.58, 0.78, 0.96];
@@ -434,16 +473,23 @@ export class LightWebGLRenderer {
   // 区块 GPU 缓冲
   private sections = new Map<string, GpuSection>();
 
-  // 实体动态缓冲
+  // 实体动态缓冲与零分配构建器
   private dynVbo: WebGLBuffer;
   private dynIbo: WebGLBuffer;
+  private solidMesh = new DynMeshBuilder();
+  private skinMesh = new DynMeshBuilder();
 
   // 实体表
   private entities = new Map<number | "self", ViewerEntity>();
 
-  // 相机状态
-  firstPerson = false;
-  viewDistance = 3;
+  // 相机与显示开关
+  private _firstPerson = false;
+  private _viewDistance = 3;
+  private _showNameplates = true;
+  private labelCssW = 1;
+  private labelCssH = 1;
+  private labelWidthCache = new Map<string, number>();
+  private lastHadLabels = false;
   private selfPos = { x: 0, y: 64, z: 0, yaw: 0, pitch: 0 };
   private followTarget = { x: 0, y: 65.5, z: 0 };
   private hasInitPos = false;
@@ -455,21 +501,24 @@ export class LightWebGLRenderer {
   private orbitYawVel = 0;
   private orbitPitchVel = 0;
 
-  // 矩阵复用
+  // 矩阵与视锥裁剪平面复用（6 面 * [a,b,c,d]）
   private projMat = new Float32Array(16);
   private viewMat = new Float32Array(16);
   private vpMat = new Float32Array(16);
   private invVpMat = new Float32Array(16);
+  private frustum = new Float32Array(24);
   private camPosVec: [number, number, number] = [0, 64, 0];
 
   // 选中态与名牌点击区域（供触屏/鼠标拾取 NPC 与方块）
   private selectedTarget: SelectedTarget = null;
   private nameplateRects: Array<{ id: number; x0: number; y0: number; x1: number; y1: number; dist: number }> = [];
 
-  // 帧循环与自动降质
+  // 帧循环、自动降质与静止降帧（挂机静止 1.5s 后自动降至 ~4fps，任意操作/实体包瞬回 60fps）
   private rafId = 0;
   private destroyed = false;
   private lastTime = 0;
+  private lastActiveAt = performance.now();
+  private lastRenderAt = 0;
   private baseDpr = Math.min(window.devicePixelRatio || 1, 1.5);
   private qualityIdx = 0;
   private frameEma = 16;
@@ -478,6 +527,38 @@ export class LightWebGLRenderer {
   private onCamYaw?: (yaw: number) => void;
   private lastCamYawAt = 0;
   private lastCamYawVal = 999;
+
+  get firstPerson(): boolean {
+    return this._firstPerson;
+  }
+  set firstPerson(v: boolean) {
+    if (this._firstPerson !== v) {
+      this._firstPerson = v;
+      this.markActive();
+    }
+  }
+  get viewDistance(): number {
+    return this._viewDistance;
+  }
+  set viewDistance(v: number) {
+    if (this._viewDistance !== v) {
+      this._viewDistance = v;
+      this.markActive();
+    }
+  }
+  get showNameplates(): boolean {
+    return this._showNameplates;
+  }
+  set showNameplates(v: boolean) {
+    if (this._showNameplates !== v) {
+      this._showNameplates = v;
+      this.markActive();
+    }
+  }
+
+  private markActive(): void {
+    this.lastActiveAt = performance.now();
+  }
 
   constructor(canvas: HTMLCanvasElement, labelCanvas: HTMLCanvasElement | null, onCamYaw?: (yaw: number) => void) {
     this.canvas = canvas;
@@ -558,6 +639,7 @@ export class LightWebGLRenderer {
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         this.atlasTex = tex;
         this.atlasLoaded = true;
+        this.markActive();
       };
       img.onerror = () => {
         if (!this.destroyed && canFallback && fallbackUrl && fallbackUrl !== src) {
@@ -589,6 +671,7 @@ export class LightWebGLRenderer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       this.skinTextures.set(url, tex);
       this.skinLoading.delete(url);
+      this.markActive();
     };
     img.onerror = () => {
       this.skinLoading.delete(url);
@@ -599,6 +682,7 @@ export class LightWebGLRenderer {
 
   setFlatColorMode(v: boolean): void {
     this.flatColorMode = v;
+    this.markActive();
   }
 
   resize(): void {
@@ -613,10 +697,18 @@ export class LightWebGLRenderer {
       this.canvas.height = h;
       this.gl.viewport(0, 0, w, h);
     }
-    if (this.labelCanvas && (this.labelCanvas.width !== cssW || this.labelCanvas.height !== cssH)) {
-      this.labelCanvas.width = cssW;
-      this.labelCanvas.height = cssH;
+    this.labelCssW = cssW;
+    this.labelCssH = cssH;
+    if (this.labelCanvas) {
+      const labelDpr = Math.min(window.devicePixelRatio || 1, 2);
+      const lw = Math.max(1, Math.floor(cssW * labelDpr));
+      const lh = Math.max(1, Math.floor(cssH * labelDpr));
+      if (this.labelCanvas.width !== lw || this.labelCanvas.height !== lh) {
+        this.labelCanvas.width = lw;
+        this.labelCanvas.height = lh;
+      }
     }
+    this.markActive();
   }
 
   // ===== 轨道相机控制接口 =====
@@ -626,10 +718,12 @@ export class LightWebGLRenderer {
     this.orbitPitchVel = dy * 0.006;
     this.orbitYaw += this.orbitYawVel;
     this.orbitPitch = Math.max(-1.35, Math.min(1.42, this.orbitPitch + this.orbitPitchVel));
+    this.markActive();
   }
 
   zoomBy(delta: number): void {
     this.orbitDist = Math.max(2.0, Math.min(48.0, this.orbitDist * Math.exp(delta * 0.0015)));
+    this.markActive();
   }
 
   resetOrbit(): void {
@@ -638,6 +732,7 @@ export class LightWebGLRenderer {
     this.orbitDist = 5.5;
     this.orbitYawVel = 0;
     this.orbitPitchVel = 0;
+    this.markActive();
   }
 
   // ===== 区块网格上传 =====
@@ -651,6 +746,14 @@ export class LightWebGLRenderer {
     if (this.destroyed) return;
     this.removeSection(key);
     const gl = this.gl;
+    const parts = key.split(",");
+    const cx = Number(parts[0]);
+    const sy = Number(parts[1]);
+    const cz = Number(parts[2]);
+    const hasBounds = Number.isFinite(cx) && Number.isFinite(sy) && Number.isFinite(cz);
+    const minX = hasBounds ? cx * 16 : -1e6;
+    const minY = hasBounds ? sy : -1e6;
+    const minZ = hasBounds ? cz * 16 : -1e6;
     const rec: GpuSection = {
       oVbo: null,
       oIbo: null,
@@ -658,6 +761,12 @@ export class LightWebGLRenderer {
       tVbo: null,
       tIbo: null,
       tCount: transIndices.length,
+      minX,
+      minY,
+      minZ,
+      maxX: hasBounds ? minX + 16 : 1e6,
+      maxY: hasBounds ? minY + 16 : 1e6,
+      maxZ: hasBounds ? minZ + 16 : 1e6,
     };
     if (opaqueIndices.length > 0) {
       rec.oVbo = gl.createBuffer();
@@ -676,6 +785,7 @@ export class LightWebGLRenderer {
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, transIndices, gl.STATIC_DRAW);
     }
     this.sections.set(key, rec);
+    this.markActive();
   }
 
   removeSection(key: string): void {
@@ -687,6 +797,7 @@ export class LightWebGLRenderer {
     if (old.tVbo) gl.deleteBuffer(old.tVbo);
     if (old.tIbo) gl.deleteBuffer(old.tIbo);
     this.sections.delete(key);
+    this.markActive();
   }
 
   getLoadedSectionKeys(): string[] {
@@ -698,10 +809,12 @@ export class LightWebGLRenderer {
     this.entities.clear();
     this.nameplateRects = [];
     this.hasInitPos = false;
+    this.markActive();
   }
 
   setSelectedTarget(target: SelectedTarget): void {
     this.selectedTarget = target;
+    this.markActive();
   }
 
   private rayFromNdc(ndcX: number, ndcY: number): Ray3 | null {
@@ -863,6 +976,7 @@ export class LightWebGLRenderer {
       if (username) selfEnt.name = username;
       if (skinUrl) selfEnt.skinUrl = skinUrl;
     }
+    this.markActive();
   }
 
   upsertEntity(
@@ -883,8 +997,17 @@ export class LightWebGLRenderer {
       existing.ty = y;
       existing.tz = z;
       existing.tyaw = yaw;
-      if (name) existing.name = name;
-      if (skinUrl) existing.skinUrl = skinUrl;
+      existing.w = w;
+      existing.h = h;
+      if (existing.kind !== kind) {
+        existing.kind = kind;
+        existing.name = name;
+        existing.skinUrl = skinUrl;
+      } else {
+        if (name) existing.name = name;
+        if (skinUrl) existing.skinUrl = skinUrl;
+      }
+      this.markActive();
       return;
     }
     this.entities.set(id, {
@@ -904,6 +1027,7 @@ export class LightWebGLRenderer {
       skinUrl,
       walkPhase: 0,
     });
+    this.markActive();
   }
 
   moveEntity(id: number, x: number, y: number, z: number, yaw: number): void {
@@ -913,10 +1037,13 @@ export class LightWebGLRenderer {
     e.ty = y;
     e.tz = z;
     e.tyaw = yaw;
+    this.markActive();
   }
 
   removeEntity(id: number): void {
-    this.entities.delete(id);
+    if (this.entities.delete(id)) {
+      this.markActive();
+    }
   }
 
   // ===== 主渲染循环 =====
@@ -929,12 +1056,20 @@ export class LightWebGLRenderer {
       return;
     }
 
+    // 静止降帧：场景完全静止 1.5s 后主动降频至 ~4fps 省 GPU/电量；有交互或实体移动立即回 60fps
+    const isIdle = now - this.lastActiveAt >= 1500;
+    if (isIdle && now - this.lastRenderAt < 250) {
+      this.lastTime = now;
+      return;
+    }
+    this.lastRenderAt = now;
+
     const frameMs = now - this.lastTime;
     const dt = Math.min(Math.max(frameMs / 1000, 0.001), 0.2);
     this.lastTime = now;
 
-    // 自动降质保护
-    if (frameMs < 500) this.frameEma = this.frameEma * 0.94 + frameMs * 0.06;
+    // 自动降质保护（仅在活跃帧统计帧耗时，避免空闲节流误触发降分辨率）
+    if (!isIdle && frameMs < 500) this.frameEma = this.frameEma * 0.94 + frameMs * 0.06;
     if (now - this.lastAdjustAt > 3000) {
       if (this.frameEma > 32 && this.qualityIdx < QUALITY_STEPS.length - 1) {
         this.qualityIdx++;
@@ -954,15 +1089,20 @@ export class LightWebGLRenderer {
 
   private stepSimulation(dt: number, now: number): void {
     const smooth = 1 - Math.exp(-dt * 12);
+    let moved = false;
 
     // 第三人称阻尼惯性
     if (!this.firstPerson) {
       const damp = Math.exp(-dt * 10);
       this.orbitYawVel *= damp;
       this.orbitPitchVel *= damp;
-      if (Math.abs(this.orbitYawVel) > 1e-4) this.orbitYaw += this.orbitYawVel * dt * 25;
+      if (Math.abs(this.orbitYawVel) > 1e-4) {
+        this.orbitYaw += this.orbitYawVel * dt * 25;
+        moved = true;
+      }
       if (Math.abs(this.orbitPitchVel) > 1e-4) {
         this.orbitPitch = Math.max(-1.35, Math.min(1.42, this.orbitPitch + this.orbitPitchVel * dt * 25));
+        moved = true;
       }
     }
 
@@ -972,6 +1112,7 @@ export class LightWebGLRenderer {
       const dy = e.ty - e.y;
       const dz = e.tz - e.z;
       const dist = Math.hypot(dx, dy, dz);
+      if (dist > 0.002) moved = true;
       if (dist > 12) {
         // 传送瞬移不插值
         e.x = e.tx;
@@ -985,13 +1126,16 @@ export class LightWebGLRenderer {
       const horiz = Math.hypot(dx, dz);
       if (horiz > 0.015) {
         e.walkPhase += dt * 10;
+        moved = true;
       } else {
+        if (e.walkPhase > 0.01) moved = true;
         e.walkPhase *= Math.exp(-dt * 8);
       }
       // 角度最短路径插值
       let da = (e.tyaw - e.yaw) % (Math.PI * 2);
       if (da > Math.PI) da -= Math.PI * 2;
       if (da < -Math.PI) da += Math.PI * 2;
+      if (Math.abs(da) > 0.002) moved = true;
       e.yaw += da * smooth;
     }
 
@@ -1001,9 +1145,15 @@ export class LightWebGLRenderer {
     const targetY = (selfEnt ? selfEnt.y : this.selfPos.y) + 1.5;
     const targetZ = selfEnt ? selfEnt.z : this.selfPos.z;
     const followAlpha = 1 - Math.exp(-dt * 9);
-    this.followTarget.x += (targetX - this.followTarget.x) * followAlpha;
-    this.followTarget.y += (targetY - this.followTarget.y) * followAlpha;
-    this.followTarget.z += (targetZ - this.followTarget.z) * followAlpha;
+    const fx = targetX - this.followTarget.x;
+    const fy = targetY - this.followTarget.y;
+    const fz = targetZ - this.followTarget.z;
+    if (Math.abs(fx) > 0.002 || Math.abs(fy) > 0.002 || Math.abs(fz) > 0.002) moved = true;
+    this.followTarget.x += fx * followAlpha;
+    this.followTarget.y += fy * followAlpha;
+    this.followTarget.z += fz * followAlpha;
+
+    if (moved) this.markActive();
 
     // 节流上报第三人称相机水平朝向（供桌面端 WASD 相对镜头操控）
     if (this.onCamYaw && !this.firstPerson) {
@@ -1019,6 +1169,66 @@ export class LightWebGLRenderer {
         this.onCamYaw(mcYaw);
       }
     }
+  }
+
+  private extractFrustumPlanes(): void {
+    const m = this.vpMat;
+    const f = this.frustum;
+    // Left: row3 + row0
+    f[0] = m[3] + m[0];
+    f[1] = m[7] + m[4];
+    f[2] = m[11] + m[8];
+    f[3] = m[15] + m[12];
+    // Right: row3 - row0
+    f[4] = m[3] - m[0];
+    f[5] = m[7] - m[4];
+    f[6] = m[11] - m[8];
+    f[7] = m[15] - m[12];
+    // Bottom: row3 + row1
+    f[8] = m[3] + m[1];
+    f[9] = m[7] + m[5];
+    f[10] = m[11] + m[9];
+    f[11] = m[15] + m[13];
+    // Top: row3 - row1
+    f[12] = m[3] - m[1];
+    f[13] = m[7] - m[5];
+    f[14] = m[11] - m[9];
+    f[15] = m[15] - m[13];
+    // Near: row3 + row2
+    f[16] = m[3] + m[2];
+    f[17] = m[7] + m[6];
+    f[18] = m[11] + m[10];
+    f[19] = m[15] + m[14];
+    // Far: row3 - row2
+    f[20] = m[3] - m[2];
+    f[21] = m[7] - m[6];
+    f[22] = m[11] - m[10];
+    f[23] = m[15] - m[14];
+  }
+
+  private isSectionVisible(
+    sec: GpuSection,
+    camX: number,
+    camY: number,
+    camZ: number,
+    maxRangeSq: number,
+  ): boolean {
+    const dx = (sec.minX + sec.maxX) * 0.5 - camX;
+    const dy = (sec.minY + sec.maxY) * 0.5 - camY;
+    const dz = (sec.minZ + sec.maxZ) * 0.5 - camZ;
+    if (dx * dx + dy * dy + dz * dz > maxRangeSq) return false;
+
+    const f = this.frustum;
+    for (let i = 0; i < 24; i += 4) {
+      const a = f[i];
+      const b = f[i + 1];
+      const c = f[i + 2];
+      const px = a >= 0 ? sec.maxX : sec.minX;
+      const py = b >= 0 ? sec.maxY : sec.minY;
+      const pz = c >= 0 ? sec.maxZ : sec.minZ;
+      if (a * px + b * py + c * pz + f[i + 3] < 0) return false;
+    }
+    return true;
   }
 
   private render(): void {
@@ -1068,6 +1278,7 @@ export class LightWebGLRenderer {
     mat4Perspective(this.projMat, (72 * Math.PI) / 180, w / h, 0.1, far);
     mat4LookAt(this.viewMat, camX, camY, camZ, lookX, lookY, lookZ);
     mat4Multiply(this.vpMat, this.projMat, this.viewMat);
+    this.extractFrustumPlanes();
 
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     // biome-ignore lint/correctness/useHookAtTopLevel: WebGL API gl.useProgram，非 React Hook
@@ -1076,6 +1287,7 @@ export class LightWebGLRenderer {
     gl.uniform3f(this.uCamPos, camX, camY, camZ);
     gl.uniform3f(this.uFogColor, SKY_RGB[0], SKY_RGB[1], SKY_RGB[2]);
     const fogEnd = Math.max(24, this.viewDistance * 16 + 4);
+    const maxRangeSq = (fogEnd * 1.05 + 15) ** 2;
     gl.uniform2f(this.uFogRange, fogEnd * 0.62, fogEnd * 1.05);
     gl.uniform1i(this.uTex, 0);
 
@@ -1092,7 +1304,7 @@ export class LightWebGLRenderer {
       gl.vertexAttribPointer(this.aCol, 3, gl.FLOAT, false, 32, 20);
     };
 
-    // 1. 不透明 + 镂空方块 Pass
+    // 1. 不透明 + 镂空方块 Pass（带视锥与雾距裁剪）
     gl.disable(gl.BLEND);
     gl.depthMask(true);
     gl.uniform1f(this.uAlphaTest, 0.25);
@@ -1100,6 +1312,7 @@ export class LightWebGLRenderer {
 
     for (const sec of this.sections.values()) {
       if (sec.oCount <= 0 || !sec.oVbo || !sec.oIbo) continue;
+      if (!this.isSectionVisible(sec, camX, camY, camZ, maxRangeSq)) continue;
       gl.bindBuffer(gl.ARRAY_BUFFER, sec.oVbo);
       bindAttribs();
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sec.oIbo);
@@ -1112,7 +1325,7 @@ export class LightWebGLRenderer {
     // 2.5 选中目标 3D 线框高亮（NPC / 实体 / 方块）
     this.renderSelectionBox(bindAttribs);
 
-    // 3. 半透明方块 Pass（水、玻璃、冰）
+    // 3. 半透明方块 Pass（水、玻璃、冰，同样走视锥与雾距裁剪）
     gl.bindTexture(gl.TEXTURE_2D, blockTex);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -1122,6 +1335,7 @@ export class LightWebGLRenderer {
 
     for (const sec of this.sections.values()) {
       if (sec.tCount <= 0 || !sec.tVbo || !sec.tIbo) continue;
+      if (!this.isSectionVisible(sec, camX, camY, camZ, maxRangeSq)) continue;
       gl.bindBuffer(gl.ARRAY_BUFFER, sec.tVbo);
       bindAttribs();
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sec.tIbo);
@@ -1136,9 +1350,9 @@ export class LightWebGLRenderer {
 
   private renderEntities(bindAttribs: () => void): void {
     const gl = this.gl;
-    const solidVerts: number[] = [];
-    const solidIdx: number[] = [];
-    const skinnedDraws: Array<{ tex: WebGLTexture; verts: number[]; idx: number[] }> = [];
+    const solidMesh = this.solidMesh;
+    const skinMesh = this.skinMesh;
+    solidMesh.reset();
 
     for (const e of this.entities.values()) {
       // 第一人称下不画自己，避免挡镜头
@@ -1149,40 +1363,46 @@ export class LightWebGLRenderer {
         const swing = Math.sin(e.walkPhase) * 0.14;
         const skinTex = e.skinUrl ? this.ensureSkin(e.skinUrl) : null;
         if (skinTex) {
-          const sv: number[] = [];
-          const si: number[] = [];
+          skinMesh.reset();
           // 头 (8x8 at 8,8 / 64)
-          pushBox(sv, si, e.x, e.y, e.z, e.yaw, -0.24, 1.32, -0.24, 0.24, 1.8, 0.24, 1, 1, 1, [0.125, 0.125, 0.25, 0.25]);
+          pushBox(skinMesh, e.x, e.y, e.z, e.yaw, -0.24, 1.32, -0.24, 0.24, 1.8, 0.24, 1, 1, 1, 0.125, 0.125, 0.25, 0.25);
           // 身体 (20,20..28,32)
-          pushBox(sv, si, e.x, e.y, e.z, e.yaw, -0.24, 0.68, -0.12, 0.24, 1.32, 0.12, 1, 1, 1, [0.3125, 0.3125, 0.4375, 0.5]);
+          pushBox(skinMesh, e.x, e.y, e.z, e.yaw, -0.24, 0.68, -0.12, 0.24, 1.32, 0.12, 1, 1, 1, 0.3125, 0.3125, 0.4375, 0.5);
           // 左/右臂 (44,20..48,32)
-          pushBox(sv, si, e.x, e.y, e.z, e.yaw, -0.42, 0.7, -0.11 + swing, -0.24, 1.32, 0.11 + swing, 1, 1, 1, [0.6875, 0.3125, 0.75, 0.5]);
-          pushBox(sv, si, e.x, e.y, e.z, e.yaw, 0.24, 0.7, -0.11 - swing, 0.42, 1.32, 0.11 - swing, 1, 1, 1, [0.6875, 0.3125, 0.75, 0.5]);
+          pushBox(skinMesh, e.x, e.y, e.z, e.yaw, -0.42, 0.7, -0.11 + swing, -0.24, 1.32, 0.11 + swing, 1, 1, 1, 0.6875, 0.3125, 0.75, 0.5);
+          pushBox(skinMesh, e.x, e.y, e.z, e.yaw, 0.24, 0.7, -0.11 - swing, 0.42, 1.32, 0.11 - swing, 1, 1, 1, 0.6875, 0.3125, 0.75, 0.5);
           // 左/右腿 (4,20..8,32)
-          pushBox(sv, si, e.x, e.y, e.z, e.yaw, -0.22, 0.0, -0.11 - swing, -0.02, 0.68, 0.11 - swing, 1, 1, 1, [0.0625, 0.3125, 0.125, 0.5]);
-          pushBox(sv, si, e.x, e.y, e.z, e.yaw, 0.02, 0.0, -0.11 + swing, 0.22, 0.68, 0.11 + swing, 1, 1, 1, [0.0625, 0.3125, 0.125, 0.5]);
-          skinnedDraws.push({ tex: skinTex, verts: sv, idx: si });
+          pushBox(skinMesh, e.x, e.y, e.z, e.yaw, -0.22, 0.0, -0.11 - swing, -0.02, 0.68, 0.11 - swing, 1, 1, 1, 0.0625, 0.3125, 0.125, 0.5);
+          pushBox(skinMesh, e.x, e.y, e.z, e.yaw, 0.02, 0.0, -0.11 + swing, 0.22, 0.68, 0.11 + swing, 1, 1, 1, 0.0625, 0.3125, 0.125, 0.5);
+
+          gl.bindTexture(gl.TEXTURE_2D, skinTex);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.dynVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, skinMesh.vertsSubarray(), gl.DYNAMIC_DRAW);
+          bindAttribs();
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.dynIbo);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, skinMesh.indicesSubarray(), gl.DYNAMIC_DRAW);
+          gl.drawElements(gl.TRIANGLES, skinMesh.iCount, gl.UNSIGNED_SHORT, 0);
         } else {
           // WebGL1 Uint16 索引安全上限：主城实体爆棚时不越界崩溃
-          if ((solidVerts.length >> 3) + 144 >= 65000) continue;
+          if (solidMesh.vCount + 144 >= 65000) continue;
           // 默认经典 Steve 配色（头肉色 + 蓝绿衣 + 靛蓝裤）
           const isSelf = e.id === "self";
           const shirtR = isSelf ? 0.16 : 0.22;
           const shirtG = isSelf ? 0.68 : 0.55;
           const shirtB = isSelf ? 0.74 : 0.85;
-          pushBox(solidVerts, solidIdx, e.x, e.y, e.z, e.yaw, -0.24, 1.32, -0.24, 0.24, 1.8, 0.24, 0.84, 0.67, 0.54);
-          pushBox(solidVerts, solidIdx, e.x, e.y, e.z, e.yaw, -0.24, 0.68, -0.12, 0.24, 1.32, 0.12, shirtR, shirtG, shirtB);
-          pushBox(solidVerts, solidIdx, e.x, e.y, e.z, e.yaw, -0.42, 0.7, -0.11 + swing, -0.24, 1.32, 0.11 + swing, shirtR * 0.9, shirtG * 0.9, shirtB * 0.9);
-          pushBox(solidVerts, solidIdx, e.x, e.y, e.z, e.yaw, 0.24, 0.7, -0.11 - swing, 0.42, 1.32, 0.11 - swing, shirtR * 0.9, shirtG * 0.9, shirtB * 0.9);
-          pushBox(solidVerts, solidIdx, e.x, e.y, e.z, e.yaw, -0.22, 0.0, -0.11 - swing, -0.02, 0.68, 0.11 - swing, 0.24, 0.27, 0.56);
-          pushBox(solidVerts, solidIdx, e.x, e.y, e.z, e.yaw, 0.02, 0.0, -0.11 + swing, 0.22, 0.68, 0.11 + swing, 0.24, 0.27, 0.56);
+          pushBox(solidMesh, e.x, e.y, e.z, e.yaw, -0.24, 1.32, -0.24, 0.24, 1.8, 0.24, 0.84, 0.67, 0.54);
+          pushBox(solidMesh, e.x, e.y, e.z, e.yaw, -0.24, 0.68, -0.12, 0.24, 1.32, 0.12, shirtR, shirtG, shirtB);
+          pushBox(solidMesh, e.x, e.y, e.z, e.yaw, -0.42, 0.7, -0.11 + swing, -0.24, 1.32, 0.11 + swing, shirtR * 0.9, shirtG * 0.9, shirtB * 0.9);
+          pushBox(solidMesh, e.x, e.y, e.z, e.yaw, 0.24, 0.7, -0.11 - swing, 0.42, 1.32, 0.11 - swing, shirtR * 0.9, shirtG * 0.9, shirtB * 0.9);
+          pushBox(solidMesh, e.x, e.y, e.z, e.yaw, -0.22, 0.0, -0.11 - swing, -0.02, 0.68, 0.11 - swing, 0.24, 0.27, 0.56);
+          pushBox(solidMesh, e.x, e.y, e.z, e.yaw, 0.02, 0.0, -0.11 + swing, 0.22, 0.68, 0.11 + swing, 0.24, 0.27, 0.56);
         }
       } else if (e.kind === 3) {
-        if ((solidVerts.length >> 3) + 144 >= 65000) continue;
+        if (solidMesh.vCount + 144 >= 65000) continue;
         // 掉落物：金色小立方体
-        pushBox(solidVerts, solidIdx, e.x, e.y + 0.12, e.z, e.yaw, -0.14, 0, -0.14, 0.14, 0.28, 0.14, 0.98, 0.84, 0.28);
+        pushBox(solidMesh, e.x, e.y + 0.12, e.z, e.yaw, -0.14, 0, -0.14, 0.14, 0.28, 0.14, 0.98, 0.84, 0.28);
       } else {
-        if ((solidVerts.length >> 3) + 144 >= 65000) continue;
+        if (solidMesh.vCount + 144 >= 65000) continue;
         // 生物 / 其他实体按类别着色
         const hw = Math.max(0.2, Math.min(1.5, e.w * 0.5));
         const hh = Math.max(0.3, Math.min(3.5, e.h));
@@ -1200,28 +1420,18 @@ export class LightWebGLRenderer {
           g = 0.82;
           b = 0.74;
         }
-        pushBox(solidVerts, solidIdx, e.x, e.y, e.z, e.yaw, -hw, 0, -hw, hw, hh, hw, r, g, b);
+        pushBox(solidMesh, e.x, e.y, e.z, e.yaw, -hw, 0, -hw, hw, hh, hw, r, g, b);
       }
     }
 
-    if (solidIdx.length > 0) {
+    if (solidMesh.iCount > 0) {
       gl.bindTexture(gl.TEXTURE_2D, this.whiteTex);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.dynVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(solidVerts), gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, solidMesh.vertsSubarray(), gl.DYNAMIC_DRAW);
       bindAttribs();
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.dynIbo);
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(solidIdx), gl.DYNAMIC_DRAW);
-      gl.drawElements(gl.TRIANGLES, solidIdx.length, gl.UNSIGNED_SHORT, 0);
-    }
-
-    for (const d of skinnedDraws) {
-      gl.bindTexture(gl.TEXTURE_2D, d.tex);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.dynVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(d.verts), gl.DYNAMIC_DRAW);
-      bindAttribs();
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.dynIbo);
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(d.idx), gl.DYNAMIC_DRAW);
-      gl.drawElements(gl.TRIANGLES, d.idx.length, gl.UNSIGNED_SHORT, 0);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, solidMesh.indicesSubarray(), gl.DYNAMIC_DRAW);
+      gl.drawElements(gl.TRIANGLES, solidMesh.iCount, gl.UNSIGNED_SHORT, 0);
     }
   }
 
@@ -1294,14 +1504,33 @@ export class LightWebGLRenderer {
     const lc = this.labelCanvas;
     this.nameplateRects = [];
     if (!ctx || !lc) return;
-    ctx.clearRect(0, 0, lc.width, lc.height);
-    ctx.font = "600 11px system-ui, -apple-system, sans-serif";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
+    if (
+      lc.clientWidth > 0 &&
+      lc.clientHeight > 0 &&
+      (Math.floor(lc.clientWidth) !== this.labelCssW || Math.floor(lc.clientHeight) !== this.labelCssH)
+    ) {
+      this.resize();
+    }
+    const cssW = this.labelCssW;
+    const cssH = this.labelCssH;
+    const labelDpr = cssW > 0 ? lc.width / cssW : 1;
 
     const m = this.vpMat;
+    const items: Array<{
+      id: number | "self";
+      kind: number;
+      text: string;
+      sx: number;
+      sy: number;
+      cw: number;
+      isSelected: boolean;
+    }> = [];
+
     for (const e of this.entities.values()) {
       if (!e.name || (e.id === "self" && this.firstPerson)) continue;
+      const isSelected = this.selectedTarget?.type === "entity" && e.id === this.selectedTarget.id;
+      if (!this.showNameplates && !isSelected) continue;
+
       const wx = e.x;
       const wy = e.y + e.h + 0.42;
       const wz = e.z;
@@ -1311,36 +1540,75 @@ export class LightWebGLRenderer {
       const cy = (m[1] * wx + m[5] * wy + m[9] * wz + m[13]) / cw;
       if (cx < -1.1 || cx > 1.1 || cy < -1.1 || cy > 1.1) continue;
 
-      const sx = (cx * 0.5 + 0.5) * lc.width;
-      const sy = (1 - (cy * 0.5 + 0.5)) * lc.height;
-      const tw = ctx.measureText(e.name).width;
+      const sx = (cx * 0.5 + 0.5) * cssW;
+      const sy = (1 - (cy * 0.5 + 0.5)) * cssH;
+      const text = isSelected ? `${e.name} · ${this.entityDistFromSelf(e)}m` : e.name;
+      items.push({ id: e.id, kind: e.kind, text, sx, sy, cw, isSelected });
+    }
+
+    ctx.setTransform(labelDpr, 0, 0, labelDpr, 0, 0);
+    if (items.length === 0) {
+      if (this.lastHadLabels) {
+        ctx.clearRect(0, 0, cssW, cssH);
+        this.lastHadLabels = false;
+      }
+      return;
+    }
+    this.lastHadLabels = true;
+    ctx.clearRect(0, 0, cssW, cssH);
+    ctx.font = "600 11px system-ui, -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    // 由远到近绘制：近处名牌与选中目标自动压在远处之上
+    items.sort((a, b) => b.cw - a.cw);
+
+    for (const item of items) {
+      let tw = this.labelWidthCache.get(item.text);
+      if (tw === undefined) {
+        tw = ctx.measureText(item.text).width;
+        if (this.labelWidthCache.size >= 256) {
+          const oldest = this.labelWidthCache.keys().next().value;
+          if (oldest !== undefined) this.labelWidthCache.delete(oldest);
+        }
+        this.labelWidthCache.set(item.text, tw);
+      }
       const bw = tw + 12;
       const bh = 20;
-      const x0 = sx - bw / 2;
-      const y0 = sy - bh / 2;
-      const isSelected = this.selectedTarget?.type === "entity" && e.id === this.selectedTarget.id;
+      const x0 = item.sx - bw / 2;
+      const y0 = item.sy - bh / 2;
 
-      if (typeof e.id === "number") {
+      if (typeof item.id === "number") {
         this.nameplateRects.push({
-          id: e.id,
+          id: item.id,
           x0: x0 - 4,
           y0: y0 - 4,
           x1: x0 + bw + 4,
           y1: y0 + bh + 4,
-          dist: cw,
+          dist: item.cw,
         });
       }
 
-      ctx.fillStyle = isSelected ? "rgba(6, 78, 59, 0.85)" : "rgba(0, 0, 0, 0.58)";
+      const alpha = item.isSelected ? 1 : Math.max(0.76, Math.min(1, 1.12 - item.cw / 95));
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = item.isSelected ? "rgba(6, 78, 59, 0.88)" : "rgba(0, 0, 0, 0.62)";
       ctx.fillRect(x0, y0, bw, bh);
-      if (isSelected) {
+      if (item.isSelected) {
         ctx.strokeStyle = "#34d399";
         ctx.lineWidth = 1.5;
         ctx.strokeRect(x0, y0, bw, bh);
       }
-      ctx.fillStyle = isSelected || e.id === "self" ? "#6ee7b7" : "#ffffff";
-      ctx.fillText(e.name, sx, sy);
+      ctx.fillStyle =
+        item.isSelected || item.id === "self"
+          ? "#6ee7b7"
+          : item.kind === 1
+            ? "#fca5a5"
+            : item.kind === 2
+              ? "#fde68a"
+              : "#ffffff";
+      ctx.fillText(item.text, item.sx, item.sy);
     }
+    ctx.globalAlpha = 1;
   }
 
   dispose(): void {

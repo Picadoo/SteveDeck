@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -69,6 +71,11 @@ class EngineService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var systemWakeReceiver: BroadcastReceiver? = null
+    @Volatile
+    private var networkWasLost = false
+    @Volatile
+    private var lastValidated = true
     @Volatile
     private var serviceStartedAtMs = 0L
     @Volatile
@@ -90,6 +97,8 @@ class EngineService : Service() {
             stopping = true
             AppConfig.writeState(this, "stopped", "引擎已停止")
             cancelRespawnAlarm()
+            KeepAliveReceiver.cancelWatchdog(this)
+            unregisterWakeMonitor()
             unregisterNetworkMonitor()
             releaseLocks()
             stopForegroundCompat()
@@ -140,13 +149,17 @@ class EngineService : Service() {
         if (firstStart) {
             serviceStartedAtMs = SystemClock.elapsedRealtime()
             cancelRespawnAlarm()
+            KeepAliveReceiver.scheduleWatchdog(this)
             acquireLocks()
             registerNetworkMonitor()
+            registerWakeMonitor()
             // Android ART 默认子线程栈仅 ~1MB，V8 + Mineflayer 深度模块加载/协议解析易栈溢出，显式给 4MB 栈
             Thread(null, { runEngineLoop() }, "stevedeck-node-main", 4L * 1024L * 1024L).start()
         } else {
+            KeepAliveReceiver.scheduleWatchdog(this)
             ensureLocksHeld()
             registerNetworkMonitor()
+            registerWakeMonitor()
         }
         return START_STICKY
     }
@@ -155,6 +168,7 @@ class EngineService : Service() {
         super.onTaskRemoved(rootIntent)
         if (!stopping && AppConfig.load(this).mode == AppConfig.MODE_LOCAL) {
             AppConfig.appendLog(this, TAG, "界面已从最近任务划掉，独立 :engine 进程继续后台挂机")
+            KeepAliveReceiver.scheduleWatchdog(this)
             ensureLocksHeld()
             val state = AppConfig.readState(this)
             updateNotification(state.message.ifBlank { "挂机引擎后台运行中" })
@@ -162,6 +176,7 @@ class EngineService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterWakeMonitor()
         unregisterNetworkMonitor()
         releaseLocks()
         super.onDestroy()
@@ -319,6 +334,8 @@ class EngineService : Service() {
             AppConfig.writeState(this, "error", msg)
             updateNotification("引擎多次崩溃，已停止")
             cancelRespawnAlarm()
+            KeepAliveReceiver.cancelWatchdog(this)
+            unregisterWakeMonitor()
             unregisterNetworkMonitor()
             releaseLocks()
             stopForegroundCompat()
@@ -400,6 +417,7 @@ class EngineService : Service() {
         // 连续稳定满 3 分钟再清零崩溃预算，避免进服后秒 OOM 绕过熔断；连续 3 分钟无响应触发自愈重建）
         var consecutiveFails = 0
         var healthyConsecutiveChecks = 0
+        var allOfflineChecks = 0
         while (!stopping && started.get()) {
             try {
                 Thread.sleep(60_000L)
@@ -414,6 +432,14 @@ class EngineService : Service() {
                 healthyConsecutiveChecks++
                 if (healthyConsecutiveChecks == 3) {
                     AppConfig.resetEngineCrashBudget(this)
+                }
+                if (snap.total > 0 && snap.online == 0) {
+                    allOfflineChecks++
+                    if (allOfflineChecks >= 2 && allOfflineChecks % 2 == 0) {
+                        onSystemNetworkChanged("后台巡检发现全员离线，触发重连恢复")
+                    }
+                } else {
+                    allOfflineChecks = 0
                 }
                 val label = buildStatusLabel(cfg, snap)
                 if (label != lastNotifLabel) {
@@ -439,7 +465,26 @@ class EngineService : Service() {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    networkWasLost = false
                     onSystemNetworkChanged("系统网络已切换/恢复")
+                }
+
+                override fun onLost(network: Network) {
+                    networkWasLost = true
+                    lastValidated = false
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    val validated = hasInternet && (
+                        Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        )
+                    if (validated && (networkWasLost || !lastValidated)) {
+                        networkWasLost = false
+                        onSystemNetworkChanged("网络连接恢复可用")
+                    }
+                    lastValidated = validated
                 }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -454,6 +499,55 @@ class EngineService : Service() {
             networkCallback = cb
         } catch (t: Throwable) {
             Log.w(TAG, "registerNetworkMonitor skipped: ${t.message}")
+        }
+    }
+
+    private fun registerWakeMonitor() {
+        if (systemWakeReceiver != null) return
+        try {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    val act = intent?.action ?: return
+                    if (stopping || !started.get()) return
+                    if (act == Intent.ACTION_SCREEN_ON) {
+                        ensureLocksHeld()
+                        onSystemNetworkChanged("屏幕点亮巡检")
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                        act == PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED
+                    ) {
+                        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                        if (pm?.isDeviceIdleMode != true) {
+                            ensureLocksHeld()
+                            onSystemNetworkChanged("退出系统休眠恢复")
+                        }
+                    }
+                }
+            }
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+            systemWakeReceiver = receiver
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerWakeMonitor skipped: ${t.message}")
+        }
+    }
+
+    private fun unregisterWakeMonitor() {
+        val receiver = systemWakeReceiver
+        systemWakeReceiver = null
+        if (receiver != null) {
+            try {
+                unregisterReceiver(receiver)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -626,12 +720,9 @@ class EngineService : Service() {
             try {
                 if (wifiLock == null || wifiLock?.isHeld != true) {
                     val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                    } else {
-                        @Suppress("DEPRECATION")
-                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                    }
+                    // 后台/息屏保活必须用 HIGH_PERF：Android 10+ 的 LOW_LATENCY 在熄屏或退后台时会被系统自动停用
+                    @Suppress("DEPRECATION")
+                    val mode = WifiManager.WIFI_MODE_FULL_HIGH_PERF
                     wifiLock = wm.createWifiLock(mode, "SteveDeck::EngineWifiLock").apply {
                         setReferenceCounted(false)
                         acquire()
@@ -696,14 +787,18 @@ class EngineService : Service() {
             Notification.Builder(this)
         }
 
-        return builder
+        builder
             .setContentTitle("SteveDeck 挂机引擎")
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_stat_stevedeck)
+            .setCategory(Notification.CATEGORY_SERVICE)
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(Notification.Action.Builder(null, "停止引擎", stopIntent).build())
-            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        return builder.build()
     }
 
     private fun updateNotification(text: String) {

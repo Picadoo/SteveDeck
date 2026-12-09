@@ -239,6 +239,8 @@ const MAX_VERTS_PER_PASS = 64000;
 
 export class VoxelWorldStore {
   private chunks = new Map<string, Map<number, Uint16Array>>();
+  // 18x18x18 带边界填充区（中心 16x16x16 + 6 面/12 棱/8 角 1 格邻域），避免构建网格时上万次字符串拼接与 Map 查找
+  private padBuf = new Uint16Array(18 * 18 * 18);
   palette: PaletteEntry[] = [];
 
   clear(): void {
@@ -369,6 +371,59 @@ export class VoxelWorldStore {
     if (!sec) return null;
 
     const pal = this.palette;
+    const pad = this.padBuf;
+    pad.fill(0);
+
+    // 1. 中心 16x16x16（批量行拷贝）
+    for (let dy = 0; dy < 16; dy++) {
+      const syOff = dy << 8;
+      const pyOff = (dy + 1) * 324;
+      for (let dz = 0; dz < 16; dz++) {
+        const sRow = syOff | (dz << 4);
+        const pRow = pyOff + (dz + 1) * 18 + 1;
+        pad.set(sec.subarray(sRow, sRow + 16), pRow);
+      }
+    }
+
+    // 2. 一次性拷贝周围 26 个相邻区域贴边 1 格体素（最多 9 次 chunk Map + 26 次 section Map 查找）
+    for (let ox = -1; ox <= 1; ox++) {
+      const col = ox === 0 ? sections : this.chunks.get(`${cx + ox},${cz}`);
+      const pxStart = ox === -1 ? 0 : ox === 0 ? 1 : 17;
+      const lxStart = ox === -1 ? 15 : 0;
+      const xCount = ox === 0 ? 16 : 1;
+
+      for (let oz = -1; oz <= 1; oz++) {
+        const cMap = ox === 0 && oz === 0 ? sections : oz === 0 ? col : this.chunks.get(`${cx + ox},${cz + oz}`);
+        if (!cMap) continue;
+        const pzStart = oz === -1 ? 0 : oz === 0 ? 1 : 17;
+        const lzStart = oz === -1 ? 15 : 0;
+        const zCount = oz === 0 ? 16 : 1;
+
+        for (let oy = -1; oy <= 1; oy++) {
+          if (ox === 0 && oy === 0 && oz === 0) continue;
+          const nsec = cMap.get(sy + (oy << 4));
+          if (!nsec) continue;
+          const pyStart = oy === -1 ? 0 : oy === 0 ? 1 : 17;
+          const lyStart = oy === -1 ? 15 : 0;
+          const yCount = oy === 0 ? 16 : 1;
+
+          for (let dy = 0; dy < yCount; dy++) {
+            const pBaseY = (pyStart + dy) * 324;
+            const sBaseY = (lyStart + dy) << 8;
+            for (let dz = 0; dz < zCount; dz++) {
+              const pBase = pBaseY + (pzStart + dz) * 18 + pxStart;
+              const sBase = sBaseY | ((lzStart + dz) << 4) | lxStart;
+              if (xCount === 16) {
+                pad.set(nsec.subarray(sBase, sBase + 16), pBase);
+              } else {
+                pad[pBase] = nsec[sBase];
+              }
+            }
+          }
+        }
+      }
+    }
+
     const oVerts: number[] = [];
     const oIdx: number[] = [];
     const tVerts: number[] = [];
@@ -377,15 +432,8 @@ export class VoxelWorldStore {
     const wx0 = cx << 4;
     const wz0 = cz << 4;
 
-    const getV = (wx: number, wy: number, wz: number): number => {
-      if (wx >= wx0 && wx < wx0 + 16 && wy >= sy && wy < sy + 16 && wz >= wz0 && wz < wz0 + 16) {
-        return sec[((wy - sy) << 8) | ((wz - wz0) << 4) | (wx - wx0)];
-      }
-      return this.getVisual(wx, wy, wz);
-    };
-
-    const isSolid = (wx: number, wy: number, wz: number): number => {
-      const v = getV(wx, wy, wz);
+    const isSolidAt = (padIdx: number): number => {
+      const v = pad[padIdx];
       if (v === 0) return 0;
       const p = pal[v];
       return p && p.shape === SHAPE_CUBE ? 1 : 0;
@@ -441,9 +489,11 @@ export class VoxelWorldStore {
     for (let dy = 0; dy < 16; dy++) {
       const wy = sy + dy;
       const yOff = dy << 8;
+      const pyOff = (dy + 1) * 324;
       for (let dz = 0; dz < 16; dz++) {
         const wz = wz0 + dz;
         const zOff = yOff | (dz << 4);
+        const pzOff = pyOff + (dz + 1) * 18;
         for (let dx = 0; dx < 16; dx++) {
           const vid = sec[zOff | dx];
           if (vid === 0) continue;
@@ -452,6 +502,7 @@ export class VoxelWorldStore {
 
           const wx = wx0 + dx;
           const shape = p.shape;
+          const centerPad = pzOff + dx + 1;
 
           // ===== 十字交叉植物 / 火把 / 农作物 =====
           if (shape === SHAPE_CROSS) {
@@ -506,7 +557,8 @@ export class VoxelWorldStore {
           for (let f = 0; f < 6; f++) {
             const face = FACES[f];
             const [nx, ny, nz] = face.dir;
-            const nVid = getV(wx + nx, wy + ny, wz + nz);
+            const nPadBase = centerPad + ny * 324 + nz * 18 + nx;
+            const nVid = pad[nPadBase];
 
             // 面剔除规则
             if (nVid !== 0) {
@@ -548,17 +600,17 @@ export class VoxelWorldStore {
                 let s2 = 0;
                 let cr = 0;
                 if (ny !== 0) {
-                  s1 = isSolid(wx + ox, wy + ny, wz);
-                  s2 = isSolid(wx, wy + ny, wz + oz);
-                  cr = s1 && s2 ? 1 : isSolid(wx + ox, wy + ny, wz + oz);
+                  s1 = isSolidAt(nPadBase + ox);
+                  s2 = isSolidAt(nPadBase + oz * 18);
+                  cr = s1 && s2 ? 1 : isSolidAt(nPadBase + oz * 18 + ox);
                 } else if (nx !== 0) {
-                  s1 = isSolid(wx + nx, wy + oy, wz);
-                  s2 = isSolid(wx + nx, wy, wz + oz);
-                  cr = s1 && s2 ? 1 : isSolid(wx + nx, wy + oy, wz + oz);
+                  s1 = isSolidAt(nPadBase + oy * 324);
+                  s2 = isSolidAt(nPadBase + oz * 18);
+                  cr = s1 && s2 ? 1 : isSolidAt(nPadBase + oy * 324 + oz * 18);
                 } else {
-                  s1 = isSolid(wx + ox, wy, wz + nz);
-                  s2 = isSolid(wx, wy + oy, wz + nz);
-                  cr = s1 && s2 ? 1 : isSolid(wx + ox, wy + oy, wz + nz);
+                  s1 = isSolidAt(nPadBase + ox);
+                  s2 = isSolidAt(nPadBase + oy * 324);
+                  cr = s1 && s2 ? 1 : isSolidAt(nPadBase + oy * 324 + ox);
                 }
                 return AO_CURVE[3 - (s1 + s2 + cr)];
               };

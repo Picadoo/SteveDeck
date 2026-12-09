@@ -8,6 +8,8 @@ import {
   Pencil,
   History,
   SlidersHorizontal,
+  ChevronUp,
+  ChevronDown,
 } from "lucide-react";
 import { useStore } from "@/store/useStore";
 import { Button, Input, Badge, StatusDot } from "@/components/ui/primitives";
@@ -32,6 +34,22 @@ import { cn } from "@/lib/cn";
 
 type Tab = "overview" | "live" | "modules" | "scripts" | "inventory" | "locations" | "ai" | "console";
 
+const METRICS_COLLAPSED_KEY = "mcbot.headerMetrics.collapsed";
+function loadMetricsCollapsed(): boolean {
+  try {
+    return localStorage.getItem(METRICS_COLLAPSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+function saveMetricsCollapsed(v: boolean): void {
+  try {
+    localStorage.setItem(METRICS_COLLAPSED_KEY, v ? "1" : "0");
+  } catch {
+    /* ignore */
+  }
+}
+
 export default function BotPanel() {
   const bot = useStore((s) => s.bots.find((b) => b.id === s.selectedId));
   const pushToast = useStore((s) => s.pushToast);
@@ -45,8 +63,17 @@ export default function BotPanel() {
   const [edit, setEdit] = useState<{ open: boolean; initial?: EditInitial }>({ open: false });
   const [metricsCfg, setMetricsCfg] = useState<HeaderCfg>(defaultCfg);
   const [metricsCfgOpen, setMetricsCfgOpen] = useState(false);
+  const [metricsCollapsed, setMetricsCollapsed] = useState<boolean>(loadMetricsCollapsed);
   const [sbLines, setSbLines] = useState<string[]>([]);
   const [busy, setBusy] = useState<null | "reconnect" | "stop">(null);
+
+  const toggleMetricsCollapsed = () => {
+    setMetricsCollapsed((prev) => {
+      const next = !prev;
+      saveMetricsCollapsed(next);
+      return next;
+    });
+  };
 
   // 顶栏指标配置按 host 加载；切换机器人立即清空旧计分板，防短暂串显上一个 bot 的金币/数字
   const host = bot?.host;
@@ -72,8 +99,8 @@ export default function BotPanel() {
     },
     3000,
     {
-      enabled: !!bot?.id && !!bot?.online && (metricsCfg.pinned.length > 0 || metricsCfgOpen),
-      deps: [bot?.id, bot?.online, metricsCfg.pinned.length, metricsCfgOpen],
+      enabled: !!bot?.id && !!bot?.online && ((!metricsCollapsed && metricsCfg.pinned.length > 0) || metricsCfgOpen),
+      deps: [bot?.id, bot?.online, metricsCollapsed, metricsCfg.pinned.length, metricsCfgOpen],
     },
   );
 
@@ -154,7 +181,7 @@ export default function BotPanel() {
   return (
     <div className="flex h-full flex-col">
       {/* 状态头 */}
-      <div className="border-b border-border px-5 py-4">
+      <div className={cn("border-b border-border px-4 sm:px-5", metricsCollapsed ? "py-2.5" : "py-3.5")}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <StatusDot online={bot.online} />
@@ -187,10 +214,28 @@ export default function BotPanel() {
             <Button size="sm" variant="ghost" onClick={() => setConfirmDel(true)} title="删除">
               <Trash2 className="h-3.5 w-3.5 text-danger" />
             </Button>
+            {bot.online && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={toggleMetricsCollapsed}
+                aria-expanded={!metricsCollapsed}
+                title={metricsCollapsed ? "展开状态栏（生命/饱食/等级/坐标等）" : "收起状态栏"}
+              >
+                {metricsCollapsed ? (
+                  <>
+                    <ChevronDown className="h-3.5 w-3.5" />
+                    <span className="text-xs text-muted">状态</span>
+                  </>
+                ) : (
+                  <ChevronUp className="h-3.5 w-3.5 text-muted" />
+                )}
+              </Button>
+            )}
           </div>
         </div>
 
-        {bot.online && (
+        {bot.online && !metricsCollapsed && (
           <div className="mt-3 flex flex-wrap items-center gap-2">
             {metricChips.map((chip) => {
               const Icon = chip.icon;
@@ -231,6 +276,9 @@ export default function BotPanel() {
         <TabButton active={tab === "ai"} onClick={() => setTab("ai")}>AI</TabButton>
         <TabButton active={tab === "console"} onClick={() => setTab("console")}>日志</TabButton>
       </div>
+
+      {/* 服务器打开的窗口/GUI：脚本自动打开时展示为不挡屏提示条，人工打开时弹窗 */}
+      <GuiWindow bot={bot} />
 
       {/* 内容。标签页级边界：单个 tab 渲染崩溃不连累其他 tab/聊天栏；key 含 tab 使切换标签自动重置错误态。
           key 必须同时含 bot.id：只按 tab 的话切换机器人不重挂载，各 tab 的本地状态（AI 目标草稿、
@@ -324,9 +372,6 @@ export default function BotPanel() {
 
       {/* 编辑机器人 */}
       <AddBotDialog open={edit.open} editId={bot.id} initial={edit.initial} onClose={() => setEdit({ open: false })} />
-
-      {/* 服务器打开的窗口/GUI（箱子/菜单），自动弹出可操作 */}
-      <GuiWindow bot={bot} />
 
       {/* 顶栏指标配置（内置开关 + 从计分板勾选自定义数字，按服务器独立） */}
       <HeaderMetricsConfig

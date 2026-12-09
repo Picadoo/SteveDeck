@@ -623,6 +623,10 @@ export function connect(
   socket.on(ServerEvents.BOTS_SNAPSHOT, (p: { bots: BotSummary[] }) =>
     useStore.getState().setBots(p.bots ?? []),
   );
+  socket.on(ServerEvents.BOT_LOGS_HISTORY, (p: { logs?: Record<string, LogLine[]> }) => {
+    flushPendingLogs();
+    if (p?.logs) useStore.getState().mergeLogsHistory(p.logs);
+  });
   socket.on(ServerEvents.BOT_STATUS, (p: { bot: BotStatus }) => {
     const b = p.bot;
     // 低血量告警（桌面壳收托盘时）：跌破阈值（30% 血量，至少 3 颗心）的那一帧提醒一次。
@@ -652,9 +656,14 @@ export function connect(
     else if (kind === "kick" || (!kind && t.includes("被服务器踢出")))
       notifyDesktop(`kick:${p.id}`, botName(p.id), t);
   });
-  socket.on(ServerEvents.BOT_ERROR, (p: { id: string; error: string }) => {
+  socket.on(ServerEvents.BOT_ERROR, (p: { id: string; error: string; eid?: number }) => {
     if (!p.id) return;
-    enqueueLogLine(p.id, { time: now(), text: p.error, level: "error" });
+    enqueueLogLine(p.id, {
+      time: now(),
+      text: p.error,
+      level: "error",
+      ...(typeof p.eid === "number" ? { eid: p.eid } : {}),
+    });
     notifyDesktop(`err:${p.id}`, botName(p.id), p.error);
   });
   // 按实例 ID(_bid) 归档，避免同名机器人（不同服务器）串台；老引擎无 _bid 时回退用户名

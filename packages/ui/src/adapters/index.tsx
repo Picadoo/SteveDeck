@@ -16,9 +16,11 @@ export interface ServerUiAdapter {
 }
 const adapters = new Map<string, ServerUiAdapter>();
 export function registerServerUiAdapter(extension: ServerUiAdapter) {
-  if (!extension.id || adapters.has(extension.id)) throw Error('Invalid or duplicate server UI adapter');
+  if (!extension?.id || adapters.has(extension.id)) throw Error('Invalid or duplicate server UI adapter');
   adapters.set(extension.id, extension);
 }
+const local = import.meta.glob<ServerUiAdapter>('./local/*/index.{ts,tsx}', { eager: true, import: 'default' });
+for (const extension of Object.values(local)) registerServerUiAdapter(extension);
 function adapter(bot?: BotSummary) { return adapters.get(bot?.serverAdapter?.id || '') || null; }
 export function ServerMenu({ bot }: { bot: BotSummary }) {
   const extension = adapter(bot);

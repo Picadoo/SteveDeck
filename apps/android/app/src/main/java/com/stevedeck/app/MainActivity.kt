@@ -4,8 +4,10 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -818,6 +820,66 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun areNotificationsEnabled(): Boolean {
+        return try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) nm.areNotificationsEnabled() else true
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    private fun openNotificationSettings() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                }
+                startActivity(intent)
+                return
+            }
+        } catch (_: Throwable) {
+        }
+        openAppSettings()
+    }
+
+    private fun openOemAutoStartSettings() {
+        val candidates = arrayOf(
+            // 小米 / 红米 / HyperOS
+            ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
+            ComponentName("com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"),
+            // 华为 / 鸿蒙
+            ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+            ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.optimize.process.ProtectActivity"),
+            // 荣耀
+            ComponentName("com.hihonor.systemmanager", "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+            // OPPO / 一加 / 真我 ColorOS
+            ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
+            ComponentName("com.oplus.safecenter", "com.oplus.safecenter.permission.startup.StartupAppListActivity"),
+            ComponentName("com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity"),
+            // vivo / iQOO OriginOS
+            ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager"),
+            ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"),
+            // 三星 / 魅族
+            ComponentName("com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity"),
+            ComponentName("com.meizu.safe", "com.meizu.safe.permission.SmartBGActivity"),
+        )
+        for (cn in candidates) {
+            try {
+                val intent = Intent().apply {
+                    component = cn
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (packageManager.resolveActivity(intent, 0) != null) {
+                    startActivity(intent)
+                    return
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        openAppSettings()
+    }
+
     private fun maybePromptBatteryOptimization() {
         if (isFinishing || isDestroyed || batteryDialogShownThisSession) return
         val cfg = AppConfig.load(this)
@@ -841,23 +903,27 @@ class MainActivity : Activity() {
     private fun showKeepAliveDialog() {
         val cfg = AppConfig.load(this)
         val ignored = isBatteryOptimizationIgnored()
+        val notifOk = areNotificationsEnabled()
         val state = AppConfig.readState(this)
         val engineRunning = state.phase == "running"
         val msg = buildString {
             appendLine("独立进程前台服务（:engine）：" + if (engineRunning) state.message.ifBlank { "运行中 ✓" } else state.message)
-            appendLine("CPU WakeLock + Wi-Fi 锁 + 切网即时恢复：已启用 ✓")
-            appendLine("防划卡 + 闹钟兜底双重自愈（5分钟内最多3次）：已启用 ✓")
-            appendLine("开机 / 更新后自动续挂：" + if (cfg.autoStartOnBoot) "已开启 ✓" else "未开启（可在「模式」菜单开启）")
-            appendLine("系统电池优化白名单：" + if (ignored) "已放行（无限制）✓" else "受限（建议点击下方立即放行）⚠️")
+            appendLine("后台高优先级 Wi-Fi 锁 + CPU WakeLock：已启用 ✓")
+            appendLine("5 分钟 Doze 唤醒巡检 + 僵尸断线自愈：已启用 ✓")
+            appendLine("开机 / 更新后自动续挂：" + if (cfg.autoStartOnBoot) "已开启 ✓" else "未开启（可在下方或「模式」开启）")
+            appendLine("常驻通知权限：" + if (notifOk) "已开启 ✓" else "未开启（关闭后极易被系统杀后台）⚠️")
+            appendLine("系统电池优化白名单：" + if (ignored) "已放行（无限制）✓" else "受限（建议立即放行）⚠️")
             appendLine()
-            append("防杀四步建议（MIUI/ColorOS/OriginOS/HarmonyOS）：① 电池无限制 ② 允许自启动 ③ 多任务页面下拉上锁 ④ WLAN 休眠保持连接。")
+            append("防杀四步必检（小米/OPPO/vivo/华为/鸿蒙）：① 电池选「无限制」 ② 允许「自启动与后台运行」 ③ 多任务卡片上锁 ④ 开启常驻通知与 WLAN 休眠不断网。")
         }
         val builder = AlertDialog.Builder(this)
             .setTitle("后台 7×24 保活状态")
             .setMessage(msg)
             .setPositiveButton("关闭", null)
-            .setNeutralButton("系统应用设置") { _, _ -> openAppSettings() }
-        if (!ignored) {
+            .setNeutralButton("自启动与权限设置") { _, _ -> openOemAutoStartSettings() }
+        if (!notifOk) {
+            builder.setNegativeButton("开启通知权限") { _, _ -> openNotificationSettings() }
+        } else if (!ignored) {
             builder.setNegativeButton("立即放行电池优化") { _, _ -> requestIgnoreBatteryOptimization() }
         } else {
             builder.setNegativeButton(if (cfg.autoStartOnBoot) "关闭开机自启" else "开启开机自启") { _, _ ->

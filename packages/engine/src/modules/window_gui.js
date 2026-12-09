@@ -61,7 +61,7 @@ function serItem(it, i) {
   };
 }
 
-function serialize(win) {
+function serialize(win, automatedBy = null) {
   if (!win) return null;
   const raw = win.slots || [];
   const slots = raw.map((it, i) => serItem(it, i));
@@ -75,6 +75,8 @@ function serialize(win) {
     slots,
     // 光标上正拿着的物品（拿起/拖动中）。prismarine-windows 的 selectedItem 即「鼠标手中物」，空手为 null。
     cursor: serItem(win.selectedItem, -1),
+    automated: !!automatedBy,
+    automatedBy: automatedBy || null,
   };
 }
 
@@ -86,8 +88,25 @@ module.exports = (botInstance) => {
       .to("admin")
       .emit(event, { user: bot.username, ownerId: botInstance.config.ownerId, ...data });
 
+  const localAutoStack = [];
+  const resolveAutoSource = () => {
+    if (localAutoStack.length > 0) return localAutoStack[localAutoStack.length - 1];
+    const fromInst = botInstance.getAutoGuiSource?.();
+    if (fromInst) return fromInst;
+    if (botInstance._runningScript?.name) return `脚本：${botInstance._runningScript.name}`;
+    if (botInstance._customJs?.name) return `JS：${botInstance._customJs.name}`;
+    if (botInstance._fishValuationProcess) return "库存估值";
+    return null;
+  };
+  let activeWinId = null;
+  let activeWinAutomatedBy = null;
+  const serializeCurrent = (win) => {
+    const src = resolveAutoSource() || (win && win.id === activeWinId ? activeWinAutomatedBy : null);
+    return serialize(win, src);
+  };
+
   // 当前窗口快照
-  botInstance.getWindow = () => serialize(bot.currentWindow);
+  botInstance.getWindow = () => serializeCurrent(bot.currentWindow);
   let Item;
   const decodeItem = (item) => {
     if (!Item) {
@@ -145,13 +164,13 @@ module.exports = (botInstance) => {
       await bot.clickWindow(slot, button, mode);
       await new Promise((r) => setTimeout(r, 150));
       reconcile();
-      return serialize(bot.currentWindow);
+      return serializeCurrent(bot.currentWindow);
     } catch (err) {
       if (!/Server rejected transaction/.test(err?.message || "")) throw err;
       // Mineflayer 已确认拒绝包；等服务器重发窗口内容再推送，绝不重发可能涉及交易的点击。
       await Promise.race([resynced, new Promise((resolve) => { resyncTimer = setTimeout(resolve, 800); })]);
       reconcile();
-      if (bot.currentWindow) emit(ServerEvents.WINDOW_UPDATE, { window: serialize(bot.currentWindow) });
+      if (bot.currentWindow) emit(ServerEvents.WINDOW_UPDATE, { window: serializeCurrent(bot.currentWindow) });
       else emit(ServerEvents.WINDOW_CLOSE, {});
       const detail = receivedResync ? "已按服务器数据刷新窗口" : "尚未收到该窗口的完整重同步，请关闭后重新打开";
       throw new Error(`服务器未确认槽位 ${slot} 的物品操作，${detail}；请核对物品位置（未自动重试）`);
@@ -194,58 +213,72 @@ module.exports = (botInstance) => {
   // 【AI 主动探索】用背包里某个名字的物品打开 GUI，抓取完整内容后关闭，返回结构。
   // 让 AI/用户无需逐个手点就能搞清服务器定制菜单里有什么（物品名/lore/槽位）——主动探查而非被动观察。
   botInstance.exploreMenuItem = async (keyword, opts = {}) => {
-    const timeout = Number(opts.timeout) || 8000;
-    const kw = String(keyword || "").toLowerCase();
-    if (!kw) throw new Error("请提供物品名关键词");
-    const item = bot.inventory.items().find(
-      (i) => i.name.toLowerCase().includes(kw) || customName(i).toLowerCase().includes(kw),
-    );
-    if (!item) throw new Error(`背包里没有名字含「${keyword}」的物品`);
-    await bot.equip(item, "hand");
-    // 先挂监听再使用，等服务器弹出的新窗口
-    const winP = new Promise((resolve, reject) => {
-      const onOpen = (win) => {
-        clearTimeout(t);
-        resolve(win);
+    const run = async () => {
+      const timeout = Number(opts.timeout) || 8000;
+      const kw = String(keyword || "").toLowerCase();
+      if (!kw) throw new Error("请提供物品名关键词");
+      const item = bot.inventory.items().find(
+        (i) => i.name.toLowerCase().includes(kw) || customName(i).toLowerCase().includes(kw),
+      );
+      if (!item) throw new Error(`背包里没有名字含「${keyword}」的物品`);
+      await bot.equip(item, "hand");
+      // 先挂监听再使用，等服务器弹出的新窗口
+      const winP = new Promise((resolve, reject) => {
+        const onOpen = (win) => {
+          clearTimeout(t);
+          resolve(win);
+        };
+        const t = setTimeout(() => {
+          bot.removeListener("windowOpen", onOpen);
+          reject(new Error("使用后未弹出界面（可能不是菜单物品，或服务器有延迟）"));
+        }, timeout);
+        bot.once("windowOpen", onOpen);
+      });
+      bot.activateItem();
+      let win = await winP;
+      // open_window 后服务器再发 window_items 填充槽位，等到有内容再快照（最多 1.5s）
+      const waitSlots = async (w) => {
+        const dl = Date.now() + 1500;
+        while (Date.now() < dl && !(w.slots || []).some((s) => s)) await new Promise((r) => setTimeout(r, 100));
       };
-      const t = setTimeout(() => {
-        bot.removeListener("windowOpen", onOpen);
-        reject(new Error("使用后未弹出界面（可能不是菜单物品，或服务器有延迟）"));
-      }, timeout);
-      bot.once("windowOpen", onOpen);
-    });
-    bot.activateItem();
-    let win = await winP;
-    // open_window 后服务器再发 window_items 填充槽位，等到有内容再快照（最多 1.5s）
-    const waitSlots = async (w) => {
-      const dl = Date.now() + 1500;
-      while (Date.now() < dl && !(w.slots || []).some((s) => s)) await new Promise((r) => setTimeout(r, 100));
+      await waitSlots(win);
+      // 主动深入：clickPath 逐级点进子菜单（按 名字/lore 关键词找槽位点击），抓最末一级结构
+      const trail = [];
+      for (const pathKw of Array.isArray(opts.clickPath) ? opts.clickPath : []) {
+        if (!bot.currentWindow) break;
+        const slot = findMatchingSlot(bot.currentWindow.slots, String(pathKw), { matchLore: true });
+        if (slot < 0) {
+          trail.push({ keyword: pathKw, found: false });
+          break;
+        }
+        trail.push({ keyword: pathKw, slot });
+        await bot.clickWindow(slot, 0, 0);
+        await new Promise((r) => setTimeout(r, 500));
+        if (bot.currentWindow) await waitSlots(bot.currentWindow);
+      }
+      win = bot.currentWindow || win;
+      const snapshot = serializeCurrent(win);
+      if (!opts.keep && bot.currentWindow) {
+        try {
+          bot.closeWindow(bot.currentWindow);
+        } catch {
+          /* ignore */
+        }
+      }
+      return { usedItem: customName(item) || item.name, trail, window: snapshot };
     };
-    await waitSlots(win);
-    // 主动深入：clickPath 逐级点进子菜单（按 名字/lore 关键词找槽位点击），抓最末一级结构
-    const trail = [];
-    for (const kw of Array.isArray(opts.clickPath) ? opts.clickPath : []) {
-      if (!bot.currentWindow) break;
-      const slot = findMatchingSlot(bot.currentWindow.slots, String(kw), { matchLore: true });
-      if (slot < 0) {
-        trail.push({ keyword: kw, found: false });
-        break;
+    if (!opts.keep) {
+      if (typeof botInstance.withAutoGui === "function") {
+        return botInstance.withAutoGui("菜单探查", run);
       }
-      trail.push({ keyword: kw, slot });
-      await bot.clickWindow(slot, 0, 0);
-      await new Promise((r) => setTimeout(r, 500));
-      if (bot.currentWindow) await waitSlots(bot.currentWindow);
-    }
-    win = bot.currentWindow || win;
-    const snapshot = serialize(win);
-    if (!opts.keep && bot.currentWindow) {
+      localAutoStack.push("菜单探查");
       try {
-        bot.closeWindow(bot.currentWindow);
-      } catch {
-        /* ignore */
+        return await run();
+      } finally {
+        localAutoStack.pop();
       }
     }
-    return { usedItem: customName(item) || item.name, trail, window: snapshot };
+    return run();
   };
 
   // 【AI 主动探索】列出背包里疑似「菜单/可右键打开」的物品（有自定义名），作为探查候选。
@@ -320,7 +353,7 @@ module.exports = (botInstance) => {
           );
         }),
       ]);
-      return serialize(win);
+      return serializeCurrent(win);
     } finally {
       if (openTimer) clearTimeout(openTimer);
     }
@@ -337,7 +370,7 @@ module.exports = (botInstance) => {
     // 脚本停在打开的菜单上时可持续数分钟。无人观看直接跳过（WINDOW_OPEN/CLOSE 照发，
     // 前端本就只在「GUI 面板打开着」时消费 update；新看客重开窗口走 ack 拉取）。
     if (!botInstance.hasWatchers()) return;
-    if (bot.currentWindow) emit(ServerEvents.WINDOW_UPDATE, { window: serialize(bot.currentWindow) });
+    if (bot.currentWindow) emit(ServerEvents.WINDOW_UPDATE, { window: serializeCurrent(bot.currentWindow) });
   };
   const scheduleUpdate = () => {
     if (updateTimer) return; // 合并连续 set_slot 为一次推送
@@ -352,8 +385,10 @@ module.exports = (botInstance) => {
 
   const onOpen = (win) => {
     if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; } // 取消即将发出的关闭：换子菜单不闪烁
+    activeWinId = win?.id ?? null;
+    activeWinAutomatedBy = resolveAutoSource();
     bindWindow(win);
-    emit(ServerEvents.WINDOW_OPEN, { window: serialize(win) });
+    emit(ServerEvents.WINDOW_OPEN, { window: serializeCurrent(win) });
     botInstance.io.to(botInstance._room).to("admin").emit("log", {
       user: bot.username,
       ownerId: botInstance.config.ownerId,
@@ -362,6 +397,8 @@ module.exports = (botInstance) => {
     });
   };
   const onClose = () => {
+    activeWinId = null;
+    activeWinAutomatedBy = null;
     bindWindow(null);
     if (updateTimer) { clearTimeout(updateTimer); updateTimer = null; }
     // 延迟发关闭：若紧接着触发 windowOpen（换子菜单）则被取消，避免弹窗闪一下
@@ -373,6 +410,9 @@ module.exports = (botInstance) => {
 
   botInstance.cleanupHooks = botInstance.cleanupHooks || [];
   botInstance.cleanupHooks.push(() => {
+    activeWinId = null;
+    activeWinAutomatedBy = null;
+    localAutoStack.length = 0;
     bot._client.removeListener("set_slot", onCursorSlot);
     bot.removeListener("windowOpen", onOpen);
     bot.removeListener("windowClose", onClose);

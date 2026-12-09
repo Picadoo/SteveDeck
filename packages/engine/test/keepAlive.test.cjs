@@ -135,6 +135,39 @@ test('BotInstance.onNetworkChanged：退避等待中立即缩短延迟并重置�
     assert.equal(inst.onNetworkChanged(10), false);
 });
 
+test('BotInstance.onNetworkChanged：健康活连接不打断，半开僵尸连接或静默离线立即恢复', () => {
+    // 1. 刚进服收到包（2s 前）的健康连接不被误重建
+    const healthy = makeMockBotInst({});
+    healthy.inst._hasSpawned = true;
+    healthy.inst.spawnedAt = Date.now() - 2000;
+    healthy.inst._lastServerPacketAt = Date.now() - 2000;
+    healthy.bot._client.socket = { destroyed: false };
+    let cleanCount = 0;
+    healthy.inst.cleanup = () => {
+        cleanCount++;
+        healthy.inst.bot = null;
+        healthy.inst._hasSpawned = false;
+    };
+    assert.equal(healthy.inst.onNetworkChanged(10), false);
+    assert.equal(cleanCount, 0);
+
+    // 2. socket 表面未毁（半开僵尸连接），但超过 12s 未收包 → 触发重建重连
+    healthy.inst._lastServerPacketAt = Date.now() - 20_000;
+    assert.equal(healthy.inst.onNetworkChanged(10), true);
+    assert.equal(cleanCount, 1);
+    assert.equal(healthy.inst.reconnectBackoff, 1);
+    if (healthy.inst.reconnectTimer) clearTimeout(healthy.inst.reconnectTimer);
+
+    // 3. 非主动停止但处于空转离线态（!_hasSpawned && !bot && !reconnectTimer）→ 立即恢复重连
+    const idleOffline = makeMockBotInst({});
+    idleOffline.inst.bot = null;
+    idleOffline.inst._hasSpawned = false;
+    idleOffline.inst.reconnectTimer = null;
+    assert.equal(idleOffline.inst.onNetworkChanged(10), true);
+    assert.equal(idleOffline.inst.reconnectBackoff, 1);
+    if (idleOffline.inst.reconnectTimer) clearTimeout(idleOffline.inst.reconnectTimer);
+});
+
 test('logger：超过单日文件大小上限时自动轮转为 .1 备份', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stevedeck-logcap-'));
     const origDir = logger.logDir;
@@ -155,4 +188,48 @@ test('logger：超过单日文件大小上限时自动轮转为 .1 备份', () =
         logger.maxFileBytes = origMax;
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+});
+
+test('BotInstance.cleanup：end 回调逐个隔离调用，单个抛错不影响后续清理', () => {
+    const { bot, inst } = makeMockBotInst({});
+    let secondCalled = 0;
+    bot.on('end', () => {
+        throw new Error('boom');
+    });
+    bot.on('end', (reason) => {
+        if (reason === 'cleanup') secondCalled++;
+    });
+
+    inst.cleanup();
+    assert.equal(secondCalled, 1);
+    assert.equal(inst.bot, null);
+});
+
+test('BotInstance.persistStopped / stopAllActions：常驻模块停止状态持久化到 settings', () => {
+    const { inst } = makeMockBotInst({
+        combat: true,
+        fishing: true,
+        autoFarm: { x: 1 },
+        autoMine: { active: true, config: {} },
+        mobHunter: { active: true, config: {} },
+        follow: { active: true, config: {} },
+        trash_cleaner: { active: true, items: [] },
+        autoUse: { active: true, rules: [] },
+    });
+    let saved = 0;
+    inst.saveConfig = () => {
+        saved++;
+    };
+    inst.clearPathfinderGoal = () => {};
+    inst.stopAllActions();
+    const s = inst.config.settings;
+    assert.equal(s.combat, false);
+    assert.equal(s.fishing, false);
+    assert.equal(s.autoFarm, undefined);
+    assert.equal(s.autoMine.active, false);
+    assert.equal(s.mobHunter.active, false);
+    assert.equal(s.follow.active, false);
+    assert.equal(s.trash_cleaner.active, false);
+    assert.equal(s.autoUse.active, false);
+    assert.ok(saved >= 1);
 });

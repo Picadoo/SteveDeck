@@ -31,6 +31,28 @@ test('triggerCondition effect_missing', () => {
   assert.equal(triggerCondition({ type: 'effect_missing', effect: 'speed', minRemainSec: 3 }, { effects: { speed: { duration: 5 } } }), true);
 });
 
+test('triggerCondition mob_near', () => {
+  assert.equal(triggerCondition({ type: 'mob_near', range: 4, keyword: '玉髓灵兔' }, { mobs: [] }), false);
+  assert.equal(
+    triggerCondition(
+      { type: 'mob_near', range: 4, keyword: '玉髓灵兔' },
+      { mobs: [{ dist: 3.5, name: '玉髓灵兔' }] },
+    ),
+    true,
+  );
+  assert.equal(
+    triggerCondition(
+      { type: 'mob_near', range: 4, keyword: '玉髓灵兔' },
+      { mobs: [{ dist: 4.5, name: '玉髓灵兔' }, { dist: 2.0, name: '僵尸' }] },
+    ),
+    false,
+  );
+  assert.equal(
+    triggerCondition({ type: 'mob_near' }, { mobs: [{ dist: 3.9, name: '任意怪' }] }),
+    true,
+  );
+});
+
 test('evaluateRules 取第一条符合 + 尊重冷却 + 物品可用', () => {
   const rules = [{ id: 'eat', enabled: true, trigger: { type: 'food_below', value: 17 }, match: { by: 'category', value: 'food' }, cooldownSec: 2 }];
   const state = { now: 100000, food: 10, effects: {} };

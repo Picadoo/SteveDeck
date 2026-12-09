@@ -18,6 +18,7 @@ function broadcastSnapshot(io: IOServer): void {
  */
 export function registerHandlers(io: IOServer, socket: Socket): void {
   socket.emit(ServerEvents.BOTS_SNAPSHOT, { bots: botManager.buildSnapshot() });
+  socket.emit(ServerEvents.BOT_LOGS_HISTORY, { logs: botManager.getLogHistorySnapshot() });
 
   // 背包首帧快照：跳过离线与 lite 假人（假人点进背包页时 UI 自身会按需 inventory:sync），
   // 避免大批量假人场景下每次打开/刷新网页瞬间触发几十份 46 格 NBT 全量序列化广播风暴。

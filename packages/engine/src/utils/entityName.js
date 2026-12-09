@@ -9,7 +9,7 @@ function stripMcCodes(s) {
 
 /**
  * 展平聊天组件取纯文本，兼容三种形态（任一形态可嵌套）：
- * 纯字符串、JSON 组件({text,extra})、NBT 解码形态({type,value} 包一层，1.20.3+ 协议的实体元数据）。
+ * 纯字符串、JSON 组件({text,extra})、NBT 解码形态({type,value} 包一层，1.20.3+ 协议的实体元数据)。
  */
 function flattenChatComponent(node) {
   if (node == null) return '';
@@ -27,22 +27,72 @@ function flattenChatComponent(node) {
 }
 
 /**
+ * 解析实体元数据或自定义名文本（支持纯文本、JSON 组件字符串、组件对象、NBT 包裹对象），并清洗 § 色码。
+ */
+function parseMetadataText(raw) {
+  if (raw == null) return '';
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        return stripMcCodes(flattenChatComponent(parsed)).trim();
+      } catch (_e) {
+        return stripMcCodes(raw).replace(/[{}"]/g, '').trim();
+      }
+    }
+    return stripMcCodes(raw).trim();
+  }
+  if (typeof raw === 'object') {
+    return stripMcCodes(flattenChatComponent(raw)).trim();
+  }
+  return '';
+}
+
+/**
+ * 仅提取实体真实的自定义名牌/全息文本（不回退到 armor_stand/zombie 等实体类型名）。
+ * 过滤空串与 Citizens 占位符 `CIT-xxxx`，取不到返回 ''。
+ */
+function extractCustomEntityName(entity) {
+  if (!entity) return '';
+  const isClean = (s) => s && !/^cit-[0-9a-f]+$/i.test(s);
+  try {
+    const meta2 = parseMetadataText(entity.metadata?.[2]);
+    if (isClean(meta2)) return meta2;
+  } catch (_e) { /* ignore */ }
+  try {
+    if (String(entity.name || '').toLowerCase() === 'text_display') {
+      const meta23 = parseMetadataText(entity.metadata?.[23]);
+      if (isClean(meta23)) return meta23;
+    }
+  } catch (_e) { /* ignore */ }
+  try {
+    const custom = parseMetadataText(entity.customName);
+    if (isClean(custom)) return custom;
+  } catch (_e) { /* ignore */ }
+  try {
+    if (typeof entity.displayName === 'object' && entity.displayName !== null) {
+      let disp = parseMetadataText(entity.displayName);
+      if (!disp && typeof entity.displayName.toString === 'function') {
+        const str = entity.displayName.toString();
+        if (str && str !== '[object Object]') disp = stripMcCodes(str).trim();
+      }
+      if (isClean(disp)) return disp;
+    }
+  } catch (_e) { /* ignore */ }
+  return '';
+}
+
+/**
  * 实体显示名：metadata[2] 名牌（字符串/组件）→ customName/displayName/类型名，统一洗码。
  * fallback：取不到任何名字时的返回值（mob_hunter 用 'unknown'、follow 用 ''）。
  */
 function entityDisplayName(entity, fallback = '') {
   if (!entity) return fallback;
   try {
-    const cn = entity.metadata?.[2];
-    if (typeof cn === 'string' && cn.length > 0) {
-      // 老服务器可能把 JSON 字符串原样塞进名牌：顺手洗掉 {}" 残渣
-      const cleaned = stripMcCodes(cn).replace(/[{}"]/g, '').trim();
-      if (cleaned) return cleaned;
-    }
-    if (cn && typeof cn === 'object') {
-      const cleaned = stripMcCodes(flattenChatComponent(cn)).trim();
-      if (cleaned) return cleaned;
-    }
+    const cleaned = parseMetadataText(entity.metadata?.[2]);
+    if (cleaned) return cleaned;
   } catch (_e) { /* ignore */ }
   return stripMcCodes(entity.customName || entity.displayName || entity.name || '').trim() || fallback;
 }
@@ -54,16 +104,34 @@ function isArmorStand(e) {
 
 /**
  * RPG 全息名牌联想：怪物名字常挂在头顶的隐形盔甲架上，怪本体没有 CustomName。
- * stands = [{ pos, name }]。命中条件：头顶 1.6 格水平半径内、脚下 -0.5 到 3.2 格高。
+ * stands = [{ pos, name }]。命中条件：头顶 1.6 格水平半径内、脚下 -0.5 到 maxDy 格高，优先取水平最近且高度贴合的条目。
  */
 function hologramNameFor(entity, stands) {
+  if (!entity?.position || !Array.isArray(stands) || stands.length === 0) return null;
+  const maxDy = Math.max(3.2, (Number(entity.height) || 0) + 1.6);
+  const idealDy = (Number(entity.height) || 1.8) + 0.35;
+  let best = null;
+  let bestDistSq = Infinity;
+  let bestDyDiff = Infinity;
   for (const h of stands) {
+    if (!h?.pos || !h.name) continue;
     const dx = h.pos.x - entity.position.x;
     const dz = h.pos.z - entity.position.z;
     const dy = h.pos.y - entity.position.y;
-    if (dx * dx + dz * dz <= 1.6 * 1.6 && dy > -0.5 && dy < 3.2) return h.name;
+    const distSq = dx * dx + dz * dz;
+    if (distSq > 1.6 * 1.6 || dy <= -0.5 || dy >= maxDy) continue;
+    const dyDiff = Math.abs(dy - idealDy);
+    if (
+      best === null ||
+      distSq < bestDistSq - 0.05 ||
+      (Math.abs(distSq - bestDistSq) <= 0.05 && dyDiff < bestDyDiff)
+    ) {
+      best = h.name;
+      bestDistSq = distSq;
+      bestDyDiff = dyDiff;
+    }
   }
-  return null;
+  return best;
 }
 
-module.exports = { stripMcCodes, flattenChatComponent, entityDisplayName, isArmorStand, hologramNameFor };
+module.exports = { stripMcCodes, flattenChatComponent, entityDisplayName, extractCustomEntityName, isArmorStand, hologramNameFor };

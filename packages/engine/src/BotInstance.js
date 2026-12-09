@@ -78,6 +78,9 @@ class BotInstance {
         // 身体协调软锁：某模块用东西(吃/喝/右键)时占用，到期前其它循环让位一拍。零优先级(见 auto_use)。
         this.bodyBusy = 0;
 
+        // 自动化 GUI 操作栈：探查菜单 / 自动化任务打开窗口时压栈标注来源，供前端免弹窗提示。
+        this._autoGuiStack = [];
+
         this.init();
     }
 
@@ -99,14 +102,22 @@ class BotInstance {
     // 占用身体 ms 毫秒（auto_use 执行一次「使用」时调用）。
     setBodyBusy(ms) { this.bodyBusy = Date.now() + (ms || 0); }
 
-    // 推一条 per-bot 日志到前端「日志」tab：连接生命周期/错误都走这里，
-    // 避免用户连接时一片空白、不知道进没进服务器（用户明确反馈过的痛点）。
-    uiLog(msg) {
+    // 推一条 per-bot 日志到前端「日志」tab（始终同步落入引擎后台缓冲，无前端连接时也不丢）：
+    // 连接生命周期/重连/错误都走这里，避免打开页面前一段空白、不知道后台掉线重连过程。
+    uiLog(msg, opts) {
         try {
-            this.io.to(this._room).to('admin').emit('log', {
-                user: this.config.username, ownerId: this.config.ownerId,
-                msg, time: new Date().toLocaleTimeString()
-            });
+            const payload = {
+                user: this.config.username,
+                ownerId: this.config.ownerId,
+                msg,
+                time: new Date().toLocaleTimeString(),
+            };
+            if (opts && typeof opts === 'object') {
+                if (opts.level) payload.level = opts.level;
+                if (opts.kind) payload.kind = opts.kind;
+                if (opts.important) payload.important = true;
+            }
+            this.io.to(this._room).to('admin').emit('log', payload);
         } catch (_e) { /* ignore */ }
     }
 
@@ -142,14 +153,18 @@ class BotInstance {
         this._hasSpawned = false;
         this._versionErrorScheduled = false;
         const epoch = ++this._epoch;   // 本次连接世代，供下方延迟回调（自动登录等）比对
-        this.uiLog(`正在连接 ${this.config.host}:${this.config.port || 25565}（版本 ${!this.config.version || this.config.version === 'auto' ? '自动识别' : this.config.version}）…`);
+        const verLabel = !this.config.version || this.config.version === 'auto' ? '自动识别' : this.config.version;
+        logger.info(`[${this.config.username}] 正在连接 ${this.config.host}:${this.config.port || 25565}（版本 ${verLabel}）`);
+        this.uiLog(`正在连接 ${this.config.host}:${this.config.port || 25565}（版本 ${verLabel}）…`, { important: true });
 
         this._proxyStatus = null;
         try {
             this._connectionProxy = require('./utils/botProxy').loadBotProxy(this.config.id);
         } catch (_) {
             this._fatalReason = '代理配置不可用，已阻止直连；请检查代理配置及到期日期';
-            this.uiLog(this._fatalReason);
+            logger.error(`[${this.config.username}] ${this._fatalReason}`);
+            logger.flush();
+            this.uiLog(this._fatalReason, { level: 'error', important: true });
             this.io.to(this._room).to('admin').emit('status', { user: this.config.username, ownerId: this.config.ownerId, online: false });
             return;
         }
@@ -243,6 +258,7 @@ class BotInstance {
                 () => this._epoch === epoch && !this.destroyed,
                 status => { this._proxyStatus = status; this.uiLog(`SOCKS5 隧道已连接：${status.endpoint}`); }));
             this.bot = mineflayer.createBot(botOpts);
+            this._lastServerPacketAt = Date.now();
 
             // 建连/登录超时看门狗：minecraft-protocol 的 30s keepAlive 超时仅在收到首个 keep_alive 包后才生效；
             // 手机切网若卡在 TCP/FML/正版令牌阶段会导致永远挂起，这里负责自动回收并重连。
@@ -257,7 +273,8 @@ class BotInstance {
                     if (this._epoch !== epoch || this._hasSpawned || this.destroyed || this.isExplicitlyQuitting) return;
                     const sec = Math.max(1, Math.round(ms / 1000));
                     logger.warn(`[${this.config.username}] 连接/登录超时（${sec}s 未进入游戏），正在重建连接`);
-                    this.uiLog(`⚠️ 连接/登录超时（${sec}s 未进入游戏），正在重建连接…`);
+                    logger.flush();
+                    this.uiLog(`⚠️ 连接/登录超时（${sec}s 未进入游戏），正在重建连接…`, { level: 'warn', important: true });
                     this.cleanup();
                     this.handleReconnect();
                 }, ms);
@@ -275,6 +292,9 @@ class BotInstance {
             if (this.bot?._client) {
                 enableTcpKeepAlive(this.bot._client.socket);
                 this.bot._client.once('connect', () => enableTcpKeepAlive(this.bot?._client?.socket));
+                this.bot._client.on('packet', () => {
+                    this._lastServerPacketAt = Date.now();
+                });
             }
 
             // 底层封包降噪：阻断未加载区块的孤立 update_light 幽灵块；lite 假人过滤主城高频他者实体包
@@ -289,9 +309,8 @@ class BotInstance {
             }
 
             // 寻路插件按需懒加载（见 spawn）：纯挂机/钓鱼/待命的 bot 不挂载 20Hz physicsTick 与 blockUpdate 监听，
-            // 首次有模块/脚本访问 bot.pathfinder 或 bot.collectBlock 时自动加载。
+            // 首次有模块/脚本访问 bot.pathfinder 时自动加载。
             this._pathfinderLoaded = false;
-            this._collectBlockLoaded = false;
 
             // 关键：捕获 bot._client 的错误，防止崩溃
             if (this.bot._client) {
@@ -304,6 +323,7 @@ class BotInstance {
             this.bot.once('spawn', () => {
               try {
                 this._hasSpawned = true;
+                this._lastServerPacketAt = Date.now();
                 if (this._connectWatchdog) {
                     clearTimeout(this._connectWatchdog);
                     this._connectWatchdog = null;
@@ -320,13 +340,18 @@ class BotInstance {
                 // 不立即清零：稳定在线 30 秒才认为连接健康，避免"登录即被踢"的抖动循环绕过重试上限
                 if (this.stableTimer) clearTimeout(this.stableTimer);
                 this.stableTimer = setTimeout(() => {
+                    const hadRetries = this.reconnectAttempts > 0;
                     this.reconnectAttempts = 0;
                     this.reconnectBackoff = 1;
                     logger.info(`[${this.config.username}] 连接稳定，已重置重连计数`);
+                    if (hadRetries) {
+                        this.uiLog('✅ 连接已稳定，重连计数已清零', { important: true });
+                    }
                 }, 30000);
 
                 logger.info(`[${this.config.username}] 登录成功，正在挂载功能模块...`);
-                this.uiLog('✅ 已进入服务器');
+                logger.flush();
+                this.uiLog('✅ 已进入服务器', { important: true });
                 this.notifyEvent('online', '已进入服务器'); // 默认关（重连成功也算，开着会偏吵）
 
                 // 1.5 按需懒加载寻路/采集插件（仅非 lite）：此时 bot.registry 已就绪，首次访问立即同步注入；
@@ -421,12 +446,38 @@ class BotInstance {
                     pruneDistantChunks(this.bot, limit);
                 }, 30000);
                 this.timers.push(pruneTimer);
+
+                // 60s 服务器收包静默看门狗：手机休眠断网导致半开僵尸连接（socket 未报错也未触发 end）时主动重建
+                const silenceTimer = setInterval(() => {
+                    if (
+                        !this._hasSpawned ||
+                        !this.bot ||
+                        this._epoch !== epoch ||
+                        this.destroyed ||
+                        this.isExplicitlyQuitting ||
+                        this.config.settings?.autoReconnect === false
+                    ) {
+                        return;
+                    }
+                    const lastAt = this._lastServerPacketAt || this.spawnedAt || 0;
+                    if (lastAt > 0 && Date.now() - lastAt >= 60_000) {
+                        logger.warn(`[${this.config.username}] 超过 60 秒未收到服务器数据包（疑似后台半开死连接），正在重建连接`);
+                        logger.flush();
+                        this.uiLog('⚠️ 超过 60 秒未收到服务器响应，正在重建连接…', { level: 'warn', important: true });
+                        this.cleanup();
+                        this.handleReconnect();
+                    }
+                }, 20_000);
+                silenceTimer.unref?.();
+                this.timers.push(silenceTimer);
               }
             });
 
             this.setupEvents();
         } catch (err) {
             logger.error(`[${this.config.username}] 初始化失败:`, err.message);
+            logger.flush();
+            this.uiLog(`初始化失败: ${err?.message || err}`, { level: 'error', important: true });
             this.handleReconnect();
         }
     }
@@ -445,6 +496,8 @@ class BotInstance {
         if (this._forgeRetry) {
             this._forgeRetry = false;
             logger.info(`[${this.config.username}] 自动切换为 Forge 模式，1.5 秒后重连`);
+            logger.flush();
+            this.uiLog('🔄 自动切换为 Forge 模式，1.5 秒后重连…', { level: 'warn', important: true });
             this.reconnectTimer = setTimeout(() => this.init(), 1500);
             return;
         }
@@ -453,6 +506,8 @@ class BotInstance {
         if (this._versionRetry) {
             this._versionRetry = false;
             logger.info(`[${this.config.username}] 自动切换版本为 ${this._autoVersionOverride}，1.2 秒后重连`);
+            logger.flush();
+            this.uiLog(`🔄 自动切换版本为 ${this._autoVersionOverride}，1.2 秒后重连…`, { level: 'warn', important: true });
             this.reconnectTimer = setTimeout(() => this.init(), 1200);
             return;
         }
@@ -460,6 +515,8 @@ class BotInstance {
         // 用户关闭了自动重连：断线后不再重连（fatal 之外的主动选择）
         if (this.config.settings?.autoReconnect === false) {
             logger.info(`[${this.config.username}] 自动重连已关闭，断开后不重连`);
+            logger.flush();
+            this.uiLog('⏹ 自动重连已关闭，断开后不重连', { level: 'warn', important: true });
             this.io.to(this._room).to('admin').emit('bot_error', {
                 user: this.config.username,
                 ownerId: this.config.ownerId,
@@ -471,7 +528,8 @@ class BotInstance {
         // 不可恢复的断开（被ban/白名单/版本不符等）：停止重连并通知，不消耗重试次数
         if (this._fatalReason) {
             logger.error(`[${this.config.username}] 不可恢复的断开(${this._fatalReason})，停止重连`);
-            this.uiLog(`⛔ 已停止重连（不可恢复）：${this._fatalReason}`);
+            logger.flush();
+            this.uiLog(`⛔ 已停止重连（不可恢复）：${this._fatalReason}`, { level: 'error', important: true });
             this.io.to(this._room).to('admin').emit('bot_error', {
                 user: this.config.username,
                 ownerId: this.config.ownerId,
@@ -488,13 +546,16 @@ class BotInstance {
             this._maintenanceKick = false;
             const mDelay = 10 * 60; // 10 分钟
             logger.warn(`[${this.config.username}] 疑似服务器维护（白名单模式），${mDelay / 60} 分钟后重试`);
-            this.uiLog(`🛠 疑似服务器维护中（白名单/whitelist），${mDelay / 60} 分钟后自动重试`);
+            logger.flush();
+            this.uiLog(`🛠 疑似服务器维护中（白名单/whitelist），${mDelay / 60} 分钟后自动重试`, { level: 'warn', important: true });
             this.reconnectTimer = setTimeout(() => this.init(), mDelay * 1000);
             return;
         }
 
         if (this.maxReconnectAttempts > 0 && this.reconnectAttempts >= this.maxReconnectAttempts) {
             logger.error(`[${this.config.username}] 达到最大重连次数(${this.maxReconnectAttempts})，停止重连`);
+            logger.flush();
+            this.uiLog(`⛔ 达到最大重连次数（${this.maxReconnectAttempts}），已停止重连`, { level: 'error', important: true });
             this.io.to(this._room).to('admin').emit('bot_error', {
                 user: this.config.username,
                 ownerId: this.config.ownerId,
@@ -511,7 +572,8 @@ class BotInstance {
         this.reconnectBackoff = Math.min(this.reconnectBackoff * 1.5, 10);
 
         logger.info(`[${this.config.username}] 将在 ${delay.toFixed(1)}秒后重连 (第${this.reconnectAttempts}次尝试)`);
-        this.uiLog(`将在 ${delay.toFixed(1)} 秒后重连（第 ${this.reconnectAttempts} 次）`);
+        logger.flush();
+        this.uiLog(`将在 ${delay.toFixed(1)} 秒后重连（第 ${this.reconnectAttempts} 次）`, { level: 'warn', important: true });
 
         this.reconnectTimer = setTimeout(() => this.init(), delay * 1000);
     }
@@ -530,20 +592,39 @@ class BotInstance {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
             this.reconnectBackoff = 1;
-            this.uiLog('🌐 检测到网络变化，立即尝试重连…');
+            logger.info(`[${this.config.username}] 检测到网络变化，立即尝试重连`);
+            logger.flush();
+            this.uiLog('🌐 检测到网络变化，立即尝试重连…', { level: 'warn', important: true });
             this.reconnectTimer = setTimeout(() => this.init(), delayMs);
             return true;
         }
         if (!this._hasSpawned && this.bot) {
-            this.uiLog('🌐 检测到网络变化，重建连接中…');
+            logger.info(`[${this.config.username}] 检测到网络变化，重建连接中`);
+            logger.flush();
+            this.uiLog('🌐 检测到网络变化，重建连接中…', { level: 'warn', important: true });
             this.cleanup();
             this.reconnectBackoff = 1;
             this.reconnectTimer = setTimeout(() => this.init(), delayMs);
             return true;
         }
-        if (this._hasSpawned && this.bot?._client?.socket?.destroyed) {
-            this.uiLog('🌐 检测到网络变化且旧连接已失效，正在重连…');
-            this.cleanup();
+        if (this._hasSpawned && this.bot) {
+            const lastAt = this._lastServerPacketAt || this.spawnedAt || 0;
+            const staleSocket = lastAt > 0 && Date.now() - lastAt > 12_000;
+            if (this.bot?._client?.socket?.destroyed || staleSocket) {
+                logger.warn(`[${this.config.username}] 检测到网络变化且连接已失效/静默，正在重连`);
+                logger.flush();
+                this.uiLog('🌐 检测到网络变化且连接已失效/静默，正在重连…', { level: 'warn', important: true });
+                this.cleanup();
+                this.reconnectBackoff = 1;
+                this.reconnectTimer = setTimeout(() => this.init(), delayMs);
+                return true;
+            }
+            return false;
+        }
+        if (!this._hasSpawned && !this.bot) {
+            logger.info(`[${this.config.username}] 检测到网络恢复，尝试重新连接`);
+            logger.flush();
+            this.uiLog('🌐 检测到网络恢复，尝试重新连接…', { level: 'warn', important: true });
             this.reconnectBackoff = 1;
             this.reconnectTimer = setTimeout(() => this.init(), delayMs);
             return true;
@@ -564,7 +645,7 @@ class BotInstance {
         return this._mcData;
     }
 
-    // 按需懒加载 pathfinder / collectBlock：避免不寻路的挂机 bot 常驻 20Hz monitorMovement + blockUpdate 监听。
+    // 按需懒加载 pathfinder：避免不寻路的挂机 bot 常驻 20Hz monitorMovement + blockUpdate 监听。
     _installLazyPlugins(bot) {
         if (!bot) return;
         const self = this;
@@ -597,19 +678,27 @@ class BotInstance {
                 },
             });
         }
-        if (!Object.hasOwn(bot, 'collectBlock')) {
-            Object.defineProperty(bot, 'collectBlock', {
-                configurable: true,
-                enumerable: true,
-                get() {
-                    if (self.destroyed || self._cleaningUp || self.bot !== bot) return undefined;
-                    delete bot.collectBlock;
-                    const collectBlock = require('mineflayer-collectblock').plugin;
-                    bot.loadPlugin(collectBlock);
-                    self._collectBlockLoaded = true;
-                    return bot.collectBlock;
-                },
-            });
+    }
+
+    /** 返回当前驱动 GUI 窗口的自动任务来源；人工交互返回 null。 */
+    getAutoGuiSource() {
+        if (Array.isArray(this._autoGuiStack) && this._autoGuiStack.length > 0) {
+            return String(this._autoGuiStack[this._autoGuiStack.length - 1]);
+        }
+        if (this._runningScript?.name) return `脚本：${this._runningScript.name}`;
+        if (this._customJs?.name) return `JS：${this._customJs.name}`;
+        if (this._fishValuationProcess) return '库存估值';
+        return null;
+    }
+
+    /** 在自动 GUI 上下文中执行操作，结束后自动退栈。 */
+    async withAutoGui(label, fn) {
+        this._autoGuiStack = this._autoGuiStack || [];
+        this._autoGuiStack.push(String(label || '自动任务'));
+        try {
+            return await fn();
+        } finally {
+            this._autoGuiStack.pop();
         }
     }
 
@@ -756,7 +845,7 @@ class BotInstance {
         this._rawPhysicsEnabled = undefined;
         this._pathfinderLoaded = false;
         this._pathfinderPhysicsListeners = undefined;
-        this._collectBlockLoaded = false;
+        this._autoGuiStack = [];
         this._cachedMovements = null;
         this._cachedMovementsBot = null;
         this._cachedMovementsVer = null;
@@ -764,6 +853,7 @@ class BotInstance {
         this._signScanCache = null;
         this._dragonCore = null;
         this._dragonCoreClient = null;
+        this._lastServerPacketAt = 0;
 
         // 5. 清理bot实例
         if (this.bot) {
@@ -783,9 +873,13 @@ class BotInstance {
                 // 忽略quit失败
             }
             try {
-                // 同步补发 'end'：quit() 走异步关闭套接字，若立刻 removeAllListeners 会错过异步 'end'。
-                // physics.js / digging.js 的 cleanup 均幂等，重复触发安全。
-                bot.emit('end', 'cleanup');
+                // 同步补发 'end'（逐个隔离 try/catch）：quit() 走异步关闭套接字，若立刻 removeAllListeners 会错过异步 'end'。
+                // physics.js / digging.js 的 cleanup 均幂等，且单个扩展回调抛错不应阻断其余清理回调。
+                for (const onEnd of bot.listeners('end')) {
+                    try {
+                        onEnd.call(bot, 'cleanup');
+                    } catch (_e) { /* 单个收尾失败不影响其余 */ }
+                }
             } catch (_e) { /* ignore */ }
             // 显式卸载全部世界区块列并清空实体/玩家表，帮助 V8 立刻回收大块缓冲区
             try { unloadAllChunks(bot); } catch (_e) { /* ignore */ }
@@ -816,11 +910,15 @@ class BotInstance {
         this.reconnectAttempts = 0;
         this.reconnectBackoff = 1;
         this.cleanup();
+        logger.info(`[${this.config.username}] 已停止机器人`);
+        logger.flush();
+        this.uiLog('⏹ 已停止机器人', { important: true });
         this.io.to(this._room).to('admin').emit('status', { user: this.config.username, ownerId: this.config.ownerId, online: false });
     }
 
     reconnect() {
         logger.info(`[${this.config.username}] 手动重连请求`);
+        logger.flush();
         this.isExplicitlyQuitting = false;
         this.destroyed = false;         // 手动重连：撤销 stop() 的销毁标记
         this._fatalReason = null;       // 手动重连：清除致命标记，重新尝试
@@ -838,8 +936,24 @@ class BotInstance {
         this.reconnectAttempts = 0;
         this.reconnectBackoff = 1;
         this.cleanup();
+        this.uiLog('🔄 手动触发重连…', { important: true });
         // 句柄入 this.reconnectTimer（cleanup 会清它）：随后的 stop()/delete 能取消，杜绝已停止的 bot 被复活(CORE-1)
         this.reconnectTimer = setTimeout(() => this.init(), 1000);
+    }
+
+    // 一键停止所有「主动行为」的持久化：把正在运行的常驻开关写入 settings 并落盘，防断线重连后自行恢复
+    persistStopped() {
+        const s = this.config.settings;
+        if (!s) return;
+        if (s.combat) s.combat = false;
+        if (s.fishing) s.fishing = false;
+        if (s.autoFarm) s.autoFarm = undefined;
+        for (const key of ['autoMine', 'mobHunter', 'follow', 'trash_cleaner', 'autoUse']) {
+            const v = s[key];
+            if (v && typeof v === 'object') v.active = false;
+            else if (v) s[key] = false;
+        }
+        this.saveConfig();
     }
 
     // 一键停止所有「主动行为」：脚本 + 正在执行的功能模块 + 移动/操控。
@@ -864,6 +978,7 @@ class BotInstance {
         // rawMove（直发坐标包）不走 pathfinder/控制键，_rawTick 每 100ms 按 _raw 状态直发 position 包，
         // 不显式停的话「一键停止」按不住它——bot 以 4.3m/s 继续走且物理保持关闭
         try { this.stopRawMove?.(); } catch (_e) { /* ignore */ }
+        try { this.persistStopped(); } catch (_e) { /* ignore */ }
         // scheduler（定时脚本）有意不动——到点运行不受影响
         try { this.uiLog?.('⏹ 已停止所有操作（定时脚本保留，到点照常运行）'); } catch (_e) { /* ignore */ }
         return { success: true };

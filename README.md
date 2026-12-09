@@ -22,7 +22,7 @@ Minecraft 挂机机器人控制台，引擎 24/7 跑在 Docker 上，Windows / A
 
 这是 SteveDeck 和大多数 MC bot 的根本区别：
 
-- **3D 实时视角** — 基于 prismarine-viewer 的浏览器内 Minecraft 画面，第一 / 第三人称切换，点击地面走位
+- **3D 实时视角** — 自研轻量 WebGL1 浏览器内 Minecraft 画面（单端口二进制压缩流，第一 / 第三人称切换，点击地面走位，实体名牌与皮肤渲染）
 - **键盘直控** — WASD 移动、空格跳跃、Shift 潜行，像在玩 MC
 - **背包管理** — 完整背包界面，拖拽 / 丢弃 / 使用物品 / 装备武器防具，不改主手还原
 - **GUI 窗口** — 打开箱子、村民交易、服务器菜单，点击槽位操作，支持按名字/Lore 搜索按钮
@@ -109,7 +109,7 @@ Minecraft 挂机机器人控制台，引擎 24/7 跑在 Docker 上，Windows / A
 | 方式 | 说明 |
 |---|---|
 | **Windows 桌面** | Tauri 2 原生应用，内置引擎开箱即用，支持静默自动更新 |
-| **Android 独立挂机版** | 自包含 APK（内置精简引擎 + 前台服务，不含 3D 视角），专为云手机/闲置挂机机设计，安装即可直接挂机 |
+| **Android 独立挂机版** | 自包含 APK（内置精简引擎 + 自研轻量 3D 视角 + 前台服务），专为云手机/闲置挂机机设计，安装即可直接挂机 |
 | **Android 遥控壳** | Tauri 2 轻量客户端（纯远程遥控） |
 | **手机浏览器** | 引擎内置网页客户端 `http://<IP>:8723/`，支持 PWA |
 | **扫码** | 引擎启动打印二维码 + 连接串 `mcbot://host:port?token=xxx` |
@@ -177,16 +177,15 @@ pnpm -C apps/desktop tauri build
 SteveDeck 站在 [PrismarineJS](https://github.com/PrismarineJS) 生态的肩膀上，引擎核心由这些优秀的开源项目驱动：
 
 - [**mineflayer**](https://github.com/PrismarineJS/mineflayer) — 强大的 Minecraft 机器人框架，本项目的引擎基石
-- [**prismarine-viewer**](https://github.com/PrismarineJS/prismarine-viewer) — 浏览器内 3D 实时视角渲染
 - [**mineflayer-pathfinder**](https://github.com/PrismarineJS/mineflayer-pathfinder) — A* 寻路
 - [**minecraft-data**](https://github.com/PrismarineJS/minecraft-data) — 跨版本游戏数据
 
 桌面端由 [Tauri](https://tauri.app) 构建。感谢这些项目的维护者们。
 
-本项目的大量架构设计、编码与文档,由 Anthropic 的 [Claude Code](https://claude.com/claude-code) 协作完成 —— 感谢 **Claude Opus 4.8** 与 **Fable 5**。
+本项目的架构设计、编码、调试与文档由多位 AI 编程助手协作完成 —— 感谢 Anthropic 的 [Claude Code](https://claude.com/claude-code)（**Claude Opus 4.8** 与 **Fable 5**）、Google DeepMind 的 **Antigravity (Gemini)**，以及 OpenAI 的 **Codex / GPT**。
 
 ## 📝 License
 
 **[非商业许可](LICENSE)** — 个人 / 学习 / 研究 / 非营利用途免费使用、修改、分发；**商业用途需事先取得作者书面授权**（销售、付费产品/服务、商业盈利运营等）。商业授权请通过本仓库联系作者。
 
-> 第三方依赖（mineflayer、prismarine-viewer 等）各自采用其原有开源协议（多为 MIT），本协议不改变这些组件的授权条款。
+> 第三方依赖（mineflayer、mineflayer-pathfinder 等）各自采用其原有开源协议（多为 MIT），本协议不改变这些组件的授权条款。

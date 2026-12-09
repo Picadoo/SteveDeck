@@ -6,15 +6,13 @@ import type { HandshakeAuth } from "@mcbot/protocol";
 import { botManager } from "../botManager";
 import { getVersionVisualMap, type VersionVisualMap } from "./blockVisuals";
 import { packChunkColumn, resolveBlockUpdateVisualId } from "./chunkPacker";
-
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const { entityDisplayName, hologramNameFor, isArmorStand, stripMcCodes } = require("../utils/entityName");
+import { createEntitySyncState, round2, round3, syncViewerEntities, type EntitySyncState } from "./entitySync";
 
 /**
  * 极简自研 3D 视角服务端（单端口、零 prismarine-viewer、二进制压缩流）：
  *  - 复用引擎主端口的 Socket.IO `/viewer` 命名空间，共享令牌鉴权与限流，不再需要 8800-8803 端口池；
  *  - 区块采用「局部调色板位打包 + deflateRaw」二进制流式推送（由近及远螺旋加载），较原版省流量 95%+；
- *  - 实体与位置 10 Hz 合帧节流 + 视距裁剪 + 静止去噪，屏蔽无用盔甲架/经验球；
+ *  - 实体与位置 10 Hz 合帧节流 + 视距裁剪 + 静止去噪，屏蔽无用盔甲架/经验球，并在全息名牌延迟到达时自动补发；
  *  - 玩家真实皮肤经主引擎 `/api/viewer/skin/:botId/:username` 缓存代理（防浏览器 CORS）。
  */
 
@@ -28,20 +26,6 @@ const CHUNK_BATCH_SIZE = 4;
 const CHUNK_BATCH_DELAY_MS = 12;
 const FRAME_INTERVAL_MS = 100; // 10 Hz
 const BLOCK_FLUSH_MS = 50;
-
-// 忽略的纯装饰/噪音实体
-const IGNORED_ENTITIES = new Set([
-  "armor_stand",
-  "experience_orb",
-  "area_effect_cloud",
-  "item_frame",
-  "glow_item_frame",
-  "painting",
-  "marker",
-  "text_display",
-  "block_display",
-  "item_display",
-]);
 
 function clampDist(v: unknown): number {
   const n = Number(v);
@@ -60,91 +44,10 @@ function spiralOffsets(radius: number): Array<[number, number]> {
   return out;
 }
 
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
-
-function round3(n: number): number {
-  return Math.round(n * 1000) / 1000;
-}
-
-// 实体类别编码（供前端按类型选造型/配色）
-// 0=player, 1=hostile, 2=passive, 3=item, 4=other
-const HOSTILE_HINTS = [
-  "zombie",
-  "skeleton",
-  "creeper",
-  "spider",
-  "enderman",
-  "witch",
-  "slime",
-  "phantom",
-  "drowned",
-  "pillager",
-  "vindicator",
-  "ravager",
-  "blaze",
-  "ghast",
-  "piglin",
-  "hoglin",
-  "warden",
-  "wither",
-  "dragon",
-  "shulker",
-  "guardian",
-  "magma",
-  "silverfish",
-  "vex",
-];
-const PASSIVE_HINTS = [
-  "cow",
-  "pig",
-  "sheep",
-  "chicken",
-  "villager",
-  "horse",
-  "donkey",
-  "wolf",
-  "cat",
-  "ocelot",
-  "rabbit",
-  "fox",
-  "bee",
-  "turtle",
-  "squid",
-  "dolphin",
-  "iron_golem",
-  "snow_golem",
-  "allay",
-  "axolotl",
-  "goat",
-  "frog",
-  "camel",
-  "llama",
-  "panda",
-  "parrot",
-];
-
-function classifyEntity(e: any): number {
-  const name = String(e?.name || "").toLowerCase();
-  if (e?.type === "player" || name === "player") return 0;
-  if (name === "item" || e?.type === "object" || e?.objectType === "Item") return 3;
-  if (HOSTILE_HINTS.some((h) => name.includes(h))) return 1;
-  if (PASSIVE_HINTS.some((h) => name.includes(h))) return 2;
-  return 4;
-}
-
 function getSkinUrl(bot: any, username: string | undefined): string | null {
   if (!username || !bot?.players) return null;
   const url = bot.players[username]?.skinData?.url;
   return typeof url === "string" && /^https?:\/\//.test(url) ? url : null;
-}
-
-interface TrackedEntityState {
-  x: number;
-  y: number;
-  z: number;
-  yaw: number;
 }
 
 interface ViewerSession {
@@ -162,9 +65,12 @@ interface ViewerSession {
   queueTimer: ReturnType<typeof setTimeout> | null;
   frameTimer: ReturnType<typeof setInterval> | null;
   blockFlushTimer: ReturnType<typeof setTimeout> | null;
-  pendingBlocks: number[]; // [x, y, z, visualId, ...]
+  pendingBlocks: Map<string, [number, number, number, number]>; // key -> [x, y, z, visualId]
   lastSelf: [number, number, number, number, number] | null;
-  knownEntities: Map<number, TrackedEntityState>;
+  entitySync: EntitySyncState;
+  paused: boolean;
+  pausedDirtyChunks: Set<string>;
+  frameTick: number;
   cleanup: () => void;
 }
 
@@ -195,13 +101,30 @@ export interface ViewerAuthDeps {
 }
 
 export function registerViewerServer(app: Express, io: IOServer, authDeps: ViewerAuthDeps): void {
-  // ===== 玩家皮肤缓存代理（无 CORS 烦恼，10 分钟内存缓存） =====
+  // ===== 玩家皮肤缓存代理（无 CORS 烦恼，10 分钟内存缓存；Citizens 移除 player_info 后按 botId:username 兜底保留皮肤 URL） =====
   const skinCache = new Map<string, { buf: Buffer; at: number }>();
+  const skinUrlMemo = new Map<string, string>();
+  const resolveSkinUrl = (botId: string, bot: any, username: string | undefined): string | null => {
+    if (!username) return null;
+    const key = `${botId}:${username}`;
+    const live = getSkinUrl(bot, username);
+    if (live) {
+      if (skinUrlMemo.has(key)) skinUrlMemo.delete(key);
+      else if (skinUrlMemo.size >= 512) {
+        const oldest = skinUrlMemo.keys().next().value;
+        if (oldest !== undefined) skinUrlMemo.delete(oldest);
+      }
+      skinUrlMemo.set(key, live);
+      return live;
+    }
+    return skinUrlMemo.get(key) || null;
+  };
+
   app.get("/api/viewer/skin/:botId/:username", (req: Request, res: Response): void => {
     const botId = String(req.params.botId || "");
     const username = String(req.params.username || "");
     const inst = botManager.getInstance(botId);
-    const url = getSkinUrl(inst?.bot, username);
+    const url = resolveSkinUrl(botId, inst?.bot, username);
     if (!url) {
       res.status(404).end();
       return;
@@ -280,6 +203,7 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
     };
 
     const enqueueChunk = (s: ViewerSession, cx: number, cz: number) => {
+      if (s.paused) return;
       const key = `${cx},${cz}`;
       if (s.sentChunks.has(key) || s.queuedSet.has(key)) return;
       s.queuedSet.add(key);
@@ -288,10 +212,10 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
     };
 
     const pumpChunks = (s: ViewerSession) => {
-      if (s.queueTimer || s.chunkQueue.length === 0) return;
+      if (s.paused || s.queueTimer || s.chunkQueue.length === 0) return;
       const runBatch = () => {
         s.queueTimer = null;
-        if (session !== s || !socket.connected || !s.bot?.world) return;
+        if (session !== s || s.paused || !socket.connected || !s.bot?.world) return;
         let sent = 0;
         while (sent < CHUNK_BATCH_SIZE && s.chunkQueue.length > 0) {
           const [cx, cz] = s.chunkQueue.shift()!;
@@ -311,7 +235,7 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
             /* 单个坏区块不中断整条流 */
           }
         }
-        if (s.chunkQueue.length > 0 && session === s && socket.connected) {
+        if (!s.paused && s.chunkQueue.length > 0 && session === s && socket.connected) {
           s.queueTimer = setTimeout(runBatch, CHUNK_BATCH_DELAY_MS);
         }
       };
@@ -325,11 +249,12 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
       s.centerCx = cx;
       s.centerCz = cz;
 
-      // 1. 卸载超出视距的已发区块
+      // 1. 卸载超出视距 + 1 格迟滞区的已发区块（避免跨区块边界来回晃动反复重传）
+      const unloadRadius = s.viewDistance + 1;
       const toUnload: Array<[number, number]> = [];
       for (const key of s.sentChunks) {
         const [kx, kz] = key.split(",").map(Number);
-        if (Math.abs(kx - cx) > s.viewDistance || Math.abs(kz - cz) > s.viewDistance) {
+        if (Math.abs(kx - cx) > unloadRadius || Math.abs(kz - cz) > unloadRadius) {
           s.sentChunks.delete(key);
           toUnload.push([kx, kz]);
         }
@@ -337,6 +262,8 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
       if (toUnload.length > 0) {
         socket.emit("viewer:unload", toUnload);
       }
+
+      if (s.paused) return;
 
       // 2. 按螺旋由近及远入队缺失区块
       for (const [dx, dz] of spiralOffsets(s.viewDistance)) {
@@ -346,21 +273,27 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
 
     const flushPendingBlocks = (s: ViewerSession) => {
       s.blockFlushTimer = null;
-      if (session !== s || !socket.connected || s.pendingBlocks.length === 0) return;
-      const arr = s.pendingBlocks;
-      s.pendingBlocks = [];
-      const buf = Buffer.allocUnsafe(arr.length * 4);
-      for (let i = 0; i < arr.length; i++) {
-        buf.writeInt32LE(arr[i], i * 4);
+      if (session !== s || s.paused || !socket.connected || s.pendingBlocks.size === 0) return;
+      const entries = Array.from(s.pendingBlocks.values());
+      s.pendingBlocks.clear();
+      const buf = Buffer.allocUnsafe(entries.length * 16);
+      for (let i = 0; i < entries.length; i++) {
+        const [bx, by, bz, vid] = entries[i];
+        const base = i * 16;
+        buf.writeInt32LE(bx, base);
+        buf.writeInt32LE(by, base + 4);
+        buf.writeInt32LE(bz, base + 8);
+        buf.writeInt32LE(vid, base + 12);
       }
       socket.emit("viewer:blocks", buf);
     };
 
     const pushFrame = (s: ViewerSession) => {
-      if (session !== s || !socket.connected || !s.bot?.entity) return;
+      if (session !== s || s.paused || !socket.connected || !s.bot?.entity) return;
       const e = s.bot.entity;
       const p = e.position;
       if (!p) return;
+      s.frameTick++;
 
       // 检测是否跨区块
       const ncx = Math.floor(p.x / 16);
@@ -392,105 +325,15 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
 
       // 视距内实体（以方圆 viewDistance*16 + 12 格为界，极省带宽）
       const maxDistSq = (s.viewDistance * 16 + 12) ** 2;
-      const added: Array<[number, number, number, number, number, number, number, number, string, number, string?]> = [];
-      const moved: Array<[number, number, number, number, number]> = [];
-      const seenIds = new Set<number>();
-
       const rawEntities = Object.values(s.bot.entities || {}) as any[];
-      // 先收集附近带名牌的盔甲架全息文字（仅用于补充 NPC/生物显示名，盔甲架本体不下发渲染）
-      const stands: Array<{ pos: any; name: string }> = [];
-      for (const ent of rawEntities) {
-        if (!ent || ent === e || !ent.position || !isArmorStand(ent)) continue;
-        const dx = ent.position.x - p.x;
-        const dz = ent.position.z - p.z;
-        if (dx * dx + dz * dz > maxDistSq) continue;
-        const sn = entityDisplayName(ent, "");
-        if (sn) stands.push({ pos: ent.position, name: sn });
-      }
-
-      for (const ent of rawEntities) {
-        if (!ent || ent === e || !ent.position) continue;
-        const ename = String(ent.name || "").toLowerCase();
-        if (IGNORED_ENTITIES.has(ename)) continue;
-
-        const dx = ent.position.x - p.x;
-        const dz = ent.position.z - p.z;
-        if (dx * dx + dz * dz > maxDistSq) continue;
-
-        const id = Number(ent.id);
-        if (!Number.isFinite(id)) continue;
-        seenIds.add(id);
-
-        const ex = round2(ent.position.x);
-        const ey = round2(ent.position.y);
-        const ez = round2(ent.position.z);
-        const eyaw = round3(ent.yaw || 0);
-
-        const prev = s.knownEntities.get(id);
-        if (!prev) {
-          s.knownEntities.set(id, { x: ex, y: ey, z: ez, yaw: eyaw });
-          const kind = classifyEntity(ent);
-          const w = round2(Number(ent.width) || (kind === 3 ? 0.35 : 0.6));
-          const h = round2(Number(ent.height) || (kind === 3 ? 0.35 : 1.8));
-          const skinLookupName = kind === 0 ? String(ent.username || "") : "";
-          const hasSkin = kind === 0 && getSkinUrl(s.bot, skinLookupName) ? 1 : 0;
-
-          let displayName = "";
-          if (kind === 0) {
-            const holo = hologramNameFor(ent, stands) || "";
-            const custom = entityDisplayName(ent, "");
-            const rawUser = stripMcCodes(skinLookupName).trim();
-            const cleanCustom = /^cit-[0-9a-f]+$/i.test(custom) ? "" : custom;
-            const cleanUser = /^cit-[0-9a-f]+$/i.test(rawUser) ? "" : rawUser;
-            displayName = (holo || cleanCustom || cleanUser || "NPC").slice(0, 32);
-          } else if (kind !== 3) {
-            const holo = hologramNameFor(ent, stands) || "";
-            const rawCustom = ent.metadata?.[2] != null || ent.customName != null ? entityDisplayName(ent, "") : "";
-            const cleanCustom = /^cit-[0-9a-f]+$/i.test(rawCustom) ? "" : rawCustom;
-            if (holo || cleanCustom) {
-              displayName = (holo || cleanCustom).slice(0, 32);
-            } else if (ename === "villager") {
-              displayName = "村民";
-            }
-          }
-
-          const tuple: [number, number, number, number, number, number, number, number, string, number, string?] = [
-            id,
-            kind,
-            ex,
-            ey,
-            ez,
-            eyaw,
-            w,
-            h,
-            displayName,
-            hasSkin,
-          ];
-          if (hasSkin && skinLookupName && skinLookupName !== displayName) {
-            tuple.push(skinLookupName);
-          }
-          added.push(tuple);
-        } else if (
-          Math.abs(ex - prev.x) >= 0.03 ||
-          Math.abs(ey - prev.y) >= 0.03 ||
-          Math.abs(ez - prev.z) >= 0.03 ||
-          Math.abs(eyaw - prev.yaw) >= 0.05
-        ) {
-          prev.x = ex;
-          prev.y = ey;
-          prev.z = ez;
-          prev.yaw = eyaw;
-          moved.push([id, ex, ey, ez, eyaw]);
-        }
-      }
-
-      const removed: number[] = [];
-      for (const id of s.knownEntities.keys()) {
-        if (!seenIds.has(id)) {
-          s.knownEntities.delete(id);
-          removed.push(id);
-        }
-      }
+      const { added, moved, removed } = syncViewerEntities(
+        s.entitySync,
+        rawEntities,
+        e,
+        maxDistSq,
+        (uname) => !!resolveSkinUrl(s.botId, s.bot, uname),
+        s.frameTick,
+      );
 
       if (selfChanged || added.length > 0 || moved.length > 0 || removed.length > 0) {
         const frame: Record<string, unknown> = {};
@@ -539,9 +382,9 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
           const lcx = Math.floor(chunkPos.x / 16);
           const lcz = Math.floor(chunkPos.z / 16);
           if (Math.abs(lcx - session.centerCx) <= session.viewDistance && Math.abs(lcz - session.centerCz) <= session.viewDistance) {
-            // 新加载或重刷区块：移除旧已发标记并重新排队
+            // 新加载或重刷区块：移除旧已发标记并重新排队（暂停期间留给 resume 时统一同步）
             session.sentChunks.delete(`${lcx},${lcz}`);
-            enqueueChunk(session, lcx, lcz);
+            if (!session.paused) enqueueChunk(session, lcx, lcz);
           }
         };
 
@@ -551,9 +394,19 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
           if (!bp) return;
           const bcx = Math.floor(bp.x / 16);
           const bcz = Math.floor(bp.z / 16);
-          if (!session.sentChunks.has(`${bcx},${bcz}`)) return;
+          const chunkKey = `${bcx},${bcz}`;
+          if (!session.sentChunks.has(chunkKey)) return;
           const vid = resolveBlockUpdateVisualId(newBlock, visualMap);
-          session.pendingBlocks.push(bp.x | 0, bp.y | 0, bp.z | 0, vid);
+          // 跳过视觉效果完全相同的纯状态跳变（水流等级/红石信号/作物生长）
+          if (oldBlock && resolveBlockUpdateVisualId(oldBlock, visualMap) === vid) return;
+          if (session.paused) {
+            if (session.pausedDirtyChunks.size < 64) session.pausedDirtyChunks.add(chunkKey);
+            return;
+          }
+          const bx = bp.x | 0;
+          const by = bp.y | 0;
+          const bz = bp.z | 0;
+          session.pendingBlocks.set(`${bx},${by},${bz}`, [bx, by, bz, vid]);
           if (!session.blockFlushTimer) {
             session.blockFlushTimer = setTimeout(() => {
               if (session) flushPendingBlocks(session);
@@ -583,9 +436,12 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
           queueTimer: null,
           frameTimer: null,
           blockFlushTimer: null,
-          pendingBlocks: [],
+          pendingBlocks: new Map(),
           lastSelf: null,
-          knownEntities: new Map(),
+          entitySync: createEntitySyncState(),
+          paused: false,
+          pausedDirtyChunks: new Set(),
+          frameTick: 0,
           cleanup: () => {
             if (s.queueTimer) clearTimeout(s.queueTimer);
             if (s.frameTimer) clearInterval(s.frameTimer);
@@ -617,7 +473,7 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
           palette: Buffer.from(visualMap.paletteBytes),
           self: {
             username: uname,
-            hasSkin: !!getSkinUrl(bot, uname),
+            hasSkin: !!resolveSkinUrl(botId, bot, uname),
             x: round2(pos.x),
             y: round2(pos.y),
             z: round2(pos.z),
@@ -640,6 +496,31 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
       const next = clampDist(payload?.viewDistance);
       if (next === session.viewDistance) return;
       session.viewDistance = next;
+      syncVisibleChunks(session);
+    });
+
+    socket.on("viewer:pause", () => {
+      if (!session) return;
+      session.paused = true;
+      if (session.queueTimer) {
+        clearTimeout(session.queueTimer);
+        session.queueTimer = null;
+      }
+      if (session.blockFlushTimer) {
+        clearTimeout(session.blockFlushTimer);
+        session.blockFlushTimer = null;
+      }
+      session.pendingBlocks.clear();
+    });
+
+    socket.on("viewer:resume", () => {
+      if (!session?.paused) return;
+      session.paused = false;
+      for (const ck of session.pausedDirtyChunks) {
+        session.sentChunks.delete(ck);
+      }
+      session.pausedDirtyChunks.clear();
+      pushFrame(session);
       syncVisibleChunks(session);
     });
 

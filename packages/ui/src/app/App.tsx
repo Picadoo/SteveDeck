@@ -121,6 +121,7 @@ export default function App() {
             )}
           >
             <Sidebar
+              visible={navOpen}
               onNavigate={() => {
                 if (!isDesktop()) setNavOpen(false); // 仅移动端选号后自动收抽屉
               }}

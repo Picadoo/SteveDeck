@@ -30,6 +30,10 @@ function triggerCondition(trigger, state) {
       }
       return false;
     }
+    case 'mob_near':
+      return Array.isArray(state.mobs) && state.mobs.some((m) =>
+        m.dist <= (trigger.range || 4) && (!trigger.keyword || String(m.name).includes(trigger.keyword)),
+      );
     default:
       return false;
   }

@@ -63,6 +63,21 @@ module.exports = (botInstance) => {
   };
   task._effectsByName = effectsByName; // 暴露给单测
 
+  // 身边的怪（按距离排序）：给 mob_near 触发判断、放技能前转身对准用
+  const nearbyMobs = () => {
+    const me = bot.entity?.position;
+    if (!me) return [];
+    return Object.values(bot.entities || {})
+      .filter((e) => e && e.type === 'mob' && e.position)
+      .map((e) => ({
+        entity: e,
+        dist: e.position.distanceTo(me),
+        name: String(e.metadata?.[2] || e.displayName || e.name || '').replace(/§./g, ''),
+      }))
+      .filter((m) => m.dist <= 16)
+      .sort((a, b) => a.dist - b.dist);
+  };
+
   // 执行一次「使用」：占身体锁 → 存所选热键 → (潜行) → 装备目标 → 右键 → 等 → 复位。
   const performUse = async (rule, item) => {
     // 个别服务器的礼包右键是瞬时动作，允许规则单独缩短占用时间；
@@ -84,6 +99,15 @@ module.exports = (botInstance) => {
       if (!slotItem) return;
       await bot.equip(slotItem, 'hand');
       if (sneak) bot.setControlState('sneak', true);
+      // 「附近有怪」触发的技能：先转身对准最近那只（按关键字）
+      if (rule.trigger?.type === 'mob_near') {
+        const t = nearbyMobs().find((m) => !rule.trigger.keyword || m.name.includes(rule.trigger.keyword));
+        if (t) {
+          try {
+            await bot.lookAt(t.entity.position.offset(0, (t.entity.height || 1.8) / 2, 0), true);
+          } catch (_e) { /* ignore */ }
+        }
+      }
       try { bot.activateItem(); } catch (_e) { /* ignore */ }
       await sleep(Math.max(0, useBusyMs - 200));
       try { bot.deactivateItem(); } catch (_e) { /* ignore */ }
@@ -108,6 +132,7 @@ module.exports = (botInstance) => {
         food: bot.food,
         health: bot.health,
         effects: effectsByName(), // 已转成按名字键
+        mobs: nearbyMobs(),
       };
       const hasItem = (rule) => !!matchItem(items, rule.match);
       const rule = evaluateRules(task.rules, state, task.cooldowns, hasItem);

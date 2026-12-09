@@ -178,7 +178,8 @@ export interface AutoUseRule {
     | { type: "food_below"; value: number }
     | { type: "health_below"; value: number }
     | { type: "effect_missing"; effect: string; minRemainSec?: number }
-    | { type: "interval"; everySec: number };
+    | { type: "interval"; everySec: number }
+    | { type: "mob_near"; range?: number; keyword?: string };
   match: { by: "name" | "category" | "displayName" | "slot"; value: string | number };
   method: "air" | "sneak_air" | "block" | "entity";
   cooldownSec?: number;
@@ -348,6 +349,10 @@ export interface WindowState {
   slots: (WindowSlot | null)[];
   /** 光标上正拿着的物品（拿起/拖动中）；空手为 null。前端据此显示「手里拿着 X，点目标格放下」 */
   cursor?: WindowSlot | null;
+  /** 是否由脚本 / 自定义 JS / 后台自动任务打开或操作（前端据此不强行弹遮罩打断切号） */
+  automated?: boolean;
+  /** 打开/操作该界面的自动任务来源说明（如「脚本：开箱」「JS：xxx」） */
+  automatedBy?: string | null;
 }
 
 /** 列表/看板用的精简状态 */
@@ -405,6 +410,8 @@ export interface ChatSegment {
 }
 
 export interface LogLine {
+  /** 引擎侧分配的单调日志编号（可选）：断线重连历史回放与增量去重用 */
+  eid?: number;
   time: string;
   text: string;
   level?: "info" | "warn" | "error" | "chat" | "actionbar";
@@ -440,6 +447,8 @@ export const ServerEvents = {
   ENGINE_INFO: "engine:info",
   /** 全量机器人快照 */
   BOTS_SNAPSHOT: "bots:snapshot",
+  /** 后台持续记录的每个机器人近期日志历史（连接/重连时回放） */
+  BOT_LOGS_HISTORY: "bots:logs",
   /** 单机器人状态（增量） */
   BOT_STATUS: "bot:status",
   /** 机器人被删除 */
@@ -471,6 +480,7 @@ export const ServerEvents = {
 export interface ServerToClientPayloads {
   [ServerEvents.ENGINE_INFO]: { version: string; protocolVersion: number };
   [ServerEvents.BOTS_SNAPSHOT]: { bots: BotSummary[] };
+  [ServerEvents.BOT_LOGS_HISTORY]: { logs: Record<BotId, LogLine[]> };
   [ServerEvents.BOT_STATUS]: { bot: BotStatus };
   [ServerEvents.BOT_DELETED]: { id: BotId };
   [ServerEvents.BOT_LOG]: { id: BotId; line: LogLine };
@@ -480,7 +490,7 @@ export interface ServerToClientPayloads {
   [ServerEvents.WINDOW_OPEN]: { user: string; window: WindowState; _bid?: BotId };
   [ServerEvents.WINDOW_CLOSE]: { user: string; _bid?: BotId };
   [ServerEvents.WINDOW_UPDATE]: { user: string; window: WindowState; _bid?: BotId };
-  [ServerEvents.BOT_ERROR]: { id: BotId; error: string };
+  [ServerEvents.BOT_ERROR]: { id: BotId; error: string; eid?: number };
   [ServerEvents.SCRIPT_STATUS]: { user: string; name: string; status: "running" | "stopped" | "rejected"; detail?: string; _bid?: BotId };
   [ServerEvents.SCRIPT_PROGRESS]: { user: string; path: (string | number)[]; action: string; loopIter?: number; _bid?: BotId };
   [ServerEvents.SCRIPT_ERROR]: { user: string; path: string | (string | number)[]; action: string; message: string; _bid?: BotId };

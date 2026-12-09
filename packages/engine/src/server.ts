@@ -21,6 +21,7 @@ import { loadAiConfig, saveAiConfig, generateScript, runAgent } from "./ai/gener
 import { loadNotifyConfig, saveNotifyConfig, sendNotification } from "./notify/webhook";
 import { registerTextureRoutes } from "./textures/icons";
 import { registerViewerServer } from "./viewer/viewerServer";
+import { createHttpCompressMiddleware } from "./net/httpCompress";
 
 // 版本单一来源：引擎 package.json（发版时只改它，/health、engine:info、connection-info 全跟着走）
 export const ENGINE_VERSION: string = (() => {
@@ -61,6 +62,7 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
 
   const app = express();
   app.use(cors());
+  app.use(createHttpCompressMiddleware());
   app.use(express.json({ limit: "2mb" }));
 
   // 鉴权限流(CORE-6)：挂在所有「需要令牌」的 HTTP 路由前，按来源 IP 限速令牌尝试，
@@ -337,8 +339,9 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
 
   // ===== 网页客户端：UI 构建产物直接从引擎端口送出（注册在所有 API 路由之后，不抢路径）=====
   if (uiDist) {
-    // 3D 视角图集强缓存（~62KB，下载一次后 30 天内 0 网络请求）
+    // 3D 视角图集与 Vite 哈希资源强缓存（30 天内 0 重复请求）
     app.use("/viewer", express.static(path.join(uiDist, "viewer"), { maxAge: "30d", immutable: true }));
+    app.use("/assets", express.static(path.join(uiDist, "assets"), { maxAge: "30d", immutable: true }));
     app.use(express.static(uiDist, { maxAge: "1h", index: "index.html" }));
     // SPA 回退：非 API/socket/贴图 的 GET+期望 HTML 请求一律回 index.html（刷新/深链不 404）。
     // 启动时读入内存缓存，避免每次页面刷新同步读盘（express5 sendFile 对绝对路径有怪异 NotFound）。

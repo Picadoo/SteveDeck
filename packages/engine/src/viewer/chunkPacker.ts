@@ -21,7 +21,17 @@ import type { VersionVisualMap } from "./blockVisuals";
 // 复用临时缓冲区（单线程 Node.js 安全，避免频繁 GC）
 const tmpVisuals = new Uint16Array(4096);
 const tmpLocalIdx = new Uint16Array(4096);
+let tmpV2L = new Int16Array(2048).fill(-1);
 const tmpPos = new Vec3(0, 0, 0);
+
+function ensureV2LCapacity(vid: number): void {
+  if (vid < tmpV2L.length) return;
+  let nextLen = tmpV2L.length;
+  while (nextLen <= vid) nextLen *= 2;
+  const next = new Int16Array(nextLen).fill(-1);
+  next.set(tmpV2L);
+  tmpV2L = next;
+}
 
 export function getVisualIdAt(column: any, x: number, y: number, z: number, visualMap: VersionVisualMap): number {
   tmpPos.x = x & 15;
@@ -112,8 +122,8 @@ export function packChunkColumn(
     if (!hasNonAir) continue;
 
     // 内部完全不可见实心体归并（仅替换 1..14 内部且 6 邻居全为实心的方块）：
-    // 绝不影响任何可见表面或边界剔除，同时把地下实心矿石/杂岩压成单一颜色，deflate 体积骤降！
-    let fillVisual = 0;
+    // 绝不影响任何可见表面或边界剔除，同时把地下实心矿石/杂岩压成与外壳一致的单一颜色，deflate 体积骤降！
+    let fillVisual = isOpaque[tmpVisuals[0]] ? tmpVisuals[0] : 0;
     for (let dy = 1; dy < 15; dy++) {
       const yOff = dy << 8;
       for (let dz = 1; dz < 15; dz++) {
@@ -137,18 +147,21 @@ export function packChunkColumn(
       }
     }
 
-    // 建立局部调色板（通常仅 2~12 种）
+    // 建立局部调色板（直接索引查表，零 Map 分配）
     const localPalette: number[] = [];
-    const v2l = new Map<number, number>();
     for (let k = 0; k < 4096; k++) {
       const v = tmpVisuals[k];
-      let li = v2l.get(v);
-      if (li === undefined) {
+      if (v >= tmpV2L.length) ensureV2LCapacity(v);
+      let li = tmpV2L[v];
+      if (li < 0) {
         li = localPalette.length;
         localPalette.push(v);
-        v2l.set(v, li);
+        tmpV2L[v] = li;
       }
       tmpLocalIdx[k] = li;
+    }
+    for (let p = 0; p < localPalette.length; p++) {
+      tmpV2L[localPalette[p]] = -1;
     }
 
     const paletteLen = localPalette.length;

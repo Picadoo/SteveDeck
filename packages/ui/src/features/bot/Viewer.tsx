@@ -8,6 +8,8 @@ import {
   MapPin,
   Gamepad2,
   ChevronUp,
+  ChevronLeft,
+  ChevronRight,
   RotateCcw,
   RotateCw,
   Maximize2,
@@ -22,6 +24,8 @@ import {
   Sparkles,
   Hand,
   Swords,
+  Tag,
+  Compass,
   X,
 } from "lucide-react";
 import { Button, Input } from "@/components/ui/primitives";
@@ -34,7 +38,7 @@ import { MODULES } from "./moduleDefs";
 import ChatOverlay from "./ChatOverlay";
 import { cn } from "@/lib/cn";
 import type { BotSummary, ScriptSummary } from "@mcbot/protocol";
-import type { ViewerPickResult } from "@/features/viewer/LightViewerCanvas";
+import type { ViewerPickResult, ViewerSelectedEntitySync } from "@/features/viewer/LightViewerCanvas";
 
 function entityKindLabel(kind: number): string {
   switch (kind) {
@@ -82,6 +86,8 @@ function saveMarks(botId: string, m: Mark[]): void {
  */
 const DIST_KEY = "mcbot.viewer.dist";
 const FLAT_KEY = "mcbot.viewer.flat";
+const NAMES_KEY = "mcbot.viewer.names";
+const HUD_COLLAPSED_KEY = "mcbot.viewer.hudCollapsed";
 const DIST_OPTIONS = [
   { v: 2, label: "近" },
   { v: 3, label: "标准" },
@@ -107,6 +113,123 @@ function loadFlat(): boolean {
   }
 }
 
+function loadShowNames(): boolean {
+  try {
+    return localStorage.getItem(NAMES_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function loadHudCollapsed(): boolean {
+  try {
+    return localStorage.getItem(HUD_COLLAPSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** 独立订阅 store 的画面左上 HUD（绕过 LiveTab memo，实时更新坐标/血量/饱食，且不触发 WebGL Canvas 重渲）。 */
+function ViewerHud({
+  botId,
+  fallbackBot,
+  trafficKb,
+  collapsed,
+  onToggle,
+}: {
+  botId: string;
+  fallbackBot: BotSummary;
+  trafficKb: number;
+  collapsed: boolean;
+  onToggle: () => void;
+}) {
+  const liveBot = useStore((s) => s.bots.find((b) => b.id === botId)) ?? fallbackBot;
+  const pos = liveBot.pos;
+  if (!pos) return null;
+  const pct = healthPct(liveBot);
+
+  if (collapsed) {
+    return (
+      <button
+        type="button"
+        onClick={onToggle}
+        title="展开坐标与状态"
+        aria-expanded={false}
+        className="pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-md bg-black/55 px-1.5 py-1 text-[10px] text-white shadow transition-colors hover:bg-black/75"
+      >
+        <MapPin className="h-3 w-3 text-emerald-400" />
+        <ChevronRight className="h-3 w-3 text-white/70" />
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      title="点击收起坐标与状态"
+      aria-expanded={true}
+      className="pointer-events-auto flex min-w-0 max-w-[48%] shrink-0 items-center gap-1.5 truncate rounded-md bg-black/55 px-1.5 py-0.5 font-mono text-[10px] text-white shadow transition-colors hover:bg-black/75 sm:max-w-[52%] sm:gap-2 sm:px-2 sm:py-1 sm:text-[11px]"
+    >
+      <span className="flex min-w-0 items-center gap-0.5 truncate sm:gap-1">
+        <MapPin className="h-3 w-3 shrink-0 text-emerald-400" />
+        <span className="truncate">
+          {pos.x},{pos.y},{pos.z}
+        </span>
+      </span>
+      <span className="flex shrink-0 items-center gap-0.5 sm:gap-1">
+        <Heart className="h-3 w-3 text-rose-400" />
+        {pct ?? "-"}%
+      </span>
+      <span className="flex shrink-0 items-center gap-0.5 sm:gap-1">
+        <Drumstick className="h-3 w-3 text-amber-400" />
+        {liveBot.food ?? "-"}
+      </span>
+      {trafficKb > 0 && (
+        <span className="hidden shrink-0 text-[10px] text-white/75 sm:inline">
+          {trafficKb >= 1024 ? `${(trafficKb / 1024).toFixed(2)} MB` : `${trafficKb} KB`}
+        </span>
+      )}
+      <ChevronLeft className="h-3 w-3 shrink-0 text-white/60" />
+    </button>
+  );
+}
+
+/** 独立订阅 store 的模块开关条（LiveTab 按 [id, online] 记忆，此处可实时响应开关高亮变化）。 */
+function ViewerModsBar({ botId, fallbackBot }: { botId: string; fallbackBot: BotSummary }) {
+  const liveBot = useStore((s) => s.bots.find((b) => b.id === botId)) ?? fallbackBot;
+  const pushToast = useStore((s) => s.pushToast);
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {MODULES.map((def) => {
+        const Icon = def.icon;
+        const active = !!liveBot.modules[def.activeFlag];
+        return (
+          <button
+            key={def.key}
+            type="button"
+            disabled={!liveBot.online}
+            onClick={() =>
+              cmd.toggleModule(liveBot.id, def.key, !active).then((r) => {
+                if (!r.ok) pushToast(r.error || "操作失败", "error");
+              })
+            }
+            className={cn(
+              "flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-medium transition-colors disabled:opacity-40",
+              active
+                ? "border-accent/40 bg-accent/15 text-accent"
+                : "border-border bg-surface-2/50 text-muted hover:text-fg",
+            )}
+          >
+            <Icon className="h-3.5 w-3.5" />
+            {def.name}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export default function Viewer({
   bot,
   popout = false,
@@ -130,7 +253,12 @@ export default function Viewer({
   const [firstPerson, setFirstPerson] = useState(false);
   const [viewDist, setViewDist] = useState<number>(loadDist);
   const [flatColor, setFlatColor] = useState<boolean>(loadFlat);
+  const [showNames, setShowNames] = useState<boolean>(loadShowNames);
+  const [hudCollapsed, setHudCollapsed] = useState<boolean>(loadHudCollapsed);
+  const [resetOrbitSeq, setResetOrbitSeq] = useState(0);
   const [trafficKb, setTrafficKb] = useState<number>(0);
+
+  const liveScript = useStore((s) => s.bots.find((b) => b.id === bot.id)?.modules.script) ?? bot.modules.script;
 
   const [walk, setWalk] = useState(false); // 操控模式：显示摇杆
   const [showMods, setShowMods] = useState(false); // 模块快速开关折叠
@@ -166,7 +294,7 @@ export default function Viewer({
     return () => {
       alive = false;
     };
-  }, [showScripts, bot.id, bot.host, bot.modules.script]);
+  }, [showScripts, bot.id, bot.host, liveScript]);
 
   const lastStates = useRef("");
   const dragRef = useRef<{ x: number; y: number } | null>(null);
@@ -265,9 +393,6 @@ export default function Viewer({
     [bot.id],
   );
 
-  const pos = bot.pos;
-  const pct = healthPct(bot);
-
   function onVector(v: { x: number; y: number }) {
     const dead = 0.28;
     const mag = Math.hypot(v.x, v.y);
@@ -309,6 +434,38 @@ export default function Viewer({
       /* ignore */
     }
   }
+
+  function toggleShowNames() {
+    setShowNames((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(NAMES_KEY, next ? "1" : "0");
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  }
+
+  function toggleHudCollapsed() {
+    setHudCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(HUD_COLLAPSED_KEY, next ? "1" : "0");
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  }
+
+  const handleSelectedEntitySync = useCallback((ev: ViewerSelectedEntitySync) => {
+    setSelectedTarget((prev) => {
+      if (prev?.type !== "entity" || prev.id !== ev.id) return prev;
+      if (ev.type === "removed") return null;
+      return { ...prev, name: ev.name, kind: ev.kind, x: ev.x, y: ev.y, z: ev.z, dist: ev.dist };
+    });
+  }, []);
 
   async function interactEntityTarget(t: Extract<ViewerPickResult, { type: "entity" }>) {
     if (interacting) return;
@@ -463,6 +620,8 @@ export default function Viewer({
               firstPerson={firstPerson}
               viewDist={viewDist}
               flatColor={flatColor}
+              showNameplates={showNames}
+              resetOrbitSeq={resetOrbitSeq}
               reloadKey={reloadKey}
               selectedTarget={
                 selectedTarget
@@ -473,6 +632,7 @@ export default function Viewer({
               }
               pickCenterReq={pickCenterReq}
               onPick={handlePick}
+              onSelectedEntitySync={handleSelectedEntitySync}
               onCamYaw={handleCamYaw}
               onTrafficKb={setTrafficKb}
             />
@@ -481,92 +641,100 @@ export default function Viewer({
           <div className="flex h-full items-center justify-center bg-black/75 text-sm text-muted">机器人当前离线</div>
         )}
 
-        {/* 悬浮字幕 */}
-        <ChatOverlay botId={bot.id} />
+        {/* 悬浮字幕（开启走动摇杆时上移避让） */}
+        <ChatOverlay botId={bot.id} className={walk ? "bottom-[8.8rem]" : undefined} />
 
-        {/* 坐标 / 状态 / 流量浮层 */}
-        {pos && (
-          <div className="pointer-events-none absolute left-1.5 top-1.5 z-20 flex max-w-[48%] items-center gap-1.5 truncate rounded-md bg-black/55 px-1.5 py-0.5 font-mono text-[10px] text-white shadow sm:left-2 sm:top-2 sm:max-w-[52%] sm:gap-2.5 sm:px-2.5 sm:py-1 sm:text-[11px]">
-            <span className="flex min-w-0 items-center gap-0.5 truncate sm:gap-1">
-              <MapPin className="h-3 w-3 shrink-0 text-emerald-400" />
-              <span className="truncate">
-                {pos.x},{pos.y},{pos.z}
-              </span>
-            </span>
-            <span className="flex shrink-0 items-center gap-0.5 sm:gap-1">
-              <Heart className="h-3 w-3 text-rose-400" />
-              {pct ?? "-"}%
-            </span>
-            <span className="flex shrink-0 items-center gap-0.5 sm:gap-1">
-              <Drumstick className="h-3 w-3 text-amber-400" />
-              {bot.food ?? "-"}
-            </span>
-            {trafficKb > 0 && (
-              <span className="hidden shrink-0 text-[10px] text-white/75 sm:inline">
-                {trafficKb >= 1024 ? `${(trafficKb / 1024).toFixed(2)} MB` : `${trafficKb} KB`}
-              </span>
+        {/* 顶部浮层：左上可折叠坐标状态 HUD + 右上紧凑工具条（自动换行防重叠） */}
+        <div className="pointer-events-none absolute inset-x-1.5 top-1.5 z-20 flex items-start justify-between gap-1.5 sm:inset-x-2 sm:top-2">
+          <ViewerHud
+            botId={bot.id}
+            fallbackBot={bot}
+            trafficKb={trafficKb}
+            collapsed={hudCollapsed}
+            onToggle={toggleHudCollapsed}
+          />
+          <div className="pointer-events-none flex min-w-0 flex-1 flex-wrap items-center justify-end gap-1">
+            <button
+              type="button"
+              onClick={toggleShowNames}
+              title={showNames ? "点击隐藏实体名牌（选中目标仍保留名牌）" : "点击显示实体名牌"}
+              className={cn(
+                "pointer-events-auto flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] transition-colors sm:px-2 sm:py-1 sm:text-[11px]",
+                showNames
+                  ? "bg-black/55 text-white hover:bg-black/75"
+                  : "bg-black/40 text-white/60 hover:bg-black/65 hover:text-white",
+              )}
+            >
+              <Tag className="h-3 w-3" /> 名牌
+            </button>
+            <button
+              type="button"
+              onClick={toggleFlatColor}
+              title={flatColor ? "当前极速纯色（点击切回 1.12 像素贴图）" : "当前 1.12 像素贴图（点击切极速纯色更省 GPU）"}
+              className="pointer-events-auto flex items-center gap-1 rounded-md bg-black/55 px-1.5 py-0.5 text-[10px] text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
+            >
+              <Sparkles className="h-3 w-3" /> {flatColor ? "纯色" : "材质"}
+            </button>
+            <select
+              value={viewDist}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setViewDist(v);
+                try {
+                  localStorage.setItem(DIST_KEY, String(v));
+                } catch {
+                  /* ignore */
+                }
+              }}
+              title="视距（区块数）：实时增量调整，不重连"
+              className="pointer-events-auto cursor-pointer appearance-none rounded-md border-0 bg-black/55 px-1.5 py-0.5 text-[10px] text-white outline-none transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
+            >
+              {DIST_OPTIONS.map((o) => (
+                <option key={o.v} value={o.v} className="bg-neutral-900 text-white">
+                  视距·{o.label}
+                </option>
+              ))}
+            </select>
+            {!firstPerson && (
+              <button
+                type="button"
+                onClick={() => setResetOrbitSeq((k) => k + 1)}
+                title="复位第三人称镜头（不重连视角流）"
+                className="pointer-events-auto flex items-center gap-1 rounded-md bg-black/55 px-1.5 py-0.5 text-[10px] text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
+              >
+                <Compass className="h-3 w-3" />
+                <span className="hidden sm:inline">复位</span>
+              </button>
+            )}
+            {!walk && (
+              <button
+                type="button"
+                onClick={() => setFirstPerson((v) => !v)}
+                title={firstPerson ? "切第三人称（自由转镜头，0 流量瞬切）" : "切第一人称（机器人视线，0 流量瞬切）"}
+                className="pointer-events-auto flex items-center gap-1 rounded-md bg-black/55 px-1.5 py-0.5 text-[10px] text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
+              >
+                {firstPerson ? (
+                  <>
+                    <Users className="h-3 w-3" /> 三人称
+                  </>
+                ) : (
+                  <>
+                    <User className="h-3 w-3" /> 一人称
+                  </>
+                )}
+              </button>
+            )}
+            {!popout && onPopout && (
+              <button
+                type="button"
+                onClick={onPopout}
+                title="放大"
+                className="pointer-events-auto rounded-md bg-black/55 px-1.5 py-0.5 text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+              </button>
             )}
           </div>
-        )}
-
-        {/* 工具条（右上）：画质 + 视距 + 人称瞬切 + 放大 */}
-        <div className="absolute right-1.5 top-1.5 z-20 flex items-center gap-1 sm:right-2 sm:top-2">
-          <button
-            type="button"
-            onClick={toggleFlatColor}
-            title={flatColor ? "当前极速纯色（点击切回 1.12 像素贴图）" : "当前 1.12 像素贴图（点击切极速纯色更省 GPU）"}
-            className="flex items-center gap-1 rounded-md bg-black/55 px-1.5 py-0.5 text-[10px] text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
-          >
-            <Sparkles className="h-3 w-3" /> {flatColor ? "纯色" : "材质"}
-          </button>
-          <select
-            value={viewDist}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              setViewDist(v);
-              try {
-                localStorage.setItem(DIST_KEY, String(v));
-              } catch {
-                /* ignore */
-              }
-            }}
-            title="视距（区块数）：实时增量调整，不重连"
-            className="cursor-pointer appearance-none rounded-md border-0 bg-black/55 px-1.5 py-0.5 text-[10px] text-white outline-none transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
-          >
-            {DIST_OPTIONS.map((o) => (
-              <option key={o.v} value={o.v} className="bg-neutral-900 text-white">
-                视距·{o.label}
-              </option>
-            ))}
-          </select>
-          {!walk && (
-            <button
-              type="button"
-              onClick={() => setFirstPerson((v) => !v)}
-              title={firstPerson ? "切第三人称（自由转镜头，0 流量瞬切）" : "切第一人称（机器人视线，0 流量瞬切）"}
-              className="flex items-center gap-1 rounded-md bg-black/55 px-1.5 py-0.5 text-[10px] text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
-            >
-              {firstPerson ? (
-                <>
-                  <Users className="h-3 w-3" /> 三人称
-                </>
-              ) : (
-                <>
-                  <User className="h-3 w-3" /> 一人称
-                </>
-              )}
-            </button>
-          )}
-          {!popout && onPopout && (
-            <button
-              type="button"
-              onClick={onPopout}
-              title="放大"
-              className="rounded-md bg-black/55 px-1.5 py-0.5 text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1"
-            >
-              <Maximize2 className="h-3.5 w-3.5" />
-            </button>
-          )}
         </div>
 
         {/* 第一人称：全屏拖动 = 转机器人视线（yaw + pitch）；短按准心点选 / 右键直接交互 */}
@@ -886,7 +1054,7 @@ export default function Viewer({
       {/* 脚本快捷条 */}
       {showScripts && (
         <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-surface-2/40 p-2">
-          {bot.modules.script ? (
+          {liveScript ? (
             <Button
               size="sm"
               variant="danger"
@@ -895,7 +1063,7 @@ export default function Viewer({
                 pushToast("已停止脚本", "info");
               }}
             >
-              <Square className="h-3.5 w-3.5" /> 停止「{bot.modules.script}」
+              <Square className="h-3.5 w-3.5" /> 停止「{liveScript}」
             </Button>
           ) : scriptList.length === 0 ? (
             <span className="px-1 text-[11px] text-muted">本服还没有脚本（「脚本」标签可新建/录制）</span>
@@ -918,35 +1086,7 @@ export default function Viewer({
         </div>
       )}
 
-      {showMods && (
-        <div className="flex flex-wrap gap-1.5">
-          {MODULES.map((def) => {
-            const Icon = def.icon;
-            const active = !!bot.modules[def.activeFlag];
-            return (
-              <button
-                key={def.key}
-                type="button"
-                disabled={!bot.online}
-                onClick={() =>
-                  cmd.toggleModule(bot.id, def.key, !active).then((r) => {
-                    if (!r.ok) pushToast(r.error || "操作失败", "error");
-                  })
-                }
-                className={cn(
-                  "flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-medium transition-colors disabled:opacity-40",
-                  active
-                    ? "border-accent/40 bg-accent/15 text-accent"
-                    : "border-border bg-surface-2/50 text-muted hover:text-fg",
-                )}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {def.name}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      {showMods && <ViewerModsBar botId={bot.id} fallbackBot={bot} />}
 
       {showHelp && (
         <p className="rounded-lg border border-border bg-surface-2/40 px-3 py-2 text-[11px] leading-relaxed text-muted">

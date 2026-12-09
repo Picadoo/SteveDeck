@@ -105,4 +105,28 @@ describe("viewer mesher", () => {
     // 超出最大探测距离则返回 null
     expect(store.raycast(1.5, 5.5, 5.5, 1, 0, 0, 3)).toBeNull();
   });
+
+  it("跨区块水平边界与跨 section 垂直边界的相邻实心面应被正确剔除", () => {
+    const store = new VoxelWorldStore();
+    store.setPalette(makePalette());
+
+    // chunk (0,0) 在 (15, 15, 5) 放实心方块；chunk (1,0) 在 (0, 15, 5) 紧邻放一个（跨 X 区块边界）；
+    // 同柱 chunk (0,0) 在 (15, 16, 5)（sy=16 section 的 y=0）紧邻再放一个（跨 Y section 边界）
+    const c00 = decodeChunkPacket(encodeChunkWithBlocks(0, 0, 0, [[15, 15, 5]]));
+    const c10 = decodeChunkPacket(encodeChunkWithBlocks(1, 0, 0, [[0, 15, 5]]));
+    const c00Top = decodeChunkPacket(encodeChunkWithBlocks(0, 0, 16, [[15, 0, 5]]));
+    c00.sections.set(16, c00Top.sections.get(16)!);
+    store.setChunk(c00);
+    store.setChunk(c10);
+
+    // c00 sy=0 的 (15,15,5) 与 +X (c10 的 0,15,5) 以及 +Y (sy=16 的 15,0,5) 相邻 → 剔除 2 个面，剩 4 面 = 24 索引
+    const m00 = store.buildSectionMesh(0, 0, 0);
+    expect(m00!.opaqueIndices.length).toBe(24);
+    // c10 sy=0 的 (0,15,5) 与 -X 相邻 → 剔除 1 个面，剩 5 面 = 30 索引
+    const m10 = store.buildSectionMesh(1, 0, 0);
+    expect(m10!.opaqueIndices.length).toBe(30);
+    // c00 sy=16 的 (15,0,5) 与 -Y 相邻 → 剔除 1 个面，剩 5 面 = 30 索引
+    const m00Top = store.buildSectionMesh(0, 16, 0);
+    expect(m00Top!.opaqueIndices.length).toBe(30);
+  });
 });

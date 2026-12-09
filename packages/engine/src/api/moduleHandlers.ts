@@ -308,7 +308,7 @@ function dispatchAction(
     case "js:stop":
       return ok({ stopped: inst.stopCustomJs?.() ?? false });
 
-    // ===== 机器人视角（prismarine-viewer web） =====
+    // ===== 机器人视角（自研轻量 3D 视角） =====
     case "viewer:start":
       // 模块未挂载（旧版 lite 假人/模块挂载失败）时给友好提示，而不是 TypeError 炸 handler
       if (typeof inst.startViewer !== "function")

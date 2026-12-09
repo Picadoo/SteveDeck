@@ -84,3 +84,85 @@ test('服务器先更新槽位再确认交易：最终快照采用服务器数�
     assert.equal(result.cursor, null);
   } finally { f.dispose(); }
 });
+
+test('人工打开窗口 automated=false，脚本打开窗口 automated=true 且关闭前持续保留来源', async () => {
+  const f = fixture(async () => {});
+  const win2 = f.bot.currentWindow;
+  win2.title = '测试箱子';
+  try {
+    // 1. 人工打开
+    f.bot.emit('windowOpen', win2);
+    let openEv = f.events.filter(e => e.event === 'window_open').pop();
+    assert.equal(openEv.data.window.automated, false);
+    assert.equal(openEv.data.window.automatedBy, null);
+    assert.equal(f.inst.getWindow().automated, false);
+    f.bot.emit('windowClose');
+
+    // 2. 脚本打开：即使脚本随后结束，同一窗口未关闭前 getWindow / updateSlot 仍保持 automated=true
+    f.inst._runningScript = { name: '测试开箱' };
+    const win3 = Object.assign(new EventEmitter(), {
+      id: 3, type: 'minecraft:chest', title: '脚本箱子', slots: Array(90).fill(null), inventoryStart: 54,
+    });
+    f.bot.currentWindow = win3;
+    f.bot.emit('windowOpen', win3);
+    openEv = f.events.filter(e => e.event === 'window_open').pop();
+    assert.equal(openEv.data.window.automated, true);
+    assert.equal(openEv.data.window.automatedBy, '脚本：测试开箱');
+
+    f.inst._runningScript = null;
+    assert.equal(f.inst.getWindow().automated, true);
+    assert.equal(f.inst.getWindow().automatedBy, '脚本：测试开箱');
+
+    win3.emit('updateSlot', 0);
+    await new Promise(r => setTimeout(r, 150));
+    const updEv = f.events.filter(e => e.event === 'window_update').pop();
+    assert.equal(updEv.data.window.automated, true);
+    assert.equal(updEv.data.window.automatedBy, '脚本：测试开箱');
+
+    // 3. 窗口关闭后重置，下次人工打开恢复 automated=false
+    f.bot.emit('windowClose');
+    f.bot.currentWindow = win2;
+    f.bot.emit('windowOpen', win2);
+    openEv = f.events.filter(e => e.event === 'window_open').pop();
+    assert.equal(openEv.data.window.automated, false);
+    assert.equal(openEv.data.window.automatedBy, null);
+  } finally { f.dispose(); }
+});
+
+test('自定义 JS 与 withAutoGui 来源标识正确透传并在结束后恢复', async () => {
+  const f = fixture(async () => {});
+  const autoStack = [];
+  f.inst.getAutoGuiSource = () => {
+    if (autoStack.length) return autoStack[autoStack.length - 1];
+    if (f.inst._customJs?.name) return `JS：${f.inst._customJs.name}`;
+    return null;
+  };
+  f.inst.withAutoGui = async (label, fn) => {
+    autoStack.push(label);
+    try { return await fn(); }
+    finally { autoStack.pop(); }
+  };
+
+  try {
+    f.inst._customJs = { name: '炼丹脚本' };
+    f.bot.emit('windowOpen', f.bot.currentWindow);
+    let openEv = f.events.filter(e => e.event === 'window_open').pop();
+    assert.equal(openEv.data.window.automated, true);
+    assert.equal(openEv.data.window.automatedBy, 'JS：炼丹脚本');
+    f.bot.emit('windowClose');
+    f.inst._customJs = null;
+
+    await f.inst.withAutoGui('菜单探查', async () => {
+      f.bot.emit('windowOpen', f.bot.currentWindow);
+      const ev = f.events.filter(e => e.event === 'window_open').pop();
+      assert.equal(ev.data.window.automated, true);
+      assert.equal(ev.data.window.automatedBy, '菜单探查');
+    });
+    f.bot.emit('windowClose');
+
+    f.bot.emit('windowOpen', f.bot.currentWindow);
+    openEv = f.events.filter(e => e.event === 'window_open').pop();
+    assert.equal(openEv.data.window.automated, false);
+    assert.equal(openEv.data.window.automatedBy, null);
+  } finally { f.dispose(); }
+});
