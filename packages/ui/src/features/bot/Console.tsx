@@ -7,17 +7,20 @@ import { cn } from "@/lib/cn";
 import McText from "@/components/McText";
 import MonitorPanel from "./MonitorPanel";
 import { mcPlain } from "@/lib/format";
+import { applyRulePackLogView } from "@/lib/rulePackLogFilter";
 import { serverFishingLogs } from '@/adapters';
-import type { LogLine, ChatSegment } from "@mcbot/protocol";
+import type { LogLine, ChatSegment, RulePackLogView } from "@mcbot/protocol";
 
 // 模块级稳定空数组：避免 zustand v5 选择器返回新引用导致无限重渲染
 const EMPTY_LOGS: LogLine[] = [];
-type LogView = "all" | "chat" | "op" | "fishing";
+type LogView = "all" | "chat" | "op" | "fishing" | `pack:${string}`;
 
 function savedView(botId: string): LogView | undefined {
   try {
     const value = localStorage.getItem(`mcbot.logView.${botId}`);
-    if (value === "all" || value === "chat" || value === "op" || value === "fishing") return value;
+    if (value === "all" || value === "chat" || value === "op" || value === "fishing" || value?.startsWith("pack:")) {
+      return value as LogView;
+    }
   } catch { /* 浏览器禁用存储时仍可筛选 */ }
 }
 
@@ -27,6 +30,9 @@ function Console({ botId }: { botId: string }) {
   const botUsername = useStore((s) => s.bots.find((b) => b.id === botId)?.username ?? "");
   const adapterId = useStore((s) => s.bots.find((b) => b.id === botId)?.serverAdapter?.id ?? "");
   const defaultLogFilter = useStore((s) => s.bots.find((b) => b.id === botId)?.serverAdapter?.defaultLogFilter ?? "");
+  const activePackKey = useStore((s) =>
+    (s.bots.find((b) => b.id === botId)?.activeRulePacks || []).map((p) => p.id).join(","),
+  );
   const clearLog = useStore((s) => s.clearLog);
   const pushToast = useStore((s) => s.pushToast);
   const clickableChat = useStore((s) => s.clickableChat);
@@ -34,8 +40,30 @@ function Console({ botId }: { botId: string }) {
   const [filter, setFilter] = useState("");
   const [fishingDetail, setFishingDetail] = useState(false);
   const [views, setViews] = useState<Record<string, LogView>>({});
+  const [packViews, setPackViews] = useState<Array<{ key: `pack:${string}`; label: string; view: RulePackLogView }>>([]);
+
+  useEffect(() => {
+    let stale = false;
+    (async () => {
+      const r = await cmd.rulePack.active(botId);
+      if (stale) return;
+      const items: Array<{ key: `pack:${string}`; label: string; view: RulePackLogView }> = [];
+      for (const p of r.ok && r.data ? r.data.packs : []) {
+        for (const v of p.logViews || []) {
+          items.push({ key: `pack:${p.id}:${v.id}`, label: v.label, view: v });
+        }
+      }
+      setPackViews(items);
+    })();
+    return () => {
+      stale = true;
+    };
+  }, [botId, activePackKey]);
+
   const defaultFishing = defaultLogFilter === 'fishing';
-  const level = views[botId] ?? savedView(botId) ?? (defaultFishing ? "fishing" : "all");
+  const rawLevel = views[botId] ?? savedView(botId) ?? (defaultFishing ? "fishing" : "all");
+  const matchedPackView = rawLevel.startsWith("pack:") ? packViews.find((v) => v.key === rawLevel) : undefined;
+  const level: LogView = rawLevel.startsWith("pack:") && !matchedPackView ? (defaultFishing ? "fishing" : "all") : rawLevel;
   const setLevel = (value: LogView) => {
     setViews((prev) => ({ ...prev, [botId]: value }));
     try { localStorage.setItem(`mcbot.logView.${botId}`, value); } catch { /* ignore */ }
@@ -53,13 +81,15 @@ function Console({ botId }: { botId: string }) {
     const excl = terms.filter((t) => t.startsWith("-") && t.length > 1).map((t) => t.slice(1));
     // actionbar 与聊天同归「消息」类（一起显示），「操作」里排除它俩
     const isMsg = (lv?: string) => lv === "chat" || lv === "actionbar";
-    const scoped = level === "fishing"
-      ? serverFishingLogs(
-          adapterId ? ({ username: botUsername, serverAdapter: { id: adapterId } } as any) : undefined,
-          logs,
-          fishingDetail,
-        )
-      : logs;
+    const scoped = matchedPackView
+      ? applyRulePackLogView(logs, matchedPackView.view, botUsername)
+      : level === "fishing"
+        ? serverFishingLogs(
+            adapterId ? ({ username: botUsername, serverAdapter: { id: adapterId } } as any) : undefined,
+            logs,
+            fishingDetail,
+          )
+        : logs;
     const byLevel = scoped.filter(
       (l) => !(level === "chat" && !isMsg(l.level)) && !(level === "op" && isMsg(l.level)),
     );
@@ -70,7 +100,7 @@ function Console({ botId }: { botId: string }) {
       return incl.every((w) => t.includes(w)) && !excl.some((w) => t.includes(w));
     });
     return { byLevel, shown };
-  }, [logs, level, terms, botUsername, adapterId, fishingDetail]);
+  }, [logs, level, terms, botUsername, adapterId, fishingDetail, matchedPackView]);
 
   useEffect(() => {
     if (!autoScroll) return;
@@ -100,6 +130,19 @@ function Console({ botId }: { botId: string }) {
               )}
             >
               {v === "all" ? "全部" : v === "chat" ? "消息" : v === "fishing" ? "钓鱼" : "操作"}
+            </button>
+          ))}
+          {packViews.map((pv) => (
+            <button type="button"
+              key={pv.key}
+              onClick={() => setLevel(pv.key)}
+              aria-pressed={level === pv.key}
+              className={cn(
+                "border-l border-border/60 px-2 py-1 transition-colors",
+                level === pv.key ? "bg-accent/15 text-accent" : "text-muted hover:text-fg",
+              )}
+            >
+              {pv.label}
             </button>
           ))}
         </div>

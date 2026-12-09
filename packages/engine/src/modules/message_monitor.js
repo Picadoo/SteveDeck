@@ -9,24 +9,37 @@
 const { validatePattern } = require("../utils/safePattern");
 const { parseNum, stripColor } = require("../utils/monitorParse"); // 纯解析逻辑（中文单位数字/洗色码），见该文件
 const { ServerEvents } = require("@mcbot/protocol"); // 事件名统一走协议常量，杜绝两端字符串漂移
+const { createRulePackRuntime } = require("../rulePacks/runtime");
 
 module.exports = (botInstance) => {
   const bot = botInstance.bot;
   let dirty = false;
   const extension = require('../adapters').getServerAdapter(botInstance.config)?.createMonitor?.(botInstance, { pushStats: () => pushStats() });
   botInstance._monitorStats = botInstance._monitorStats || {};
-  const saveStats = () => extension?.save?.();
 
   const loadRules = () => {
     const r = botInstance.config.settings?.monitorRules;
-    return Array.isArray(r) ? r : [];
+    return Array.isArray(r) ? r.filter((x) => x && !x.sourcePackId) : [];
   };
   botInstance._monitorRules = loadRules();
+
+  const packRuntime = createRulePackRuntime(botInstance, { pushStats: () => pushStats() });
+  const saveStats = () => {
+    extension?.save?.();
+    packRuntime.save?.();
+  };
+
+  const effectiveRules = () => {
+    const manual = Array.isArray(botInstance._monitorRules) ? botInstance._monitorRules : [];
+    const manualIds = new Set(manual.map((r) => r.id));
+    const fromPacks = (packRuntime.getPackRules?.() || []).filter((r) => r && !manualIds.has(r.id));
+    return [...manual, ...fromPacks];
+  };
 
   let compiled = [];
   let hasEnabledRules = false;
   const compile = () => {
-    compiled = botInstance._monitorRules.map((rule) => {
+    compiled = effectiveRules().map((rule) => {
       let re = null;
       // ReDoS 防护(API-3)：不安全/无效正则一律不编译，该规则静默跳过（编辑器侧会提示）
       if (validatePattern(rule.pattern).ok) {
@@ -64,8 +77,8 @@ module.exports = (botInstance) => {
   };
 
   const onMessage = (jsonMsg) => {
-    // 快路径：既无启用规则也无适配器扩展监听时，直接跳过 toString + 去色码正则
-    if (!hasEnabledRules && !extension?.onMessage) return;
+    // 快路径：无启用规则、无扩展监听、无规则包聊天反应时，直接跳过 toString + 去色码正则
+    if (!hasEnabledRules && !extension?.onMessage && !packRuntime.hasMessageWork?.()) return;
     let text;
     try {
       text = stripColor(jsonMsg.toString());
@@ -77,6 +90,7 @@ module.exports = (botInstance) => {
     const now = Date.now();
     let changed = false;
     if (extension?.onMessage?.(jsonMsg, text, now)) changed = true;
+    if (packRuntime.onMessage?.(jsonMsg, text, now)) changed = true;
     for (const { rule, re } of compiled) {
       if (!rule.enabled || !re) continue;
       re.lastIndex = 0;
@@ -94,10 +108,12 @@ module.exports = (botInstance) => {
           const val = rule.numberMode ? parseNum(rawVal) : null;
           applyVal(st, rule, rawVal, val);
           // 按分类键(如物品名)细分：keyGroup 指定的捕获组作为键，各键各自累计
+          let matchKey = "";
           if (rule.keyGroup) {
             const keyRaw = m[rule.keyGroup];
             const key = keyRaw != null ? String(keyRaw).trim() : null;
             if (key) {
+              matchKey = key;
               st.byKey = st.byKey || {};
               let b = st.byKey[key];
               // E8：键数上限——捕获组是任意聊天片段，长跑可无限造新键（无界内存）。
@@ -109,6 +125,7 @@ module.exports = (botInstance) => {
               if (b) applyVal(b, rule, rawVal, val);
             }
           }
+          packRuntime.onRuleMatch?.(rule, { ruleId: rule.id, key: matchKey, rawVal, val, text }, now);
           if (!re.global) break; // 非全局只处理一次
           if (m.index === re.lastIndex) re.lastIndex++; // 防零宽匹配死循环
           if (++guard > 500) break; // 安全上限
@@ -128,7 +145,7 @@ module.exports = (botInstance) => {
   const buildStatsPayload = () => {
     const out = {};
     const now = Date.now();
-    for (const rule of botInstance._monitorRules) {
+    for (const rule of effectiveRules()) {
       const st = botInstance._monitorStats[rule.id];
       if (!st) {
         out[rule.id] = { count: 0, total: 0, last: null, max: null, perMin: 0 };
@@ -152,6 +169,7 @@ module.exports = (botInstance) => {
       }
       out[rule.id] = payload;
     }
+    packRuntime.enrich?.(out, now);
     extension?.enrich?.(out, now);
     return out;
   };
@@ -193,26 +211,37 @@ module.exports = (botInstance) => {
   }
 
   // ===== 对外 API =====
-  botInstance.getMonitor = () => ({ rules: botInstance._monitorRules, stats: buildStatsPayload() });
+  botInstance.getMonitor = () => ({ rules: effectiveRules(), stats: buildStatsPayload() });
 
   botInstance.setMonitorRules = (rules) => {
-    botInstance._monitorRules = Array.isArray(rules) ? rules : [];
+    botInstance._monitorRules = Array.isArray(rules) ? rules.filter((r) => r && !r.sourcePackId) : [];
     compile();
     // 清掉已删除规则的统计
-    const ids = new Set(botInstance._monitorRules.map((r) => r.id));
+    const ids = new Set(effectiveRules().map((r) => r.id));
     for (const id of Object.keys(botInstance._monitorStats)) {
       if (!ids.has(id)) delete botInstance._monitorStats[id];
     }
     botInstance.config.settings = botInstance.config.settings || {};
     botInstance.config.settings.monitorRules = botInstance._monitorRules;
     if (typeof botInstance.saveConfig === "function") botInstance.saveConfig();
+    packRuntime.reload();
     pushStats();
     return botInstance.getMonitor();
   };
 
+  botInstance.reloadRulePacks = () => {
+    packRuntime.reload();
+    compile();
+    pushStats();
+    return botInstance.getMonitor();
+  };
+
+  botInstance.runRulePackAction = (packId, actionId) => packRuntime.runQuickAction(packId, actionId);
+
   botInstance.resetMonitorStats = () => {
     botInstance._monitorStats = {};
     extension?.reset?.();
+    packRuntime.reset?.();
     saveStats();
     pushStats();
     return botInstance.getMonitor();
@@ -244,6 +273,7 @@ module.exports = (botInstance) => {
   botInstance.cleanupHooks.push(() => {
     saveStats();
     extension?.close?.();
+    packRuntime.close?.();
     bot.removeListener("message", onMessage);
     if (pushDebounce) { clearTimeout(pushDebounce); pushDebounce = null; }
     if (periodicTimer) { clearInterval(periodicTimer); periodicTimer = null; }

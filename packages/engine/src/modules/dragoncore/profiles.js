@@ -20,6 +20,23 @@ function getProfile(config) {
         try { return { ...configureProfile(config, custom), id: 'custom', keyProviders: {}, textureLabels: {} }; }
         catch (_) { return null; }
     }
-    return require('../../adapters').getServerAdapter(config)?.dragonCore || null;
+    const adapterProfile = require('../../adapters').getServerAdapter(config)?.dragonCore;
+    if (adapterProfile) return adapterProfile;
+    const packs = require('../../rulePacks/store').resolveRulePacksForBot(config);
+    const packWithMenu = packs.find((p) => p?.modMenu && p.modMenu.enabled !== false);
+    if (!packWithMenu) return null;
+    const mm = packWithMenu.modMenu;
+    return {
+        id: `rulepack:${packWithMenu.id}`,
+        enabled: true,
+        protocol: mm.protocol || PROTOCOL,
+        vexVersion: mm.vexVersion,
+        keys: Array.isArray(mm.keys) ? mm.keys : [],
+        forcedKeyProviders: mm.forcedKeyProviders || {},
+        keyProviders: mm.forcedKeyProviders || {},
+        submenu: mm.submenu,
+        menuTitles: mm.menuTitles || {},
+        textureLabels: mm.textureLabels || {},
+    };
 }
 module.exports = { PROTOCOL, getProfile, configureProfile, keyName };

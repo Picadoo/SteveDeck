@@ -22,6 +22,8 @@ import { loadNotifyConfig, saveNotifyConfig, sendNotification } from "./notify/w
 import { registerTextureRoutes } from "./textures/icons";
 import { registerViewerServer } from "./viewer/viewerServer";
 import { createHttpCompressMiddleware } from "./net/httpCompress";
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { listRulePacks, getRulePack, saveRulePack, deleteRulePack } = require("./rulePacks/store");
 
 // 版本单一来源：引擎 package.json（发版时只改它，/health、engine:info、connection-info 全跟着走）
 export const ENGINE_VERSION: string = (() => {
@@ -245,6 +247,39 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
     });
     if (r.ok) res.json({ ok: true });
     else res.status(400).json({ ok: false, error: r.error });
+  });
+
+  // ===== 通用服务器规则包（免构建 JSON 热管理） =====
+  app.get("/api/rule-packs", authGuard, (_req: Request, res: Response): void => {
+    res.json({ packs: listRulePacks() });
+  });
+  app.get("/api/rule-packs/:id", authGuard, (req: Request, res: Response): void => {
+    const pack = getRulePack(String(req.params.id || ""));
+    if (!pack) {
+      res.status(404).json({ error: "rule pack not found" });
+      return;
+    }
+    res.json(pack);
+  });
+  app.put("/api/rule-packs", authGuard, (req: Request, res: Response): void => {
+    try {
+      const summary = saveRulePack(req.body);
+      botManager.refreshRulePacks();
+      res.json({ ok: true, pack: summary });
+    } catch (e: any) {
+      res.status(400).json({ ok: false, error: String(e?.message ?? e) });
+    }
+  });
+  app.delete("/api/rule-packs/:id", authGuard, (req: Request, res: Response): void => {
+    if (!deleteRulePack(String(req.params.id || ""))) {
+      res.status(404).json({ ok: false, error: "rule pack not found" });
+      return;
+    }
+    botManager.refreshRulePacks();
+    res.json({ ok: true });
+  });
+  app.post("/api/rule-packs/reload", authGuard, (_req: Request, res: Response): void => {
+    res.json({ ok: true, packs: botManager.refreshRulePacks() });
   });
 
   // AI 直连生成：感知+目标 → DeepSeek/OpenAI 兼容接口 → 校验过的脚本 JSON（不自动保存，UI 决定导入/运行）

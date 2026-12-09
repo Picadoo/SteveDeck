@@ -164,6 +164,8 @@ export interface BotInstance {
   getScoreboardValue?: (pattern: string) => any;
   getMonitor(): { rules: any[]; stats: Record<string, any> };
   setMonitorRules(rules: any[]): any;
+  reloadRulePacks?(): any;
+  runRulePackAction?(packId: string, actionId: string): Promise<any>;
   resetMonitorStats(): void;
   testMonitorRule(...args: any[]): any;
 

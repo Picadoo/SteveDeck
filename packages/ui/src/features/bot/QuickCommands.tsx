@@ -9,17 +9,38 @@ import { useStore } from "@/store/useStore";
 import { cmd } from "@/lib/engine";
 import { loadQuickCmds, saveQuickCmds, newQuickCmdId, type QuickCmd } from "@/lib/quickCommands";
 import { cn } from "@/lib/cn";
-import type { BotSummary } from "@mcbot/protocol";
+import type { BotSummary, RulePackQuickAction } from "@mcbot/protocol";
 
 function QuickCommands({ bot }: { bot: BotSummary }) {
   const pushToast = useStore((s) => s.pushToast);
   const pushCmd = useStore((s) => s.pushCmd);
   const [list, setList] = useState<QuickCmd[]>([]);
+  const [packActions, setPackActions] = useState<Array<{ packId: string; packName: string; action: RulePackQuickAction }>>([]);
   const [editing, setEditing] = useState(false);
+
+  const activePackKey = (bot.activeRulePacks || []).map((p) => p.id).join(",");
 
   useEffect(() => {
     setList(loadQuickCmds(bot.host));
   }, [bot.host]);
+
+  useEffect(() => {
+    let stale = false;
+    (async () => {
+      const r = await cmd.rulePack.active(bot.id);
+      if (stale) return;
+      const items: Array<{ packId: string; packName: string; action: RulePackQuickAction }> = [];
+      for (const p of r.ok && r.data ? r.data.packs : []) {
+        for (const a of p.quickActions || []) {
+          items.push({ packId: p.id, packName: p.name, action: a });
+        }
+      }
+      setPackActions(items);
+    })();
+    return () => {
+      stale = true;
+    };
+  }, [bot.id, activePackKey]);
 
   const commit = (next: QuickCmd[]) => {
     setList(next);
@@ -42,11 +63,22 @@ function QuickCommands({ bot }: { bot: BotSummary }) {
     if (!r.ok) pushToast(r.error || "发送失败", "error");
     else pushToast(`已发送：${qc.name || c}`, "info");
   };
+
+  const firePackAction = async (packId: string, action: RulePackQuickAction) => {
+    if (!bot.online) {
+      pushToast("机器人离线，无法执行", "error");
+      return;
+    }
+    const r = await cmd.rulePack.runAction(bot.id, packId, action.id);
+    if (!r.ok) pushToast(r.error || "执行失败", "error");
+    else pushToast(`已执行：${action.label}`, "info");
+  };
+
   return (
     <>
       <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-t border-border px-3 py-2 [&::-webkit-scrollbar]:hidden">
         <Zap className="h-3.5 w-3.5 shrink-0 text-accent" />
-        {list.length === 0 ? (
+        {list.length === 0 && packActions.length === 0 ? (
           <button
             type="button"
             onClick={() => setEditing(true)}
@@ -56,6 +88,21 @@ function QuickCommands({ bot }: { bot: BotSummary }) {
           </button>
         ) : (
           <>
+            {packActions.map(({ packId, packName, action }) => (
+              <button
+                key={`${packId}:${action.id}`}
+                type="button"
+                onClick={() => firePackAction(packId, action)}
+                disabled={!bot.online}
+                title={`规则包「${packName}」动作`}
+                className={cn(
+                  "flex shrink-0 items-center gap-1 rounded-md border border-accent/40 bg-accent/10 px-2 py-1 text-[11px] font-medium text-accent transition-colors",
+                  bot.online ? "hover:bg-accent/20" : "cursor-not-allowed opacity-50",
+                )}
+              >
+                <span className="max-w-[8rem] truncate">{action.label}</span>
+              </button>
+            ))}
             {list.map((qc) => (
               <button
                 key={qc.id}
@@ -97,10 +144,15 @@ function QuickCommands({ bot }: { bot: BotSummary }) {
   );
 }
 
-// memo：组件只读 bot 的 id/host/online 三个字段；每 2s 的状态推送（坐标/血量变化）不再重渲指令条
+// memo：组件只读 id/host/online/activeRulePacks；每 2s 的状态推送（坐标/血量变化）不再重渲指令条
 export default memo(
   QuickCommands,
-  (a, b) => a.bot.id === b.bot.id && a.bot.host === b.bot.host && a.bot.online === b.bot.online,
+  (a, b) =>
+    a.bot.id === b.bot.id &&
+    a.bot.host === b.bot.host &&
+    a.bot.online === b.bot.online &&
+    (a.bot.activeRulePacks || []).map((p) => p.id).join(",") ===
+      (b.bot.activeRulePacks || []).map((p) => p.id).join(","),
 );
 
 /** 编辑器：增删行、改名字/指令。只配「名字 + 指令」，不再有触发键。 */

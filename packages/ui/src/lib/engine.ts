@@ -15,6 +15,8 @@ import {
   type WindowState,
   type MonitorRule,
   type MonitorStat,
+  type RulePack,
+  type RulePackSummary,
   type DataBundle,
 } from "@mcbot/protocol";
 import { useStore } from "@/store/useStore";
@@ -966,5 +968,67 @@ export const cmd = {
         ClientCommands.MODULE_ACTION,
         { id, module: "monitor", action: "test", args: { pattern, valueGroup, numberMode, sample } },
       ),
+  },
+  rulePack: {
+    list: (id?: string) =>
+      emitAck<{ packs: RulePackSummary[]; activeIds: string[] }>(ClientCommands.MODULE_ACTION, {
+        id: id || "",
+        module: "rulepack",
+        action: "list",
+      }),
+    active: (id: string) =>
+      emitAck<{ packs: RulePack[] }>(ClientCommands.MODULE_ACTION, {
+        id,
+        module: "rulepack",
+        action: "active",
+      }),
+    get: (packId: string) =>
+      emitAck<RulePack>(ClientCommands.MODULE_ACTION, {
+        id: "",
+        module: "rulepack",
+        action: "get",
+        args: { packId },
+      }),
+    save: (pack: unknown) =>
+      emitAck<RulePackSummary>(ClientCommands.MODULE_ACTION, {
+        id: "",
+        module: "rulepack",
+        action: "save",
+        args: { pack },
+      }),
+    del: (packId: string) =>
+      emitAck<{ deleted: boolean }>(ClientCommands.MODULE_ACTION, {
+        id: "",
+        module: "rulepack",
+        action: "delete",
+        args: { packId },
+      }),
+    reload: (id?: string) =>
+      emitAck<{ packs: RulePackSummary[]; activeIds: string[] }>(ClientCommands.MODULE_ACTION, {
+        id: id || "",
+        module: "rulepack",
+        action: "reload",
+      }),
+    bind: (id: string, packId: string, mode: "enable" | "disable" | "auto") =>
+      emitAck<{ activeIds: string[] }>(ClientCommands.MODULE_ACTION, {
+        id,
+        module: "rulepack",
+        action: "bind",
+        args: { packId, mode },
+      }),
+    copyScripts: (packId: string, overwrite = false) =>
+      emitAck<{ copied: number; total: number }>(ClientCommands.MODULE_ACTION, {
+        id: "",
+        module: "rulepack",
+        action: "copyScripts",
+        args: { packId, overwrite },
+      }),
+    runAction: (id: string, packId: string, actionId: string) =>
+      emitAck<{ ok: boolean; label: string }>(ClientCommands.MODULE_ACTION, {
+        id,
+        module: "rulepack",
+        action: "runAction",
+        args: { packId, actionId },
+      }),
   },
 };

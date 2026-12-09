@@ -134,6 +134,10 @@ export interface BotSettings {
   activeScript?: string | null;
   /** 通用消息监听规则（每服务器可定制的聊天正则统计） */
   monitorRules?: MonitorRule[];
+  /** 显式启用的规则包 id 列表 */
+  rulePackIds?: string[];
+  /** 对该机器人禁用的规则包 id 列表（即使 matchHost 命中也不自动生效） */
+  disabledRulePackIds?: string[];
   /** 自动使用：条件→使用物品（玩家自配规则，auto-eat 为默认规则） */
   autoUse?: { active: boolean; rules?: AutoUseRule[] };
   [key: string]: unknown;
@@ -168,6 +172,10 @@ export interface MonitorRule {
   numberMode: boolean;
   /** 聚合方式：sum 累加 / count 计次 / last 取最新 / max 峰值 / rate 速率 */
   agg: "sum" | "count" | "last" | "max" | "rate";
+  /** 是否持久化累计统计到引擎数据目录（跨重启保留） */
+  persist?: boolean;
+  /** 运行时来源标记：非空说明来自已激活的规则包（不会存进机器人手动规则列表） */
+  sourcePackId?: string;
 }
 
 /** 自动使用：一条「条件 → 使用物品」规则 */
@@ -202,6 +210,8 @@ export interface MonitorStat {
   perMin: number;
   /** 按分类键(keyGroup)细分（如各物品名各自的数量）；无 keyGroup 时不含 */
   byKey?: Record<string, MonitorKeyStat>;
+  /** 通用规则包的多桶分类与估值摘要（无规则包分类/定价时不含） */
+  packBuckets?: RulePackBucketSummary | null;
   /** 服务器扩展按收竿/菜单上下文分类；旧入账留在 history，不参与近期速率。 */
   fishingIncome?: {
     startedAt: number;
@@ -254,6 +264,148 @@ export interface FishingYieldItem {
   countPerHour: number;
   valuePerHour: number | null;
   priority: boolean;
+}
+
+// ==================== 服务器规则包 / 玩法包（免构建 JSON 热导入） ====================
+
+export interface RulePackBucketItem {
+  count: number;
+  unit?: number | null;
+  value?: number | null;
+}
+
+export interface RulePackBucketStat {
+  key: string;
+  label: string;
+  total: number;
+  value?: number | null;
+  byName: Record<string, RulePackBucketItem>;
+}
+
+export interface RulePackBucketSummary {
+  unit?: string;
+  totalValue?: number;
+  recentItems: number;
+  windowMinutes: number;
+  recentPerMin: number;
+  recentValuePerHour?: number | null;
+  escapes?: number;
+  buckets: RulePackBucketStat[];
+}
+
+export interface RulePackClassifyBucketRule {
+  key: string;
+  label: string;
+  when?: {
+    itemRegex?: string;
+    windowTitleRegex?: string;
+    lineRegex?: string;
+    fishingActive?: boolean;
+    recentBiteSec?: number;
+  };
+}
+
+export interface RulePackClassifyRule {
+  ruleId: string;
+  defaultBucket?: string;
+  defaultLabel?: string;
+  escapeRegex?: string;
+  buckets: RulePackClassifyBucketRule[];
+}
+
+export interface RulePackPricing {
+  unit?: string;
+  ruleId?: string;
+  bucketKey?: string;
+  prices?: Record<string, number>;
+  regexPrices?: { pattern: string; price: number }[];
+}
+
+export interface RulePackLogView {
+  id: string;
+  label: string;
+  keepErrors?: boolean;
+  include?: string[];
+  exclude?: string[];
+  rewrite?: { match: string; to: string }[];
+  dedupe?: boolean;
+}
+
+export type RulePackReactionTrigger =
+  | { type: "chat_regex"; pattern: string }
+  | { type: "rule_hit"; ruleId: string; everyCount?: number; bucketKey?: string }
+  | { type: "idle_zero"; ruleId: string; minutes: number };
+
+export type RulePackReactionAction =
+  | { type: "cmd"; command: string }
+  | { type: "run_script"; script: string }
+  | { type: "toggle_module"; module: ModuleName; active: boolean }
+  | { type: "notify"; message: string };
+
+export interface RulePackReaction {
+  id: string;
+  label: string;
+  enabled: boolean;
+  cooldownSec?: number;
+  trigger: RulePackReactionTrigger;
+  action: RulePackReactionAction;
+}
+
+export interface RulePackQuickAction {
+  id: string;
+  label: string;
+  kind: "cmd" | "script" | "mod_key";
+  command?: string;
+  script?: string;
+  provider?: "dragoncore" | "vexview";
+  key?: string;
+}
+
+export interface RulePackModMenu {
+  enabled?: boolean;
+  protocol?: string;
+  vexVersion?: string;
+  keys?: string[];
+  forcedKeyProviders?: Record<string, "dragoncore" | "vexview">;
+  submenu?: { alias: string; key: string; label?: string; texture?: string };
+  menuTitles?: Record<string, string>;
+  textureLabels?: Record<string, string>;
+}
+
+export interface RulePack {
+  schemaVersion?: number;
+  id: string;
+  name: string;
+  description?: string;
+  author?: string;
+  matchHost?: string[];
+  monitorRules?: MonitorRule[];
+  classify?: RulePackClassifyRule[];
+  pricing?: RulePackPricing;
+  logViews?: RulePackLogView[];
+  reactions?: RulePackReaction[];
+  scripts?: BotScript[];
+  quickActions?: RulePackQuickAction[];
+  modMenu?: RulePackModMenu;
+}
+
+export interface RulePackSummary {
+  id: string;
+  name: string;
+  description?: string;
+  author?: string;
+  matchHost: string[];
+  source: "ui" | "file";
+  counts: {
+    monitorRules: number;
+    classify: number;
+    prices: number;
+    logViews: number;
+    reactions: number;
+    scripts: number;
+    quickActions: number;
+    hasModMenu: boolean;
+  };
 }
 
 export interface SavedLocation {
@@ -359,6 +511,8 @@ export interface WindowState {
 export interface BotSummary {
   /** 可选服务器扩展能力；由引擎已注册的独立适配包提供。 */
   serverAdapter?: { id: string; menu?: boolean; defaultLogFilter?: string };
+  /** 当前对该机器人生效的规则包摘要列表 */
+  activeRulePacks?: { id: string; name: string }[];
   id: BotId;
   username: string;
   host: string;
@@ -507,6 +661,7 @@ export interface DataBundle {
   bots: BotConfig[];
   scripts: Record<string, unknown>;
   customScripts: Record<string, unknown>;
+  rulePacks?: RulePack[];
 }
 
 export const ClientCommands = {

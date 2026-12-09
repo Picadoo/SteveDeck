@@ -30,6 +30,12 @@ import type { BotInstance, BotInstanceCtor } from "./types/botInstance";
 const BotInstanceClass = require("./BotInstance") as BotInstanceCtor;
 const logger = require("./utils/logger");
 const { getServerAdapter } = require("./adapters");
+const {
+  getAllRulePacks,
+  reloadRulePacks: reloadRulePackStore,
+  resolveRulePacksForBot,
+  saveRulePack: saveRulePackStore,
+} = require("./rulePacks/store");
 
 // 透传事件白名单 = UI（packages/ui/src/lib/engine.ts）实际监听的模块专属事件。
 // 引擎新增推送事件时必须同步：UI 加监听 + 此处加名单；只加引擎侧=死推送（历史上积累过 5 个）。
@@ -117,6 +123,10 @@ const SETTINGS_SANITIZERS: Record<string, (v: unknown) => unknown | undefined> =
   savedLocations: (v) => (Array.isArray(v) ? v : undefined),
   activeScript: (v) => (typeof v === "string" || v === null ? v : undefined),
   monitorRules: (v) => (Array.isArray(v) ? v : undefined),
+  rulePackIds: (v) =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0 && x.length <= 64).slice(0, 64) : undefined,
+  disabledRulePackIds: (v) =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0 && x.length <= 64).slice(0, 64) : undefined,
   scripts: (v) => (v && typeof v === "object" ? v : undefined), // 历史遗留：旧版脚本库回退源
 };
 
@@ -495,11 +505,13 @@ class BotManager {
     // biome-ignore lint/complexity/useOptionalChain: 换成 bot?.entity 会断掉 TS 的别名收窄链（inst 变 possibly undefined）
     const online = !!(inst && bot && bot.entity);
     this.dailyOnline.syncOne(cfg.id, online);
+    const activeRulePacks = resolveRulePacksForBot(cfg).map((p: any) => ({ id: p.id, name: p.name }));
     return {
       id: cfg.id,
       username: cfg.username,
       host: cfg.host,
       serverAdapter: getServerAdapter(cfg)?.summary?.(cfg),
+      ...(activeRulePacks.length ? { activeRulePacks } : {}),
       // 在线时报真实协商版本（auto 模式下 cfg.version 只是 "auto"，贴图地址等要用真版本）
       version: (online && bot.version) || (cfg.version !== "auto" ? cfg.version : undefined),
       note: cfg.note ?? null,
@@ -594,6 +606,7 @@ class BotManager {
       bots: this.configs,
       scripts: this.loadScripts(),
       customScripts: this.loadCustomScripts(),
+      rulePacks: getAllRulePacks(),
     };
   }
 
@@ -691,7 +704,25 @@ class BotManager {
       }
       this.saveCustomScripts(lib);
     }
+    if (Array.isArray(bundle.rulePacks)) {
+      for (const pack of bundle.rulePacks.slice(0, 32)) {
+        try {
+          saveRulePackStore(pack);
+        } catch (e: any) {
+          logger.warn(`[BotManager] 跳过无效导入规则包: ${e?.message ?? e}`);
+        }
+      }
+      this.refreshRulePacks();
+    }
     return { bots, scripts, customScripts };
+  }
+
+  /** 重新扫描规则包目录并通知全部在线实例热更新。 */
+  refreshRulePacks(): any[] {
+    const list = reloadRulePackStore();
+    this.eachInstance((inst) => inst.reloadRulePacks?.());
+    this.io?.emit(ServerEvents.BOTS_SNAPSHOT, { bots: this.buildSnapshot() });
+    return list;
   }
 
   // ============ 脚本库 ============

@@ -1,14 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
-import { Plus, Trash2, RotateCcw, Pencil, Radio, FlaskConical, Power, Settings, ChevronDown, Sparkles } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Plus, Trash2, RotateCcw, Pencil, Radio, FlaskConical, Power, Settings, ChevronDown, Sparkles, Package } from "lucide-react";
 import { Button, Badge, Input } from "@/components/ui/primitives";
 import Modal from "@/components/ui/Modal";
+import RulePackModal from "./RulePackModal";
 import { cmd } from "@/lib/engine";
 import { useStore } from "@/store/useStore";
 import { useConfirmClick } from "@/lib/useConfirmClick";
 import { fmtBig } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { MONITOR_PRESETS, instantiatePreset, blankRule } from "./monitorPresets";
-import type { MonitorRule, MonitorStat, MonitorKeyStat } from "@mcbot/protocol";
+import type { MonitorRule, MonitorStat, MonitorKeyStat, RulePackBucketSummary } from "@mcbot/protocol";
 import { hasServerFishingYield, ServerFishingYield, ServerFishingStock } from '@/adapters';
 
 const AGG: { key: MonitorRule["agg"]; label: string; hint: string }[] = [
@@ -87,10 +88,23 @@ export default function MonitorPanel({ botId, fishing = false }: { botId: string
   const [open, setOpen] = useState(false);
   const [manage, setManage] = useState(false);
   const [editing, setEditing] = useState<MonitorRule | null>(null);
+  const [packModalOpen, setPackModalOpen] = useState(false);
   const [showPresets, setShowPresets] = useState(false);
   const [showAllItems, setShowAllItems] = useState(false);
   const [incomeView, setIncomeView] = useState<"fishing" | "purchase" | "opening" | "other" | "history">("fishing");
   const [valuationBusy, setValuationBusy] = useState(false);
+
+  const activePackKey = (bot?.activeRulePacks || []).map((p) => p.id).join(",");
+
+  const reloadMonitor = useCallback(async () => {
+    const r = await cmd.monitor.get(botId);
+    if (r.ok && r.data) {
+      setRules(r.data.rules || []);
+      setMonitorStats(botId, r.data.stats || {});
+      setRulesLoaded(true);
+    }
+    return r;
+  }, [botId, setMonitorStats]);
 
   useEffect(() => {
     setRules([]);
@@ -110,13 +124,19 @@ export default function MonitorPanel({ botId, fishing = false }: { botId: string
       }
     })();
     return () => { stale = true; };
-  }, [botId, pushToast, setMonitorStats]);
+  }, [botId, activePackKey, pushToast, setMonitorStats]);
 
   async function save(next: MonitorRule[]) {
     if (!rulesLoaded) { pushToast("规则尚未加载成功，禁止保存（防止覆盖引擎侧已有规则）", "error"); return; }
+    const manualNext = next.filter((r) => !r.sourcePackId);
     setRules(next);
-    const r = await cmd.monitor.setRules(botId, next);
-    if (!r.ok) pushToast(r.error || "保存失败", "error");
+    const r = await cmd.monitor.setRules(botId, manualNext);
+    if (r.ok && r.data) {
+      setRules(r.data.rules || []);
+      setMonitorStats(botId, r.data.stats || {});
+    } else if (!r.ok) {
+      pushToast(r.error || "保存失败", "error");
+    }
   }
   const toggle = (id: string) => save(rules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)));
   const del = (id: string) => save(rules.filter((r) => r.id !== id));
@@ -204,6 +224,16 @@ export default function MonitorPanel({ botId, fishing = false }: { botId: string
           </button>
         )}
         <button type="button"
+          onClick={() => setPackModalOpen(true)}
+          className="flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-[11px] text-muted hover:bg-surface hover:text-fg"
+          title="服务器规则包（免构建导入监听/联动/估值）"
+        >
+          <Package className="h-3.5 w-3.5" />
+          {(bot?.activeRulePacks?.length ?? 0) > 0 && (
+            <span className="font-semibold text-accent">{bot!.activeRulePacks!.length}</span>
+          )}
+        </button>
+        <button type="button"
           onClick={() => setManage(true)}
           className="shrink-0 rounded p-1 text-muted hover:bg-surface hover:text-fg"
           title="配置监听规则"
@@ -281,7 +311,8 @@ export default function MonitorPanel({ botId, fishing = false }: { botId: string
                       <span className="ml-1.5 text-[10px] text-muted">{subText(rule, st)}</span>
                     </span>
                   </div>
-                  {krows.length > 0 && (
+                  {st?.packBuckets && <PackBucketsView summary={st.packBuckets} />}
+                  {!st?.packBuckets && krows.length > 0 && (
                     <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-muted">
                       {krows.slice(0, 8).map(([k, v]) => (
                         <span key={k} className="whitespace-nowrap">
@@ -298,7 +329,7 @@ export default function MonitorPanel({ botId, fishing = false }: { botId: string
         </div>
       )}
 
-      {/* 配置弹窗：规则增删改 + 预设 + 重置 */}
+      {/* 配置弹窗：规则增删改 + 预设 + 规则包 + 重置 */}
       <Modal
         open={manage}
         onClose={() => setManage(false)}
@@ -312,6 +343,9 @@ export default function MonitorPanel({ botId, fishing = false }: { botId: string
             >
               <RotateCcw className="h-3.5 w-3.5" /> {resetDialog.arming ? "确认重置?" : "重置统计"}
             </Button>
+            <Button variant="secondary" onClick={() => setPackModalOpen(true)}>
+              <Package className="h-3.5 w-3.5" /> 规则包
+            </Button>
             <Button variant="secondary" onClick={() => setShowPresets(true)}>
               预设
             </Button>
@@ -323,34 +357,55 @@ export default function MonitorPanel({ botId, fishing = false }: { botId: string
       >
         {rules.length === 0 ? (
           <div className="py-6 text-center text-sm text-muted">
-            还没有规则，点「预设」一键导入，或「新建规则」手动添加
+            还没有规则，点「预设」或「规则包」一键导入，或「新建规则」手动添加
           </div>
         ) : (
           <div className="space-y-1.5">
             {rules.map((rule) => (
               <div key={rule.id} className={cn("flex items-center gap-2 rounded-lg bg-surface-2/50 px-2.5 py-2", !rule.enabled && "opacity-50")}>
-                <button type="button" onClick={() => toggle(rule.id)} className={cn("shrink-0", rule.enabled ? "text-success" : "text-muted")} title={rule.enabled ? "停用" : "启用"}>
-                  <Power className="h-4 w-4" />
-                </button>
+                {!rule.sourcePackId ? (
+                  <button type="button" onClick={() => toggle(rule.id)} className={cn("shrink-0", rule.enabled ? "text-success" : "text-muted")} title={rule.enabled ? "停用" : "启用"}>
+                    <Power className="h-4 w-4" />
+                  </button>
+                ) : (
+                  <Package className="h-4 w-4 shrink-0 text-accent" />
+                )}
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="truncate text-sm font-medium">{rule.label || "(未命名)"}</span>
                     <Badge tone="neutral">{aggLabel(rule.agg)}</Badge>
                     {rule.keyGroup ? <Badge tone="accent">分组</Badge> : null}
+                    {rule.persist ? <Badge tone="neutral">持久</Badge> : null}
+                    {rule.sourcePackId ? <Badge tone="accent">规则包</Badge> : null}
                   </div>
                   <div className="truncate font-mono text-[10px] text-muted/70">/{rule.pattern}/</div>
                 </div>
-                <button type="button" onClick={() => setEditing(rule)} className="shrink-0 rounded p-1 text-muted hover:text-fg" title="编辑">
-                  <Pencil className="h-3.5 w-3.5" />
-                </button>
-                <button type="button" onClick={() => del(rule.id)} className="shrink-0 rounded p-1 text-muted hover:text-danger" title="删除">
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                {rule.sourcePackId ? (
+                  <span className="shrink-0 text-[10px] text-muted">包内托管</span>
+                ) : (
+                  <>
+                    <button type="button" onClick={() => setEditing(rule)} className="shrink-0 rounded p-1 text-muted hover:text-fg" title="编辑">
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button type="button" onClick={() => del(rule.id)} className="shrink-0 rounded p-1 text-muted hover:text-danger" title="删除">
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </>
+                )}
               </div>
             ))}
           </div>
         )}
       </Modal>
+
+      <RulePackModal
+        botId={botId}
+        open={packModalOpen}
+        onClose={() => setPackModalOpen(false)}
+        onChanged={() => {
+          void reloadMonitor();
+        }}
+      />
 
       {editing && <RuleEditor botId={botId} rule={editing} onSave={upsert} onClose={() => setEditing(null)} />}
 
@@ -564,6 +619,10 @@ function RuleEditor({
             <input type="checkbox" checked={draft.numberMode} onChange={(e) => set({ numberMode: e.target.checked })} className="h-4 w-4 accent-accent" />
             解析为数字（认 万/亿/兆）
           </label>
+          <label className="flex cursor-pointer items-center gap-1.5 pt-5 text-sm">
+            <input type="checkbox" checked={!!draft.persist} onChange={(e) => set({ persist: e.target.checked })} className="h-4 w-4 accent-accent" />
+            重启保留统计
+          </label>
         </div>
         <p className="-mt-1 text-[11px] text-muted">
           分组键：把某个捕获组当「物品名」等分类，按它各自累计。如「已存入 (物品)X(数量)」设 分组键=1、值=2，就能分物品统计。
@@ -620,5 +679,67 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
       <span className="mb-1 block text-xs font-medium text-muted">{label}</span>
       {children}
     </label>
+  );
+}
+
+function PackBucketsView({ summary }: { summary: RulePackBucketSummary }) {
+  const [bucketKey, setBucketKey] = useState(summary.buckets[0]?.key || "");
+  const [showAll, setShowAll] = useState(false);
+  const current = summary.buckets.find((b) => b.key === bucketKey) || summary.buckets[0];
+  const entries = current ? Object.entries(current.byName).sort((a, z) => z[1].count - a[1].count) : [];
+
+  return (
+    <div className="mt-1.5 border-t border-border/60 pt-1.5">
+      <div className="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted">
+        <span>近10分钟 <b className="text-fg">{summary.recentItems}</b> 件（{summary.recentPerMin.toFixed(1)}/分）</span>
+        {summary.totalValue != null && (
+          <span>估值 <b className="text-accent">{fmtBig(summary.totalValue)}</b> {summary.unit || "游戏币"}</span>
+        )}
+        {summary.recentValuePerHour != null && (
+          <span>约 <b className="text-accent">{fmtBig(summary.recentValuePerHour)}</b> {summary.unit || ""}/时</span>
+        )}
+        {summary.escapes ? <span className="text-warning">跑鱼 {summary.escapes} 次</span> : null}
+      </div>
+      {summary.buckets.length > 0 && (
+        <div className="mb-1.5 flex flex-wrap gap-1">
+          {summary.buckets.map((b) => (
+            <button
+              key={b.key}
+              type="button"
+              onClick={() => {
+                setBucketKey(b.key);
+                setShowAll(false);
+              }}
+              className={cn(
+                "rounded px-2 py-0.5 text-[11px]",
+                current?.key === b.key ? "bg-accent/15 text-accent" : "text-muted hover:bg-surface",
+              )}
+            >
+              {b.label} {fmtBig(b.total)}
+            </button>
+          ))}
+        </div>
+      )}
+      {entries.length > 0 && (
+        <div className="grid grid-cols-1 gap-x-4 gap-y-0.5 text-[11px] sm:grid-cols-2">
+          {entries.slice(0, showAll ? entries.length : 8).map(([name, info]) => (
+            <div key={name} className="flex items-baseline justify-between gap-2">
+              <span className="min-w-0 truncate text-muted">{name}</span>
+              <span className="shrink-0 font-medium tabular-nums">
+                ×{fmtBig(info.count)}
+                {info.value != null && (
+                  <span className="ml-1 text-[10px] text-accent">({fmtBig(info.value)})</span>
+                )}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      {entries.length > 8 && (
+        <button type="button" onClick={() => setShowAll((v) => !v)} className="mt-1 text-[11px] text-accent">
+          {showAll ? "收起" : `展开其他 ${entries.length - 8} 种`}
+        </button>
+      )}
+    </div>
   );
 }

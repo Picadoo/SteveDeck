@@ -11,7 +11,7 @@ import { dataPath } from "../config/paths";
 
 const logger = require("../utils/logger");
 
-export type NotifyEventKind = "death" | "kick" | "offline" | "online" | "watch" | "test";
+export type NotifyEventKind = "death" | "kick" | "offline" | "online" | "watch" | "rule" | "test";
 export type NotifyPreset =
   | "generic"
   | "dingtalk"
@@ -127,6 +127,7 @@ const EVENT_LABEL: Record<NotifyEventKind, string> = {
   offline: "掉线（已停止重连）",
   online: "已上线",
   watch: "盯人命中",
+  rule: "规则告警",
   test: "测试通知",
 };
 
@@ -237,7 +238,7 @@ export function publishBotEvent(evt: BotEvent): void {
   try {
     const cfg = loadNotifyConfig();
     if (!cfg.enabled || !cfg.url) return;
-    if (evt.kind !== "test" && !cfg.events[evt.kind]) return;
+    if (evt.kind !== "test" && evt.kind !== "rule" && !cfg.events[evt.kind]) return;
     if (evt.kind !== "test" && cfg.cooldownSec > 0) {
       const key = `${evt.kind}:${evt.botId || evt.username || ""}`;
       const now = Date.now();

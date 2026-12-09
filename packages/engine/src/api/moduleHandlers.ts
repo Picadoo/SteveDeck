@@ -5,6 +5,14 @@ import { type Ack, ok, fail } from "./ack";
 import type { BotInstance } from "../types/botInstance";
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { isChatBlocked } = require("../utils/chatSafety"); // 命令安全过滤(API-1)：存储前即时拦截
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const {
+  listRulePacks,
+  getRulePack,
+  saveRulePack,
+  deleteRulePack,
+  resolveRulePacksForBot,
+} = require("../rulePacks/store");
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -174,6 +182,14 @@ export function registerModuleHandlers(_io: IOServer, socket: Socket): void {
       { id, module, action, args = {} }: { id: string; module: string; action: string; args?: any },
       ack?: Ack,
     ) => {
+      if (module === "rulepack") {
+        try {
+          ack?.(await handleRulePackAction(id, action, args));
+        } catch (e: any) {
+          ack?.(fail(String(e?.message ?? e)));
+        }
+        return;
+      }
       const inst = botManager.getInstance(id);
       if (!inst) return ack?.(fail("机器人不存在"));
       try {
@@ -808,4 +824,93 @@ function persistHunterArea(id: string, inst: BotInstance): void {
       config: { ...cur, huntArea: inst.mobHunterTask?.huntArea },
     };
   });
+}
+
+async function handleRulePackAction(id: string, action: string, args: any): Promise<CommandAck> {
+  switch (action) {
+    case "list": {
+      const cfg = id ? botManager.getConfig(id) : undefined;
+      const activeIds = cfg ? resolveRulePacksForBot(cfg).map((p: any) => p.id) : [];
+      return ok({ packs: listRulePacks(), activeIds });
+    }
+    case "active": {
+      const cfg = id ? botManager.getConfig(id) : undefined;
+      return ok({ packs: cfg ? resolveRulePacksForBot(cfg) : [] });
+    }
+    case "get": {
+      const pack = getRulePack(String(args.packId || ""));
+      return pack ? ok(pack) : fail("规则包不存在");
+    }
+    case "save": {
+      const summary = saveRulePack(args.pack);
+      botManager.refreshRulePacks();
+      return ok(summary);
+    }
+    case "delete": {
+      const deleted = deleteRulePack(String(args.packId || ""));
+      if (!deleted) return fail("规则包不存在");
+      botManager.refreshRulePacks();
+      return ok({ deleted: true });
+    }
+    case "reload": {
+      const packs = botManager.refreshRulePacks();
+      const cfg = id ? botManager.getConfig(id) : undefined;
+      const activeIds = cfg ? resolveRulePacksForBot(cfg).map((p: any) => p.id) : [];
+      return ok({ packs, activeIds });
+    }
+    case "bind": {
+      const packId = String(args.packId || "").trim();
+      const mode = String(args.mode || "enable");
+      if (!getRulePack(packId)) return fail("规则包不存在");
+      const cfg = botManager.getConfig(id);
+      if (!cfg) return fail("机器人不存在");
+      persistSettings(id, (s) => {
+        const enabled = new Set(Array.isArray(s.rulePackIds) ? s.rulePackIds : []);
+        const disabled = new Set(Array.isArray(s.disabledRulePackIds) ? s.disabledRulePackIds : []);
+        if (mode === "enable") {
+          enabled.add(packId);
+          disabled.delete(packId);
+        } else if (mode === "disable") {
+          enabled.delete(packId);
+          disabled.add(packId);
+        } else {
+          enabled.delete(packId);
+          disabled.delete(packId);
+        }
+        s.rulePackIds = enabled.size ? [...enabled] : undefined;
+        s.disabledRulePackIds = disabled.size ? [...disabled] : undefined;
+      });
+      botManager.refreshRulePacks();
+      const updatedCfg = botManager.getConfig(id);
+      return ok({ activeIds: updatedCfg ? resolveRulePacksForBot(updatedCfg).map((p: any) => p.id) : [] });
+    }
+    case "copyScripts": {
+      const pack = getRulePack(String(args.packId || ""));
+      if (!pack) return fail("规则包不存在");
+      const list = Array.isArray(pack.scripts) ? pack.scripts : [];
+      if (list.length === 0) return fail("该规则包没有附带脚本");
+      const lib = botManager.loadScripts();
+      const overwrite = !!args.overwrite;
+      let copied = 0;
+      for (const s of list) {
+        if (!s?.name || FORBIDDEN_KEYS.has(s.name)) continue;
+        if (!overwrite && Object.hasOwn(lib, s.name)) continue;
+        lib[s.name] = s;
+        copied++;
+      }
+      botManager.saveScripts(lib);
+      botManager.eachInstance((inst) => inst.preloadScripts?.(lib));
+      return ok({ copied, total: list.length });
+    }
+    case "runAction": {
+      const inst = botManager.getInstance(id);
+      if (!inst || typeof inst.runRulePackAction !== "function") {
+        return fail("机器人离线或监听模块未就绪");
+      }
+      const res = await inst.runRulePackAction(String(args.packId || ""), String(args.actionId || ""));
+      return ok(res);
+    }
+    default:
+      return fail(`未知规则包操作: ${action}`);
+  }
 }

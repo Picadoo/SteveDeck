@@ -185,3 +185,53 @@ export function saveBotLogs(data: PersistedBotLogs): void {
     }
   }
 }
+
+// ==================== 规则包与持久化监听统计 ====================
+function rulePacksFile(): string {
+  return dataPath("rule_packs.json");
+}
+
+export function loadRulePacks(): Record<string, unknown> {
+  return readJson<Record<string, unknown>>(rulePacksFile(), {});
+}
+
+export function saveRulePacks(packs: Record<string, unknown>): void {
+  writeJsonAtomic(rulePacksFile(), packs);
+}
+
+function rulePackStatsFile(botId: string): string {
+  const safeId = String(botId || "default").replace(/[^a-zA-Z0-9_-]/g, "_");
+  return dataPath(`rulepack-stats-${safeId}.json`);
+}
+
+export function loadRulePackStats(botId: string): Record<string, unknown> | null {
+  return readJson<Record<string, unknown> | null>(rulePackStatsFile(botId), null);
+}
+
+export function saveRulePackStats(botId: string, data: Record<string, unknown>): void {
+  const file = rulePackStatsFile(botId);
+  const tmp = `${file}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+    const delays = [20, 50, 100];
+    for (let i = 0; ; i++) {
+      try {
+        fs.renameSync(tmp, file);
+        return;
+      } catch (e: any) {
+        const code = e?.code;
+        if ((code === "EPERM" || code === "EBUSY") && i < delays.length) {
+          sleepSyncMs(delays[i]);
+          continue;
+        }
+        throw e;
+      }
+    }
+  } catch {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+  }
+}
