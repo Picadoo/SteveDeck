@@ -26,6 +26,7 @@ import {
   Swords,
   Tag,
   Compass,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { Button, Input } from "@/components/ui/primitives";
@@ -36,6 +37,15 @@ import { useConfirmClick } from "@/lib/useConfirmClick";
 import { healthPct } from "@/lib/format";
 import { MODULES } from "./moduleDefs";
 import ChatOverlay from "./ChatOverlay";
+import {
+  detectViewerOverlayPreset,
+  loadViewerOverlayConfig,
+  saveViewerOverlayConfig,
+  VIEWER_OVERLAY_PRESETS,
+  type ViewerChatSize,
+  type ViewerOverlayConfig,
+  type ViewerOverlayPresetId,
+} from "./viewerOverlayConfig";
 import { cn } from "@/lib/cn";
 import type { BotSummary, ScriptSummary } from "@mcbot/protocol";
 import type { ViewerPickResult, ViewerSelectedEntitySync } from "@/features/viewer/LightViewerCanvas";
@@ -230,6 +240,161 @@ function ViewerModsBar({ botId, fallbackBot }: { botId: string; fallbackBot: Bot
   );
 }
 
+const OVERLAY_PRESET_LABELS: ReadonlyArray<{ id: ViewerOverlayPresetId; label: string }> = [
+  { id: "clean", label: "纯净" },
+  { id: "compact", label: "精简" },
+  { id: "full", label: "完整" },
+];
+const OVERLAY_LINE_OPTIONS = [1, 2, 3, 4, 6] as const;
+const OVERLAY_SEC_OPTIONS = [2, 4, 6, 8] as const;
+const OVERLAY_WIDTH_OPTIONS = [45, 60, 75, 85] as const;
+const OVERLAY_SIZE_OPTIONS: ReadonlyArray<{ value: ViewerChatSize; label: string }> = [
+  { value: "xs", label: "极小" },
+  { value: "sm", label: "标准" },
+  { value: "md", label: "偏大" },
+];
+
+function chipCls(active: boolean): string {
+  return cn(
+    "rounded border px-1.5 py-0.5 text-[11px] transition-colors",
+    active
+      ? "border-accent/50 bg-accent/15 font-medium text-accent"
+      : "border-border bg-surface text-muted hover:text-fg",
+  );
+}
+
+function ViewerOverlayConfigPanel({
+  cfg,
+  onChange,
+}: {
+  cfg: ViewerOverlayConfig;
+  onChange: (patch: Partial<ViewerOverlayConfig> | ViewerOverlayConfig) => void;
+}) {
+  const activePreset = detectViewerOverlayPreset(cfg);
+  return (
+    <div className="space-y-2 rounded-lg border border-border bg-surface-2/40 p-2.5 text-xs">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-[11px] text-muted">预设</span>
+        {OVERLAY_PRESET_LABELS.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            onClick={() => onChange(VIEWER_OVERLAY_PRESETS[p.id])}
+            className={chipCls(activePreset === p.id)}
+          >
+            {p.label}
+          </button>
+        ))}
+        <span className="mx-0.5 h-3.5 w-px bg-border" />
+        <button
+          type="button"
+          onClick={() => onChange({ chatEnabled: !cfg.chatEnabled })}
+          className={chipCls(cfg.chatEnabled)}
+        >
+          消息浮窗
+        </button>
+        <button type="button" onClick={() => onChange({ showHud: !cfg.showHud })} className={chipCls(cfg.showHud)}>
+          左上状态栏
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ showTargetBar: !cfg.showTargetBar })}
+          className={chipCls(cfg.showTargetBar)}
+        >
+          点选浮窗
+        </button>
+      </div>
+
+      {cfg.chatEnabled && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          <div className="flex items-center gap-1">
+            <span className="text-[11px] text-muted">来源</span>
+            <button
+              type="button"
+              onClick={() => onChange({ chatChannels: { ...cfg.chatChannels, chat: !cfg.chatChannels.chat } })}
+              className={chipCls(cfg.chatChannels.chat)}
+            >
+              聊天
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onChange({ chatChannels: { ...cfg.chatChannels, actionbar: !cfg.chatChannels.actionbar } })
+              }
+              className={chipCls(cfg.chatChannels.actionbar)}
+            >
+              动作栏
+            </button>
+            <button
+              type="button"
+              onClick={() => onChange({ chatChannels: { ...cfg.chatChannels, error: !cfg.chatChannels.error } })}
+              className={chipCls(cfg.chatChannels.error)}
+            >
+              报错
+            </button>
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[11px] text-muted">条数</span>
+            {OVERLAY_LINE_OPTIONS.map((n) => (
+              <button
+                key={n}
+                type="button"
+                onClick={() => onChange({ chatMaxLines: n })}
+                className={chipCls(cfg.chatMaxLines === n)}
+              >
+                {n}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[11px] text-muted">停留</span>
+            {OVERLAY_SEC_OPTIONS.map((sec) => (
+              <button
+                key={sec}
+                type="button"
+                onClick={() => onChange({ chatDurationSec: sec })}
+                className={chipCls(cfg.chatDurationSec === sec)}
+              >
+                {sec}s
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[11px] text-muted">宽度</span>
+            {OVERLAY_WIDTH_OPTIONS.map((w) => (
+              <button
+                key={w}
+                type="button"
+                onClick={() => onChange({ chatMaxWidthPct: w })}
+                className={chipCls(cfg.chatMaxWidthPct === w)}
+              >
+                {w}%
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[11px] text-muted">字号</span>
+            {OVERLAY_SIZE_OPTIONS.map((sz) => (
+              <button
+                key={sz.value}
+                type="button"
+                onClick={() => onChange({ chatSize: sz.value })}
+                className={chipCls(cfg.chatSize === sz.value)}
+              >
+                {sz.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <p className="text-[10px] leading-relaxed text-muted">
+        默认「精简」仅保留最近 2 条消息（4 秒淡出、占宽 60%、不显示高频动作栏），设置会自动保存在本地。
+      </p>
+    </div>
+  );
+}
+
 export default function Viewer({
   bot,
   popout = false,
@@ -262,7 +427,21 @@ export default function Viewer({
 
   const [walk, setWalk] = useState(false); // 操控模式：显示摇杆
   const [showMods, setShowMods] = useState(false); // 模块快速开关折叠
+  const [overlayCfg, setOverlayCfg] = useState<ViewerOverlayConfig>(loadViewerOverlayConfig);
+  const [showOverlayCfg, setShowOverlayCfg] = useState(false);
   const [showHelp, setShowHelp] = useState(false); // 操作说明默认收起
+
+  const updateOverlayCfg = (patch: Partial<ViewerOverlayConfig> | ViewerOverlayConfig) => {
+    setOverlayCfg((prev) => {
+      const next: ViewerOverlayConfig = {
+        ...prev,
+        ...patch,
+        chatChannels: patch.chatChannels ? { ...patch.chatChannels } : prev.chatChannels,
+      };
+      saveViewerOverlayConfig(next);
+      return next;
+    });
+  };
   const [cmdText, setCmdText] = useState("");
   // 踩点列表 + 脚本快捷条
   const [marks, setMarks] = useState<Mark[]>(() => loadMarks(bot.id));
@@ -642,17 +821,30 @@ export default function Viewer({
         )}
 
         {/* 悬浮字幕（开启走动摇杆时上移避让） */}
-        <ChatOverlay botId={bot.id} className={walk ? "bottom-[8.8rem]" : undefined} />
+        <ChatOverlay
+          botId={bot.id}
+          className={walk ? "bottom-[8.8rem]" : undefined}
+          enabled={overlayCfg.chatEnabled}
+          maxLines={overlayCfg.chatMaxLines}
+          showMs={overlayCfg.chatDurationSec * 1000}
+          maxWidthPct={overlayCfg.chatMaxWidthPct}
+          size={overlayCfg.chatSize}
+          channels={overlayCfg.chatChannels}
+        />
 
         {/* 顶部浮层：左上可折叠坐标状态 HUD + 右上紧凑工具条（自动换行防重叠） */}
         <div className="pointer-events-none absolute inset-x-1.5 top-1.5 z-20 flex items-start justify-between gap-1.5 sm:inset-x-2 sm:top-2">
-          <ViewerHud
-            botId={bot.id}
-            fallbackBot={bot}
-            trafficKb={trafficKb}
-            collapsed={hudCollapsed}
-            onToggle={toggleHudCollapsed}
-          />
+          {overlayCfg.showHud ? (
+            <ViewerHud
+              botId={bot.id}
+              fallbackBot={bot}
+              trafficKb={trafficKb}
+              collapsed={hudCollapsed}
+              onToggle={toggleHudCollapsed}
+            />
+          ) : (
+            <span />
+          )}
           <div className="pointer-events-none flex min-w-0 flex-1 flex-wrap items-center justify-end gap-1">
             <button
               type="button"
@@ -825,10 +1017,10 @@ export default function Viewer({
         )}
 
         {/* 3D 点选目标浮窗动作条（触屏点选或桌面左键选中 NPC/方块后弹出，支持一键右键/走近/攻击/踩点） */}
-        {selectedTarget && bot.online && (
+        {overlayCfg.showTargetBar && selectedTarget && bot.online && (
           <div
             className={cn(
-              "absolute left-1/2 z-20 flex max-w-[calc(100%-1rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-lg border border-emerald-400/40 bg-black/75 px-2.5 py-1.5 text-[11px] text-white shadow-lg backdrop-blur-sm",
+              "absolute left-1/2 z-20 flex max-w-[calc(100%-0.75rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-1 rounded-lg border border-emerald-400/40 bg-black/75 px-2 py-1 text-[10px] text-white shadow-lg backdrop-blur-sm sm:gap-1.5 sm:px-2.5 sm:py-1.5 sm:text-[11px]",
               walk ? "bottom-[4.8rem]" : firstPerson ? "bottom-12" : "bottom-2",
             )}
           >
@@ -991,6 +1183,14 @@ export default function Viewer({
           模块
           <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", showMods && "rotate-180")} />
         </Button>
+        <Button
+          size="sm"
+          variant={showOverlayCfg ? "secondary" : "ghost"}
+          onClick={() => setShowOverlayCfg((v) => !v)}
+          title="配置 3D 视角内的信息浮窗（显示条数、停留时长、宽度、位置开关）"
+        >
+          <SlidersHorizontal className="h-3.5 w-3.5" /> 浮窗
+        </Button>
         <button
           type="button"
           onClick={() => setShowHelp((v) => !v)}
@@ -1087,6 +1287,8 @@ export default function Viewer({
       )}
 
       {showMods && <ViewerModsBar botId={bot.id} fallbackBot={bot} />}
+
+      {showOverlayCfg && <ViewerOverlayConfigPanel cfg={overlayCfg} onChange={updateOverlayCfg} />}
 
       {showHelp && (
         <p className="rounded-lg border border-border bg-surface-2/40 px-3 py-2 text-[11px] leading-relaxed text-muted">
