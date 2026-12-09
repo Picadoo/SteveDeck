@@ -24,6 +24,7 @@ module.exports = (botInstance) => {
         ) {
             return true;
         }
+        if (botInstance._lightWalkActive) return true;
         if (botInstance._pathfinderLoaded && bot?.pathfinder?.goal) return true;
         return false;
     };

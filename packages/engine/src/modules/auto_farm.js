@@ -131,7 +131,7 @@ module.exports = (botInstance) => {
             // 带清晰超时清理：某棵不可达时不挂死整轮也不泄漏 10s 定时器
             const goal = new goals.GoalNear(position.x, position.y, position.z, 4);
             try {
-                await gotoWithTimeout(bot, goal, 10000);
+                await gotoWithTimeout(bot, goal, 10000, { botInstance });
             } catch (_e) {
                 /* 超时或不可达，下方重查方块位置决定是否可收割 */
             }

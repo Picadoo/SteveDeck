@@ -98,6 +98,10 @@ test('canSleepPhysicsNow：各类活动状态一律禁止休眠', () => {
     assert.equal(canSleepPhysicsNow(inst), false);
     inst.autoMineTask = { active: false };
 
+    inst._lightWalkActive = true;
+    assert.equal(canSleepPhysicsNow(inst), false);
+    inst._lightWalkActive = false;
+
     const tickFn = () => {};
     bot.on('physicsTick', tickFn);
     assert.equal(canSleepPhysicsNow(inst), false, '存在 waitForTicks/自定义 physicsTick 监听时不得休眠');

@@ -77,10 +77,11 @@ interface ViewerSession {
 // 每个 bot 当前活跃的视角会话数（驱动 _viewerActive，通知 packetFilter 放行实体/光照包）
 const activeCountByBot = new Map<string, number>();
 
-function incActive(botId: string, inst: { _viewerActive?: boolean }): void {
+function incActive(botId: string, inst: { _viewerActive?: boolean; _viewerDistance?: number; restoreChunkRetention?: (r?: number) => void }): void {
   const next = (activeCountByBot.get(botId) || 0) + 1;
   activeCountByBot.set(botId, next);
   inst._viewerActive = true;
+  inst.restoreChunkRetention?.(inst._viewerDistance);
 }
 
 function decActive(botId: string, inst: { _viewerActive?: boolean }): void {
@@ -458,7 +459,9 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
         };
 
         session = s;
+        inst._viewerDistance = viewDistance;
         incActive(botId, inst);
+        inst.restoreChunkRetention?.(viewDistance);
 
         bot.on("chunkColumnLoad", onChunkLoad);
         bot.on("blockUpdate", onBlockUpdate);
@@ -496,6 +499,10 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
       const next = clampDist(payload?.viewDistance);
       if (next === session.viewDistance) return;
       session.viewDistance = next;
+      if (session.inst) {
+        session.inst._viewerDistance = next;
+        session.inst.restoreChunkRetention?.(next);
+      }
       syncVisibleChunks(session);
     });
 

@@ -195,7 +195,7 @@ module.exports = (botInstance) => {
             if (e.x < a.x1 - 4 || e.x > a.x2 + 4 || e.z < a.z1 - 4 || e.z > a.z2 + 4) {
                 emitLog('在挖矿区域外，返回区域中心');
                 const cx = (a.x1 + a.x2) / 2, cy = (a.y1 + a.y2) / 2, cz = (a.z1 + a.z2) / 2;
-                try { await gotoWithTimeout(bot, new goals.GoalNear(cx, cy, cz, 3), 30000); } catch (_e2) { /* 走不回去下轮再试 */ }
+                try { await gotoWithTimeout(bot, new goals.GoalNear(cx, cy, cz, 3), 30000, { forcePathfinder: true }); } catch (_e2) { /* 走不回去下轮再试 */ }
                 return schedule(500);
             }
         }
@@ -236,7 +236,7 @@ module.exports = (botInstance) => {
         task._current = pos;
         try {
             // 带超时：不可达目标的 goto 可能永不返回（挂死在 APPROACH）；超时 throw 进熔断计数
-            await gotoWithTimeout(bot, new goals.GoalNear(pos.x, pos.y, pos.z, 2), 20000); // 留余量，更像玩家
+            await gotoWithTimeout(bot, new goals.GoalNear(pos.x, pos.y, pos.z, 2), 20000, { forcePathfinder: true }); // 留余量，更像玩家
             task.approachFails = 0; // 成功到达，清零熔断计数
             setState('MINE');
             return schedule(H.aimDelay(task.config.humanize)); // 瞄准延迟
@@ -316,7 +316,7 @@ module.exports = (botInstance) => {
         if (!task.config.advance.enabled) { setState('SCAN'); return schedule(1000); }
         const t = advanceTarget();
         try {
-            await gotoWithTimeout(bot, new goals.GoalNear(t.x, t.y, t.z, 1), 20000);
+            await gotoWithTimeout(bot, new goals.GoalNear(t.x, t.y, t.z, 1), 20000, { forcePathfinder: true });
             task.advanceFails = 0;
             setState('SCAN');
             return schedule(H.actionInterval(task.config.humanize, 400));

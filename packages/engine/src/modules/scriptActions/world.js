@@ -55,7 +55,7 @@ module.exports = {
         if (!found) { emitLog(`${maxDist}格内没有 ${step.block}`); return; }
         const pos = found.position;
         emitLog(`挖掘 ${found.name} (${pos.x}, ${pos.y}, ${pos.z})`);
-        await gotoWithTimeout(new goals.GoalNear(pos.x, pos.y, pos.z, 2), Number(step.timeout) * 1000);
+        await gotoWithTimeout(new goals.GoalNear(pos.x, pos.y, pos.z, 2), Number(step.timeout) * 1000, { forcePathfinder: true });
         if (ctx.aborted || !bot.entity) return;
         const block = bot.blockAt(pos);
         if (!block || block.name !== found.name) { emitLog('目标方块已消失/变化'); return; }

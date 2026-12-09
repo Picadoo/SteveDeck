@@ -3,10 +3,11 @@
 //   player         按玩家名（包含匹配，洗色码后比对——RPG 服名字常带称号色码）
 //   keyword        按实体名/自定义名牌关键词（含头顶全息盔甲架名牌，和追怪同一套联想）
 //   nearest_player 最近的玩家（谁近跟谁，对象会随距离变化切换）
-// 用 pathfinder GoalFollow 动态跟随；目标丢失保持待命并周期重扫，不会乱跑。
+// 默认走轻量只读地面跟随（createLightFollower），地形需要破墙/涉水/攀爬时无缝切换 pathfinder GoalFollow。
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
     const { goals } = require('mineflayer-pathfinder');
+    const { createLightFollower } = require('../utils/lightWalk');
 
     botInstance.followTask = botInstance.followTask || {
         active: false,
@@ -90,6 +91,13 @@ module.exports = (botInstance) => {
 
     let lostSince = 0;
     let lastLostLogAt = 0;
+    let lightFollower = null;
+    const stopFollower = () => {
+        if (lightFollower) {
+            try { lightFollower.stop(); } catch (_e) { /* ignore */ }
+            lightFollower = null;
+        }
+    };
     const tick = () => {
         if (!task.active || !bot.entity) return;
         try {
@@ -101,12 +109,34 @@ module.exports = (botInstance) => {
                     task.targetId = fresh.id;
                     task.targetName = fresh.username || displayNameOf(fresh) || String(fresh.id);
                     const dist = Math.max(1, Number(task.config.distance) || 3);
-                    bot.pathfinder.setGoal(new goals.GoalFollow(fresh, dist), true);
+                    stopFollower();
+                    const useLight =
+                        !botInstance.config?.settings?.allowDig &&
+                        !botInstance.config?.settings?.useLegacyPathfinder &&
+                        process.env.MCBOT_DISABLE_LIGHT_WALK !== '1' &&
+                        typeof bot.blockAt === 'function' &&
+                        typeof bot.setControlState === 'function' &&
+                        typeof bot.look === 'function';
+                    if (useLight) {
+                        botInstance.clearPathfinderGoal?.();
+                        lightFollower = createLightFollower(bot, botInstance, fresh, dist, {
+                            onFallback: () => {
+                                lightFollower = null;
+                                if (task.active && task.targetId === fresh.id) {
+                                    bot.pathfinder.setGoal(new goals.GoalFollow(fresh, dist), true);
+                                }
+                            },
+                        });
+                    } else {
+                        botInstance.stopLightWalk?.();
+                        bot.pathfinder.setGoal(new goals.GoalFollow(fresh, dist), true);
+                    }
                     emitLog(`跟随目标: ${task.targetName}`);
                 }
             } else {
                 if (task.targetId != null) {
                     task.targetId = null;
+                    stopFollower();
                     try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) { /* ignore */ }
                 }
                 if (!lostSince) lostSince = Date.now();
@@ -155,12 +185,14 @@ module.exports = (botInstance) => {
                 }
                 task.timer = null;
             }
+            stopFollower();
             try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) { /* ignore */ }
             emitLog('跟随已停止');
         }
     };
 
     botInstance.cleanupHooks.push(() => {
+        stopFollower();
         if (task.timer) { clearInterval(task.timer); task.timer = null; }
         task.active = false;
         task.targetId = null;

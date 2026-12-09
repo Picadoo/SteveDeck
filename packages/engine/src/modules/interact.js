@@ -106,29 +106,35 @@ module.exports = (botInstance) => {
             // 已经在 3.6 格交互范围内（含隔柜台场景）直接转身右键，0 延迟免寻路
             if (dist > 3.6) {
                 const { goals } = require('mineflayer-pathfinder');
+                const gotoWithTimeout = require('../utils/gotoWithTimeout');
                 botInstance.io.to(botInstance._room).to('admin').emit('log', {
                     user: bot.username,
                     ownerId: botInstance.config.ownerId,
                     msg: `正在同步坐标并靠近...`
                 });
 
+                const nearGoal = new goals.GoalNear(target.position.x, target.position.y, target.position.z, 2.5);
                 // GoalNear 会结束（GoalFollow 是持续跟随、不收敛），靠近到约 2.5 格。
                 // 加 15s 超时：NPC 不可达（隔墙/异层）时 goto 会无限重试、永久挂住整个交互流；超时即停。
                 if (custom) {
-                    const movements = botInstance.makeMovements?.();
-                    if (movements) { movements.canDig=false;movements.allow1by1towers=false;movements.scafoldingBlocks=[];bot.pathfinder.setMovements(movements); }
-                    let timeout;
-                    try { await Promise.race([
-                        bot.pathfinder.goto(new goals.GoalNear(target.position.x,target.position.y,target.position.z,2.5)),
-                        new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('NPC 不可达，已停止')),15000);}),
-                    ]); } finally { clearTimeout(timeout);bot.pathfinder.setGoal(null); }
-                    if (!bot.entity || !bot.entities[target.id] || bot.entity.position.distanceTo(target.position)>3.5) throw Error('未靠近 NPC，未发送交互');
+                    try {
+                        await gotoWithTimeout(bot, nearGoal, 15000, { botInstance, noDig: true });
+                    } catch (_e) {
+                        throw Error('NPC 不可达，已停止');
+                    } finally {
+                        try { botInstance.clearPathfinderGoal?.(); } catch (_e2) { /* ignore */ }
+                    }
+                    if (!bot.entity || !bot.entities[target.id] || bot.entity.position.distanceTo(target.position) > 3.5) {
+                        throw Error('未靠近 NPC，未发送交互');
+                    }
                 } else {
-                    await Promise.race([
-                        bot.pathfinder.goto(new goals.GoalNear(target.position.x, target.position.y, target.position.z, 2.5)).catch(() => {}),
-                        new Promise((r) => setTimeout(r, 15000)),
-                    ]);
-                    try { bot.pathfinder.setGoal(null); } catch (_e) { /* 停下，别再推进 */ }
+                    try {
+                        await gotoWithTimeout(bot, nearGoal, 15000, { botInstance, noDig: true });
+                    } catch (_e) {
+                        /* 走不到也尝试直接交互，停下别再推进 */
+                    } finally {
+                        try { botInstance.clearPathfinderGoal?.(); } catch (_e2) { /* ignore */ }
+                    }
                 }
             }
 
@@ -167,24 +173,13 @@ module.exports = (botInstance) => {
         const dist = bot.entity.position.distanceTo(center);
         if (dist > 4.2) {
             const { goals } = require('mineflayer-pathfinder');
-            const movements = botInstance.makeMovements?.();
-            if (movements) {
-                movements.canDig = false;
-                movements.allow1by1towers = false;
-                movements.scafoldingBlocks = [];
-                bot.pathfinder.setMovements(movements);
-            }
-            let timeout;
+            const gotoWithTimeout = require('../utils/gotoWithTimeout');
             try {
-                await Promise.race([
-                    bot.pathfinder.goto(new goals.GoalNear(x, y, z, 3)),
-                    new Promise((_, reject) => {
-                        timeout = setTimeout(() => reject(new Error('目标方块不可达，已停止')), 10000);
-                    }),
-                ]);
+                await gotoWithTimeout(bot, new goals.GoalNear(x, y, z, 3), 10000, { botInstance, noDig: true });
+            } catch (_e) {
+                throw new Error('目标方块不可达，已停止');
             } finally {
-                clearTimeout(timeout);
-                try { bot.pathfinder.setGoal(null); } catch (_e) { /* ignore */ }
+                try { botInstance.clearPathfinderGoal?.(); } catch (_e2) { /* ignore */ }
             }
             if (!bot.entity || bot.entity.position.distanceTo(center) > 4.8) {
                 throw new Error('距离方块过远，未能走近');

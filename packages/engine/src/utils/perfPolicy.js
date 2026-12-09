@@ -98,7 +98,7 @@ function pruneDistantChunks(bot, maxChunkDist) {
     if (!Number.isFinite(pos.x) || !Number.isFinite(pos.z)) return 0;
     const cx = Math.floor(pos.x / 16);
     const cz = Math.floor(pos.z / 16);
-    const limit = Math.max(3, Math.floor(maxChunkDist || 7));
+    const limit = Math.max(2, Math.floor(maxChunkDist || 7));
     let unloaded = 0;
     for (const key of Object.keys(columns)) {
         const comma = key.indexOf(',');
@@ -114,6 +114,55 @@ function pruneDistantChunks(bot, maxChunkDist) {
         }
     }
     return unloaded;
+}
+
+const IDLE_CHUNK_PRUNE_MS = 60_000;
+
+/**
+ * 判断 bot 当前是否处于可收紧远距区块缓存的静止挂机状态（仅只读检测，不触发 pathfinder 懒加载）。
+ */
+function isChunkPruningIdle(inst, now = Date.now(), idleMs = IDLE_CHUNK_PRUNE_MS) {
+    if (!inst?.bot?.entity?.position) return false;
+    if (inst._viewerActive || inst._viewerPort) return false;
+    if (
+        inst.autoMineTask?.active ||
+        inst.farmTask?.active ||
+        inst.mobHunterTask?.active ||
+        inst.followTask?.active ||
+        inst._runningScript ||
+        inst._customJs ||
+        inst._rawTimer ||
+        inst._lightWalkActive ||
+        (inst._pathfinderLoaded && inst.bot?.pathfinder?.goal)
+    ) {
+        return false;
+    }
+    if (inst.config?.settings?.lite) return true;
+    return typeof inst._chunkIdleSince === 'number' && inst._chunkIdleSince > 0 && (now - inst._chunkIdleSince) >= idleMs;
+}
+
+/**
+ * 计算当前时刻的区块保留上限（切比雪夫区块距离）及客户端应声明的 viewDistance。
+ */
+function computeChunkPruneLimit(inst, now = Date.now(), env = process.env) {
+    const baseRadius = Math.max(2, Number(inst?._viewDistanceRadius) || 4);
+    if (env?.MCBOT_DISABLE_IDLE_CHUNK_PRUNE === '1' || inst?.config?.settings?.keepChunks === true) {
+        return { limit: baseRadius + 2, idle: false, targetViewDistance: null };
+    }
+    if (inst?._viewerActive || inst?._viewerPort) {
+        const vd = Math.max(baseRadius, Number(inst?._viewerDistance) || baseRadius);
+        return { limit: vd + 2, idle: false, targetViewDistance: baseRadius };
+    }
+    if (isChunkPruningIdle(inst, now)) {
+        const rawEnv = env?.MCBOT_IDLE_CHUNK_RADIUS;
+        const parsedEnv = rawEnv != null && rawEnv !== '' ? Number(rawEnv) : NaN;
+        const parsedIdleRadius = Number.isFinite(parsedEnv) && parsedEnv >= 2 && parsedEnv <= 4
+            ? Math.floor(parsedEnv)
+            : 2;
+        const idleRadius = Math.min(baseRadius, parsedIdleRadius);
+        return { limit: idleRadius, idle: true, targetViewDistance: idleRadius };
+    }
+    return { limit: baseRadius + 1, idle: false, targetViewDistance: baseRadius };
 }
 
 /** 清理 bot 时卸载其全部区块列，释放 prismarine-chunk 底层大块缓冲区。 */
@@ -138,9 +187,12 @@ function unloadAllChunks(bot) {
 module.exports = {
     BASE_DISABLED_PLUGINS,
     LITE_DISABLED_PLUGINS,
+    IDLE_CHUNK_PRUNE_MS,
     resolveViewDistance,
     effectiveChunkRadius,
     disabledMineflayerPlugins,
     pruneDistantChunks,
+    isChunkPruningIdle,
+    computeChunkPruneLimit,
     unloadAllChunks,
 };

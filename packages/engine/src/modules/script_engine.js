@@ -242,9 +242,9 @@ module.exports = (botInstance) => {
     // 寻路助手：带超时（实现抽到 utils/gotoWithTimeout 供 automine/window_gui 复用，
     // 修「不可达目标裸 goto 永久挂起」族 bug；此处保留旧签名做薄包装）。
     const sharedGotoWithTimeout = require('../utils/gotoWithTimeout');
-    async function gotoWithTimeout(goal, timeoutMs) {
+    async function gotoWithTimeout(goal, timeoutMs, opts) {
         const ms = timeoutMs && timeoutMs > 0 ? timeoutMs : GOTO_TIMEOUT;
-        return sharedGotoWithTimeout(bot, goal, ms);
+        return sharedGotoWithTimeout(bot, goal, ms, { botInstance, ...(opts || {}) });
     }
 
     // ==================== 动作执行器（实现拆到 scriptActions/ 目录，按域分文件） ====================

@@ -7,8 +7,10 @@ const {
     effectiveChunkRadius,
     disabledMineflayerPlugins,
     pruneDistantChunks,
+    computeChunkPruneLimit,
     unloadAllChunks,
 } = require('./utils/perfPolicy');
+const { walkToGoal } = require('./utils/lightWalk');
 const { attachIdlePhysics } = require('./instance/idlePhysics');
 const { attachPacketFilter } = require('./utils/packetFilter');
 
@@ -80,6 +82,15 @@ class BotInstance {
 
         // 自动化 GUI 操作栈：探查菜单 / 自动化任务打开窗口时压栈标注来源，供前端免弹窗提示。
         this._autoGuiStack = [];
+
+        // 轻量地面寻路与静止区块收缩运行态
+        this._lightWalkActive = false;
+        this._activeLightWalk = null;
+        this._chunkIdleSince = 0;
+        this._chunkLastBlockKey = null;
+        this._chunkRetentionShrunk = false;
+        this._configuredViewDistance = undefined;
+        this._appliedViewDistance = 4;
 
         this.init();
     }
@@ -225,6 +236,11 @@ class BotInstance {
             }
             const viewDistance = resolveViewDistance(this.config.settings);
             this._viewDistanceRadius = effectiveChunkRadius(viewDistance);
+            this._configuredViewDistance = viewDistance;
+            this._appliedViewDistance = this._viewDistanceRadius;
+            this._chunkIdleSince = 0;
+            this._chunkLastBlockKey = null;
+            this._chunkRetentionShrunk = false;
             const botOpts = {
                 host: this.config.host,
                 port: this.config.port || 25565,
@@ -437,13 +453,44 @@ class BotInstance {
                 // 状态同步必须启动（即便上面出错），否则前端会一直显示离线
                 if (this.statusTimer) clearInterval(this.statusTimer);
                 this.statusTimer = setInterval(() => this.updateStatus(), 2000);
-                // 定期裁剪超距残留区块（每 30s）：部分服忽略客户端 viewDistance 或传送后漏发 unload_chunk，及时释放内存
+                // 定期裁剪超距残留区块（每 30s）：挂机静止 ≥60s 或 lite 假人无 3D 视角时收缩至半径 2，移动/开视角立即恢复
                 const pruneTimer = setInterval(() => {
-                    const radius = this._viewDistanceRadius || 4;
-                    const limit = (this.config.settings?.lite && !this._viewerActive && !this._viewerPort)
-                        ? Math.max(2, radius + 1)
-                        : radius + 2;
-                    pruneDistantChunks(this.bot, limit);
+                    const pos = this.bot?.entity?.position;
+                    if (!pos || this._epoch !== epoch) return;
+                    const now = Date.now();
+                    const key = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
+                    const busy = Boolean(
+                        this._viewerActive ||
+                        this._viewerPort ||
+                        this.autoMineTask?.active ||
+                        this.farmTask?.active ||
+                        this.mobHunterTask?.active ||
+                        this.followTask?.active ||
+                        this._runningScript ||
+                        this._customJs ||
+                        this._rawTimer ||
+                        this._lightWalkActive ||
+                        (this._pathfinderLoaded && this.bot?.pathfinder?.goal),
+                    );
+                    if (busy || key !== this._chunkLastBlockKey) {
+                        this._chunkIdleSince = now;
+                        this._chunkLastBlockKey = key;
+                    } else if (!this._chunkIdleSince) {
+                        this._chunkIdleSince = now;
+                        this._chunkLastBlockKey = key;
+                    }
+                    const plan = computeChunkPruneLimit(this, now);
+                    if (
+                        plan.idle &&
+                        plan.targetViewDistance != null &&
+                        plan.targetViewDistance < (this._appliedViewDistance || this._viewDistanceRadius || 4)
+                    ) {
+                        this.applyClientViewDistance(plan.targetViewDistance);
+                        this._chunkRetentionShrunk = true;
+                    } else if (!plan.idle && this._chunkRetentionShrunk) {
+                        this.restoreChunkRetention();
+                    }
+                    pruneDistantChunks(this.bot, plan.limit);
                 }, 30000);
                 this.timers.push(pruneTimer);
 
@@ -661,11 +708,15 @@ class BotInstance {
                     const afterPhysicsListeners = typeof bot.listenerCount === 'function' ? bot.listenerCount('physicsTick') : beforePhysicsListeners + 1;
                     self._pathfinderPhysicsListeners = Math.max(0, afterPhysicsListeners - beforePhysicsListeners);
                     self._pathfinderLoaded = true;
-                    // 寻路设新目标时立即唤醒物理休眠（0ms 响应）
+                    // 寻路设新目标时立即唤醒物理休眠与区块保留（0ms 响应），并停止轻量寻路
                     if (bot.pathfinder && typeof bot.pathfinder.setGoal === 'function') {
                         const origSetGoal = bot.pathfinder.setGoal;
                         bot.pathfinder.setGoal = function wrappedSetGoal(goal, ...rest) {
-                            if (goal) self.wakePhysics?.();
+                            if (goal) {
+                                self.stopLightWalk?.();
+                                self.wakePhysics?.();
+                                self.restoreChunkRetention?.();
+                            }
                             return origSetGoal.call(this, goal, ...rest);
                         };
                     }
@@ -702,8 +753,44 @@ class BotInstance {
         }
     }
 
+    /** 停止轻量只读寻路（不触碰懒加载的 bot.pathfinder）。 */
+    stopLightWalk() {
+        try {
+            this._activeLightWalk?.cancel?.();
+        } catch (_e) { /* ignore */ }
+        this._activeLightWalk = null;
+        this._lightWalkActive = false;
+    }
+
+    /** 实时调整发往服务器的客户端视距（仅当变化且底层支持时发送 settings 包）。 */
+    applyClientViewDistance(vd) {
+        if (vd == null || !this.bot?.settings || typeof this.bot.setSettings !== 'function' || !this.bot._client?.write) {
+            return;
+        }
+        const nextRadius = effectiveChunkRadius(vd);
+        if (this._appliedViewDistance === nextRadius) return;
+        try {
+            this.bot.setSettings({ viewDistance: vd });
+            this._appliedViewDistance = nextRadius;
+        } catch (_e) { /* ignore */ }
+    }
+
+    /** 移动或开启 3D 视角时重置静止计时并在曾收缩过时立即恢复正常区块接收视距。 */
+    restoreChunkRetention(requestedRadius) {
+        this._chunkIdleSince = 0;
+        if (this._chunkRetentionShrunk) {
+            this._chunkRetentionShrunk = false;
+            const baseRadius = this._viewDistanceRadius || 4;
+            const restoreVal = Number.isFinite(requestedRadius) && requestedRadius > baseRadius
+                ? Math.min(7, Math.floor(requestedRadius))
+                : (this._configuredViewDistance ?? baseRadius);
+            this.applyClientViewDistance(restoreVal);
+        }
+    }
+
     // 仅在 pathfinder 已加载时清除目标，避免「停止/手动按键」无故唤醒懒加载的寻路插件。
     clearPathfinderGoal() {
+        this.stopLightWalk();
         if (this._pathfinderLoaded && this.bot?.pathfinder) {
             this.bot.pathfinder.setGoal(null);
         }
@@ -752,13 +839,57 @@ class BotInstance {
         }
     }
 
-    // 寻路实现
+    // 寻路实现：常规无破坏坐标移动优先走轻量只读寻路（不唤醒 pathfinder）；受阻或允许破坏时切回完整寻路。
     move(x, y, z) {
+        this.restoreChunkRetention?.();
+        const allowDig = !!this.config.settings?.allowDig;
+        const canLightWalk =
+            !allowDig &&
+            !this.config.settings?.useLegacyPathfinder &&
+            process.env.MCBOT_DISABLE_LIGHT_WALK !== '1' &&
+            this.bot?.entity?.position &&
+            typeof this.bot.blockAt === 'function' &&
+            typeof this.bot.setControlState === 'function' &&
+            typeof this.bot.look === 'function';
+
+        if (canLightWalk) {
+            this.clearPathfinderGoal();
+            const epoch = this._epoch;
+            const gx = Math.floor(x);
+            const gy = Math.floor(y);
+            const gz = Math.floor(z);
+            this.io.to(this._room).to('admin').emit('log', {
+                user: this.config.username,
+                ownerId: this.config.ownerId,
+                msg: `启动寻路至 ${x}, ${y}, ${z}（轻量无破坏模式）`,
+                time: new Date().toLocaleTimeString()
+            });
+            walkToGoal(this.bot, { type: 'block', x: gx, y: gy, z: gz }, { timeoutMs: 45000, botInstance: this })
+                .then((res) => {
+                    if (
+                        !res.ok &&
+                        (res.reason === 'no_path' || res.reason === 'stuck') &&
+                        this._epoch === epoch &&
+                        this.bot?.entity &&
+                        !this.destroyed &&
+                        !this._cleaningUp
+                    ) {
+                        this.uiLog(`轻量寻路受阻（${res.reason}），自动切换至完整寻路…`);
+                        if (this.bot?.pathfinder) {
+                            this.bot.pathfinder.setMovements(this.makeMovements());
+                            this.bot.pathfinder.setGoal(new goals.GoalBlock(gx, gy, gz));
+                        }
+                    }
+                })
+                .catch(() => {});
+            return;
+        }
+
         if (this.bot?.pathfinder) {
             this.bot.pathfinder.setMovements(this.makeMovements());
             this.bot.pathfinder.setGoal(new goals.GoalBlock(x, y, z));
 
-            const mode = this.config.settings?.allowDig ? '破坏' : '无破坏';
+            const mode = allowDig ? '破坏' : '无破坏';
             this.io.to(this._room).to('admin').emit('log', {
                 user: this.config.username,
                 ownerId: this.config.ownerId,
@@ -778,6 +909,7 @@ class BotInstance {
     cleanup() {
         this._cleaningUp = true;
         try {
+        this.stopLightWalk?.();
         // 1. 调用所有模块的清理钩子
         if (this.cleanupHooks && this.cleanupHooks.length > 0) {
             this.cleanupHooks.forEach(hook => {
@@ -843,6 +975,12 @@ class BotInstance {
         this._rawTimer = null;
         this._raw = null;
         this._rawPhysicsEnabled = undefined;
+        this._lightWalkActive = false;
+        this._activeLightWalk = null;
+        this._chunkIdleSince = 0;
+        this._chunkLastBlockKey = null;
+        this._chunkRetentionShrunk = false;
+        this._appliedViewDistance = this._viewDistanceRadius || 4;
         this._pathfinderLoaded = false;
         this._pathfinderPhysicsListeners = undefined;
         this._autoGuiStack = [];

@@ -8,6 +8,8 @@ const {
     effectiveChunkRadius,
     disabledMineflayerPlugins,
     pruneDistantChunks,
+    isChunkPruningIdle,
+    computeChunkPruneLimit,
     unloadAllChunks,
 } = require('../src/utils/perfPolicy');
 const BotInstance = require('../src/BotInstance');
@@ -72,10 +74,79 @@ test('pruneDistantChunks 与 unloadAllChunks：裁剪远距残留区块并释放
     assert.equal(pruned, 2);
     assert.deepEqual(Object.keys(columns).sort(), ['0,0', '2,-1']);
 
+    // 支持 2 格半径深度裁剪（保留 5x5=25 列），清理 lite / 挂机状态远距区块
+    columns['4,0'] = {};
+    columns['0,-3'] = {};
+    const deepPruned = pruneDistantChunks(bot, 2);
+    assert.equal(deepPruned, 2);
+    assert.deepEqual(Object.keys(columns).sort(), ['0,0', '2,-1']);
+
     const rest = unloadAllChunks(bot);
     assert.equal(rest, 2);
     assert.equal(Object.keys(columns).length, 0);
-    assert.equal(unloaded.length, 4);
+    assert.equal(unloaded.length, 6);
+});
+
+test('isChunkPruningIdle 与 computeChunkPruneLimit：静止挂机自动收缩至半径 2，视角与任务期间放开', () => {
+    const baseInst = {
+        _viewDistanceRadius: 4,
+        _chunkIdleSince: 1000,
+        _pathfinderLoaded: false,
+        config: { settings: {} },
+        bot: { entity: { position: { x: 8, y: 64, z: 8 } } },
+    };
+
+    // 静止未满 60s 保留正常上限 (baseRadius + 1 = 5)
+    assert.equal(isChunkPruningIdle(baseInst, 30_000), false);
+    assert.deepEqual(computeChunkPruneLimit(baseInst, 30_000, {}), {
+        limit: 5,
+        idle: false,
+        targetViewDistance: 4,
+    });
+
+    // 静止 >= 60s 收敛至半径 2
+    assert.equal(isChunkPruningIdle(baseInst, 61_000), true);
+    assert.deepEqual(computeChunkPruneLimit(baseInst, 61_000, {}), {
+        limit: 2,
+        idle: true,
+        targetViewDistance: 2,
+    });
+
+    // lite 假人无 3D 视角时直接收敛
+    const liteInst = {
+        ...baseInst,
+        _chunkIdleSince: 0,
+        config: { settings: { lite: true } },
+    };
+    assert.equal(isChunkPruningIdle(liteInst, 5000), true);
+
+    // 打开 3D 视角或运行挖矿/脚本/轻量寻路时立刻退出收缩状态
+    const viewerInst = { ...baseInst, _viewerActive: true, _viewerDistance: 6 };
+    assert.equal(isChunkPruningIdle(viewerInst, 100_000), false);
+    assert.deepEqual(computeChunkPruneLimit(viewerInst, 100_000, {}), {
+        limit: 8,
+        idle: false,
+        targetViewDistance: 4,
+    });
+
+    for (const busyPatch of [
+        { autoMineTask: { active: true } },
+        { farmTask: { active: true } },
+        { _runningScript: { name: 'test' } },
+        { _lightWalkActive: true },
+    ]) {
+        assert.equal(isChunkPruningIdle({ ...baseInst, ...busyPatch }, 100_000), false);
+    }
+
+    // settings.keepChunks / 环境变量关闭收缩
+    assert.deepEqual(
+        computeChunkPruneLimit({ ...baseInst, config: { settings: { keepChunks: true } } }, 100_000, {}),
+        { limit: 6, idle: false, targetViewDistance: null },
+    );
+    assert.deepEqual(
+        computeChunkPruneLimit(baseInst, 100_000, { MCBOT_DISABLE_IDLE_CHUNK_PRUNE: '1' }),
+        { limit: 6, idle: false, targetViewDistance: null },
+    );
 });
 
 test('BotInstance.cleanup：触发 mineflayer 内部 end 清理且不重入 handleReconnect', () => {

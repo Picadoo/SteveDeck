@@ -76,6 +76,9 @@ export interface BotInstance {
   makeMovements(): any;
   applyMovements(): void;
   clearPathfinderGoal?(): void;
+  stopLightWalk?(): void;
+  _lightWalkActive?: boolean;
+  restoreChunkRetention?(requestedRadius?: number): void;
   stopAllActions(): { stopped: string[] } | any;
   _signScanCache?: { key: string; at: number; signs: any[] } | null;
   rawMoveEnabled: boolean;
@@ -189,6 +192,7 @@ export interface BotInstance {
 
   // ===== 3D 视角（自研单端口二进制流 + bot_viewer 状态钩子） =====
   _viewerActive?: boolean;
+  _viewerDistance?: number;
   startViewer(firstPerson?: boolean, viewDistance?: number): { mode?: string; port?: number; reused?: boolean; firstPerson?: boolean; viewDistance?: number };
   stopViewer(): boolean;
 

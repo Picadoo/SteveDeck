@@ -84,6 +84,7 @@ function canSleepPhysicsNow(inst) {
     }
 
     // 寻路存在活动目标时不休眠（注意：绝不触发 pathfinder 懒加载 getter）
+    if (inst._lightWalkActive) return false;
     if (inst._pathfinderLoaded && bot.pathfinder?.goal) return false;
 
     // 存在外部 physicsTick / physicTick 监听者（如 bot.waitForTicks、自定义脚本）时不休眠；
