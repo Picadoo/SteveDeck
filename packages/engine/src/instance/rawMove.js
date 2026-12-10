@@ -11,6 +11,7 @@ module.exports.mixin = {
         for (const k of ['forward', 'back', 'left', 'right', 'sprint', 'sneak']) {
             if (k in states) this._raw[k] = !!states[k];
         }
+        this._rawIdleTicks = 0;
         this._startRawLoop();
     },
 
@@ -47,6 +48,7 @@ module.exports.mixin = {
             this._rawTimer = null;
         }
         this._raw = null;
+        this._rawIdleTicks = 0;
         try { if (this.bot && this._rawPhysicsEnabled !== undefined) this.bot.physicsEnabled = this._rawPhysicsEnabled; } catch (_e) { /* ignore */ }
         this._rawPhysicsEnabled = undefined;
     },
@@ -55,6 +57,16 @@ module.exports.mixin = {
         const bot = this.bot;
         if (!bot?.entity) { this.stopRawMove(); return; }
         const c = this._raw || {};
+        const anyActive = !!(c.forward || c.back || c.left || c.right || c.sprint || c.sneak);
+        if (!anyActive) {
+            this._rawIdleTicks = (this._rawIdleTicks || 0) + 1;
+            if (this._rawIdleTicks >= 30) {
+                this.stopRawMove();
+                return;
+            }
+        } else {
+            this._rawIdleTicks = 0;
+        }
         const yaw = bot.entity.yaw;
         const { x: mx, z: mz } = movementVector(yaw, c);
         const p = bot.entity.position;

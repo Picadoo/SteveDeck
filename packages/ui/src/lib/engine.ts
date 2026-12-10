@@ -10,6 +10,9 @@ import {
   type LogLine,
   type ScriptSummary,
   type BotScript,
+  type ScriptStep,
+  type ScriptRunSnapshot,
+  type ScriptValidateResult,
   type InventoryItem,
   type Observation,
   type WindowState,
@@ -687,9 +690,14 @@ export function connect(
     const key = p._bid || p.user;
     if (key) useStore.getState().setWindow(key, p.window);
   });
-  socket.on(ServerEvents.WINDOW_CLOSE, (p: { user: string; _bid?: string }) => {
+  socket.on(ServerEvents.WINDOW_CLOSE, (p: { user: string; _bid?: string; windowId?: number }) => {
     const key = p._bid || p.user;
-    if (key) useStore.getState().setWindow(key, null);
+    if (!key) return;
+    if (p.windowId !== undefined) {
+      const cur = useStore.getState().windows[key];
+      if (cur && cur.id !== p.windowId) return;
+    }
+    useStore.getState().setWindow(key, null);
   });
   // 原地刷新：菜单点击/翻页后服务端更新了槽位但未重开窗口
   socket.on(ServerEvents.WINDOW_UPDATE, (p: { user: string; _bid?: string; window: WindowState }) => {
@@ -704,30 +712,40 @@ export function connect(
       const key = p._bid || p.user;
       if (!key) return;
       const patch: Record<string, unknown> = { name: p.name, status: p.status, detail: p.detail };
-      // 新一轮开始：清掉上次的报错与进度
+      // 新一轮开始：清掉上次的报错、进度与执行轨迹
       if (p.status === "running") {
         patch.error = null;
         patch.action = undefined;
         patch.path = undefined;
+        patch.trace = [];
       }
       useStore.getState().mergeScriptRuntime(key, patch);
     },
   );
   socket.on(
     ServerEvents.SCRIPT_PROGRESS,
-    (p: { _bid?: string; user?: string; path?: string; action?: string; loopIter?: number }) => {
+    (p: { _bid?: string; user?: string; path?: string | (string | number)[]; action?: string; loopIter?: number }) => {
       const key = p._bid || p.user;
-      if (key) useStore.getState().mergeScriptRuntime(key, { path: p.path, action: p.action, loopIter: p.loopIter });
+      if (!key) return;
+      const pathStr = Array.isArray(p.path) ? p.path.join("-") : String(p.path ?? "");
+      const action = String(p.action ?? "");
+      const st = useStore.getState();
+      st.mergeScriptRuntime(key, { path: pathStr, action, loopIter: p.loopIter });
+      st.appendScriptTrace(key, { path: pathStr, action, status: "ok", at: Date.now(), loopIter: p.loopIter });
     },
   );
   socket.on(
     ServerEvents.SCRIPT_ERROR,
-    (p: { _bid?: string; user?: string; path?: string; action?: string; message?: string }) => {
+    (p: { _bid?: string; user?: string; path?: string | (string | number)[]; action?: string; message?: string }) => {
       const key = p._bid || p.user;
       if (!key) return;
+      const pathStr = Array.isArray(p.path) ? p.path.join("-") : String(p.path ?? "");
+      const action = String(p.action ?? "");
       const message = p.message || "未知错误";
-      useStore.getState().mergeScriptRuntime(key, { error: { path: p.path, action: p.action, message, time: now() } });
-      useStore.getState().pushToast(`脚本错误：${message}`, "error");
+      const st = useStore.getState();
+      st.mergeScriptRuntime(key, { error: { path: pathStr, action, message, time: now() } });
+      st.appendScriptTrace(key, { path: pathStr, action, status: "error", at: Date.now(), detail: message });
+      st.pushToast(`脚本错误：${message}`, "error");
     },
   );
   socket.on(ServerEvents.SCRIPT_VARS, (p: { _bid?: string; user?: string; vars?: Record<string, unknown> }) => {
@@ -822,10 +840,37 @@ export const cmd = {
   script: {
     list: (id?: string) => emitAck<ScriptSummary[]>(ClientCommands.SCRIPT_LIST, { id }),
     detail: (name: string) => emitAck<BotScript | null>(ClientCommands.SCRIPT_DETAIL, { name }),
-    save: (script: BotScript) => emitAck(ClientCommands.SCRIPT_SAVE, { script }),
+    save: (script: BotScript) => emitAck<{ warnings?: unknown[] } | undefined>(ClientCommands.SCRIPT_SAVE, { script }),
     remove: (name: string) => emitAck(ClientCommands.SCRIPT_DELETE, { name }),
     start: (id: string, name: string) => emitAck(ClientCommands.SCRIPT_START, { id, name }),
     stop: (id: string) => emitAck(ClientCommands.SCRIPT_STOP, { id }),
+    toggle: (id: string, name: string, enabled: boolean) =>
+      emitAck<{ name: string; enabled: boolean }>(ClientCommands.MODULE_ACTION, {
+        id,
+        module: "script",
+        action: "toggle",
+        args: { name, enabled },
+      }),
+    testRun: (id: string, steps: ScriptStep[], name?: string) =>
+      emitAck<{ started: boolean }>(ClientCommands.MODULE_ACTION, {
+        id,
+        module: "script",
+        action: "testRun",
+        args: { steps, name },
+      }),
+    trace: (id: string) =>
+      emitAck<ScriptRunSnapshot | null>(ClientCommands.MODULE_ACTION, {
+        id,
+        module: "script",
+        action: "trace",
+      }),
+    validate: (id: string, script: unknown) =>
+      emitAck<ScriptValidateResult>(ClientCommands.MODULE_ACTION, {
+        id,
+        module: "script",
+        action: "validate",
+        args: { script },
+      }),
   },
   observe: (id: string) => emitAck<Observation>(ClientCommands.AI_OBSERVE, { id }),
   window: {
@@ -838,8 +883,13 @@ export const cmd = {
         action: "click",
         args: { slot, button, mode, windowId },
       }),
-    close: (id: string) =>
-      emitAck(ClientCommands.MODULE_ACTION, { id, module: "window", action: "close" }),
+    close: (id: string, windowId?: number) =>
+      emitAck(ClientCommands.MODULE_ACTION, {
+        id,
+        module: "window",
+        action: "close",
+        ...(windowId !== undefined ? { args: { windowId } } : {}),
+      }),
     openAt: (id: string, x: number, y: number, z: number) =>
       // 开远处箱子要先寻路走过去（引擎侧寻路超时 15s）：默认 8s ack 会在机器人还在走时
       // 误报「请求超时」——给 30s，覆盖寻路+开箱全程

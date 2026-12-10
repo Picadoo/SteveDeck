@@ -34,6 +34,7 @@ import {
   X,
 } from "lucide-react";
 import { Button, Input } from "@/components/ui/primitives";
+import { getOpenModalCount } from "@/components/ui/Modal";
 import Joystick, { HoldButton } from "@/components/Joystick";
 import { cmd } from "@/lib/engine";
 import { useStore } from "@/store/useStore";
@@ -68,20 +69,6 @@ function entityKindLabel(kind: number): string {
     default:
       return "实体";
   }
-}
-
-function scrollNearestAncestor(el: HTMLElement | null, deltaY: number): void {
-  let cur = el?.parentElement ?? null;
-  while (cur) {
-    const style = window.getComputedStyle(cur);
-    const oy = style.overflowY;
-    if ((oy === "auto" || oy === "scroll") && cur.scrollHeight > cur.clientHeight + 2) {
-      cur.scrollBy({ top: deltaY, behavior: "smooth" });
-      return;
-    }
-    cur = cur.parentElement;
-  }
-  window.scrollBy({ top: deltaY, behavior: "smooth" });
 }
 
 // 按需懒加载自研 WebGL1 轻量渲染器（零 Three.js、零 iframe；未开视角时主包 0 增量）
@@ -433,6 +420,7 @@ export default function Viewer({
   frameClass = "h-[clamp(260px,46vh,560px)]",
   onPopout,
   onOpenNearby,
+  onWalkChange,
 }: {
   bot: BotSummary;
   popout?: boolean;
@@ -441,6 +429,7 @@ export default function Viewer({
   frameClass?: string;
   onPopout?: () => void;
   onOpenNearby?: (tab: NearbyTab) => void;
+  onWalkChange?: (walking: boolean) => void;
 }) {
   const connUrl = useStore((s) => s.conn.url);
   const connToken = useStore((s) => s.conn.token);
@@ -458,6 +447,7 @@ export default function Viewer({
   const [trafficKb, setTrafficKb] = useState<number>(0);
 
   const liveScript = useStore((s) => s.bots.find((b) => b.id === bot.id)?.modules.script) ?? bot.modules.script;
+  const liveConnEpoch = useStore((s) => s.bots.find((b) => b.id === bot.id)?.connEpoch) ?? bot.connEpoch ?? 0;
 
   const [walk, setWalk] = useState(false); // 操控模式：显示摇杆
   const [lockCamera, setLockCamera] = useState(false); // 锁定镜头旋转，方便手机竖向滑屏翻页
@@ -511,8 +501,10 @@ export default function Viewer({
   }, [showScripts, bot.id, bot.host, liveScript]);
 
   const lastStates = useRef("");
-  const dragRef = useRef<{ x: number; y: number } | null>(null);
-  const dragTapRef = useRef<{ x: number; y: number; at: number; moved: boolean } | null>(null);
+  const manualHeldRef = useRef(false);
+  const activeDragPointersRef = useRef<Set<number>>(new Set());
+  const dragRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+  const dragTapRef = useRef<{ pointerId: number; x: number; y: number; at: number; moved: boolean } | null>(null);
   const pickSeqRef = useRef(0);
   const turnAcc = useRef({ dx: 0, dy: 0, raf: 0 });
   const flushTurn = () => {
@@ -523,14 +515,44 @@ export default function Viewer({
     turnAcc.current.dy = 0;
     cmd.control.turn(bot.id, dx * 0.012, dy * 0.012);
   };
-  const stopDrag = useCallback(() => {
+  const stopDrag = useCallback((flush = false) => {
+    if (flush) {
+      if (turnAcc.current.raf) {
+        cancelAnimationFrame(turnAcc.current.raf);
+        turnAcc.current.raf = 0;
+      }
+      const { dx, dy } = turnAcc.current;
+      if (dx !== 0 || dy !== 0) {
+        turnAcc.current.dx = 0;
+        turnAcc.current.dy = 0;
+        cmd.control.turn(bot.id, dx * 0.012, dy * 0.012);
+      }
+    } else if (turnAcc.current.raf) {
+      cancelAnimationFrame(turnAcc.current.raf);
+    }
     dragRef.current = null;
     dragTapRef.current = null;
-    if (turnAcc.current.raf) cancelAnimationFrame(turnAcc.current.raf);
     turnAcc.current = { dx: 0, dy: 0, raf: 0 };
-  }, []);
+  }, [bot.id]);
+  const closeViewer = useCallback(() => {
+    if (manualHeldRef.current) {
+      manualHeldRef.current = false;
+      lastStates.current = "";
+      cmd.control.set(bot.id, { forward: false, back: false, left: false, right: false, jump: false, sprint: false });
+    }
+    activeDragPointersRef.current.clear();
+    stopDrag(false);
+    setWalk(false);
+    setSelectedTarget(null);
+    setTrafficKb(0);
+    setShowOverlayCfg(false);
+    setStarted(false);
+  }, [bot.id, stopDrag]);
   useEffect(() => {
-    if (lockCamera) stopDrag();
+    if (lockCamera) {
+      activeDragPointersRef.current.clear();
+      stopDrag(false);
+    }
   }, [lockCamera, stopDrag]);
   useEffect(
     () => () => {
@@ -539,10 +561,21 @@ export default function Viewer({
     [],
   );
 
-  // 卸载时停一切操控，避免机器人继续走
+  // 向 LiveTab 同步走动操控状态，避免 Viewer 与 SimKeys 两套键盘监听同时冲突
+  useEffect(() => {
+    onWalkChange?.(walk);
+    return () => {
+      onWalkChange?.(false);
+    };
+  }, [walk, onWalkChange]);
+
+  // 仅当本 Viewer 确实发送过手动按键时，在卸载时释放手动移动键（绝不无条件 stop 打断自动寻路/脚本）
   useEffect(() => {
     return () => {
-      cmd.control.stop(bot.id);
+      if (manualHeldRef.current) {
+        manualHeldRef.current = false;
+        cmd.control.set(bot.id, { forward: false, back: false, left: false, right: false, jump: false, sprint: false });
+      }
     };
   }, [bot.id]);
 
@@ -558,15 +591,23 @@ export default function Viewer({
       shift: "sprint",
     };
     const held = new Set<string>();
+    const maxAllowedModals = popout ? 1 : 0;
     const typing = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable);
     };
+    const releaseAll = () => {
+      if (!held.size) return;
+      held.clear();
+      manualHeldRef.current = false;
+      cmd.control.set(bot.id, { forward: false, back: false, left: false, right: false, jump: false, sprint: false });
+    };
     const down = (e: KeyboardEvent) => {
-      if (typing(e)) return;
+      if (getOpenModalCount() > maxAllowedModals || typing(e)) return;
       const st = MAP[e.key.toLowerCase()];
       if (!st || held.has(st)) return;
       held.add(st);
+      manualHeldRef.current = true;
       e.preventDefault();
       cmd.control.set(bot.id, { [st]: true });
     };
@@ -574,23 +615,24 @@ export default function Viewer({
       const st = MAP[e.key.toLowerCase()];
       if (!st || !held.has(st)) return;
       held.delete(st);
+      if (held.size === 0) manualHeldRef.current = false;
       cmd.control.set(bot.id, { [st]: false });
     };
-    const releaseAll = () => {
-      if (!held.size) return;
-      held.clear();
-      cmd.control.set(bot.id, { forward: false, back: false, left: false, right: false, jump: false, sprint: false });
+    const onModalOpen = () => {
+      if (getOpenModalCount() > maxAllowedModals) releaseAll();
     };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
     window.addEventListener("blur", releaseAll);
+    window.addEventListener("stevedeck:modal-open", onModalOpen);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
       window.removeEventListener("blur", releaseAll);
+      window.removeEventListener("stevedeck:modal-open", onModalOpen);
       releaseAll();
     };
-  }, [started, walk, paused, bot.id]);
+  }, [started, walk, paused, popout, bot.id]);
 
   // camera-relative 操控：第三人称相机水平朝向 → 操控模式下让机器人面朝相机方向
   const walkRef = useRef(walk);
@@ -623,6 +665,7 @@ export default function Viewer({
     const key = JSON.stringify(states);
     if (key !== lastStates.current) {
       lastStates.current = key;
+      manualHeldRef.current = states.forward || states.back || states.left || states.right;
       cmd.control.set(bot.id, states);
     }
   }
@@ -639,7 +682,11 @@ export default function Viewer({
   function toggleWalk() {
     const next = !walk;
     setWalk(next);
-    if (!next) cmd.control.stop(bot.id);
+    if (!next && manualHeldRef.current) {
+      manualHeldRef.current = false;
+      lastStates.current = "";
+      cmd.control.set(bot.id, { forward: false, back: false, left: false, right: false, jump: false, sprint: false });
+    }
   }
 
   function toggleFlatColor() {
@@ -820,13 +867,12 @@ export default function Viewer({
 
   return (
     <div className="space-y-2">
-      <div className="flex items-stretch gap-1.5">
-        <div
-          className={cn(
-            "relative min-w-0 flex-1 overflow-hidden rounded-lg border border-border bg-[#94c7f5]",
-            frameClass,
-          )}
-        >
+      <div
+        className={cn(
+          "relative w-full overflow-hidden rounded-lg border border-border bg-[#94c7f5]",
+          frameClass,
+        )}
+      >
           {bot.online ? (
             <Suspense
               fallback={
@@ -840,6 +886,7 @@ export default function Viewer({
                 connUrl={connUrl}
                 token={connToken}
                 botId={bot.id}
+                connEpoch={liveConnEpoch}
                 firstPerson={firstPerson}
                 viewDist={viewDist}
                 flatColor={flatColor}
@@ -944,6 +991,18 @@ export default function Viewer({
                   <Maximize2 className="h-3.5 w-3.5" />
                 </button>
               )}
+              {!popout && (
+                <button
+                  type="button"
+                  onClick={closeViewer}
+                  title="关闭 3D 视角（断开画面流并释放显卡/带宽占用）"
+                  aria-label="关闭 3D 视角"
+                  className="pointer-events-auto flex items-center gap-0.5 rounded-md bg-black/60 px-1.5 py-1 text-[10px] text-white shadow transition-colors hover:bg-danger/85 sm:px-2 sm:text-[11px]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">关闭</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -958,12 +1017,21 @@ export default function Viewer({
               )}
               onPointerDown={(e) => {
                 if (e.pointerType === "mouse" && e.button !== 0) return;
-                if (lockCamera) {
-                  dragTapRef.current = { x: e.clientX, y: e.clientY, at: Date.now(), moved: false };
+                activeDragPointersRef.current.add(e.pointerId);
+                // P2-30：多指触控时作废点选资格并保持首指拖拽不被覆盖
+                if (activeDragPointersRef.current.size > 1) {
+                  dragTapRef.current = null;
                   return;
                 }
-                dragRef.current = { x: e.clientX, y: e.clientY };
-                dragTapRef.current = { x: e.clientX, y: e.clientY, at: Date.now(), moved: false };
+                dragTapRef.current = {
+                  pointerId: e.pointerId,
+                  x: e.clientX,
+                  y: e.clientY,
+                  at: Date.now(),
+                  moved: false,
+                };
+                if (lockCamera) return;
+                dragRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
                 try {
                   e.currentTarget.setPointerCapture(e.pointerId);
                 } catch {
@@ -973,38 +1041,68 @@ export default function Viewer({
               onPointerMove={(e) => {
                 if (
                   dragTapRef.current &&
+                  dragTapRef.current.pointerId === e.pointerId &&
                   !dragTapRef.current.moved &&
                   Math.hypot(e.clientX - dragTapRef.current.x, e.clientY - dragTapRef.current.y) > 8
                 ) {
                   dragTapRef.current.moved = true;
                 }
-                if (lockCamera || !dragRef.current) return;
+                if (
+                  lockCamera ||
+                  activeDragPointersRef.current.size !== 1 ||
+                  !dragRef.current ||
+                  dragRef.current.pointerId !== e.pointerId
+                ) {
+                  return;
+                }
                 const dx = e.clientX - dragRef.current.x;
                 const dy = e.clientY - dragRef.current.y;
                 if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
-                dragRef.current = { x: e.clientX, y: e.clientY };
+                dragRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
                 turnAcc.current.dx += dx;
                 turnAcc.current.dy += dy;
                 if (!turnAcc.current.raf) turnAcc.current.raf = requestAnimationFrame(flushTurn);
               }}
               onPointerUp={(e) => {
+                activeDragPointersRef.current.delete(e.pointerId);
                 const tap = dragTapRef.current;
                 const wasTap =
                   e.type === "pointerup" &&
                   tap &&
+                  tap.pointerId === e.pointerId &&
                   !tap.moved &&
+                  activeDragPointersRef.current.size === 0 &&
                   (e.pointerType !== "mouse" || e.button === 0) &&
                   Date.now() - tap.at < 350;
-                stopDrag();
+                const isOwner = dragRef.current?.pointerId === e.pointerId;
+                if (tap?.pointerId === e.pointerId) dragTapRef.current = null;
+                if (isOwner || activeDragPointersRef.current.size === 0) {
+                  stopDrag(isOwner);
+                }
                 if (wasTap) {
                   setPickCenterReq({ seq: ++pickSeqRef.current, mode: "select" });
                 }
               }}
-              onPointerCancel={stopDrag}
+              onPointerCancel={(e) => {
+                activeDragPointersRef.current.delete(e.pointerId);
+                if (dragTapRef.current?.pointerId === e.pointerId) dragTapRef.current = null;
+                if (dragRef.current?.pointerId === e.pointerId || activeDragPointersRef.current.size === 0) {
+                  stopDrag(false);
+                }
+              }}
               onContextMenu={(e) => {
                 e.preventDefault();
                 setPickCenterReq({ seq: ++pickSeqRef.current, mode: "quickUse" });
               }}
+            />
+          )}
+
+          {/* 触屏/窄屏右侧透明滑屏边缘：零占位、不重复显示滚动条，顺着右缘上下划直接滚动页面 */}
+          {bot.online && !popout && !lockCamera && (
+            <div
+              aria-hidden="true"
+              onPointerDown={(e) => e.stopPropagation()}
+              className="viewer-edge-scroll absolute inset-y-0 right-0 z-[8] w-6 touch-pan-y select-none"
             />
           )}
 
@@ -1130,8 +1228,14 @@ export default function Viewer({
                 <HoldButton
                   title="跳"
                   className="h-12 w-12 rounded-full border border-white/20 bg-black/35 text-white backdrop-blur-sm active:bg-white/30"
-                  onPress={() => cmd.control.set(bot.id, { jump: true })}
-                  onRelease={() => cmd.control.set(bot.id, { jump: false })}
+                  onPress={() => {
+                    manualHeldRef.current = true;
+                    cmd.control.set(bot.id, { jump: true });
+                  }}
+                  onRelease={() => {
+                    manualHeldRef.current = false;
+                    cmd.control.set(bot.id, { jump: false });
+                  }}
                 >
                   <ChevronUp className="h-6 w-6" />
                 </HoldButton>
@@ -1154,34 +1258,6 @@ export default function Viewer({
               </div>
             </div>
           )}
-        </div>
-
-        {/* 触屏/手机端右侧独立上下滑屏条：紧贴系统滚动条，原生 touch-pan-y 绝不误转 3D 视角 */}
-        <div
-          title="在此条上下滑动可滚动页面，不会误转 3D 视角"
-          className="viewer-scroll-rail w-8 shrink-0 touch-pan-y select-none flex-col items-center justify-between rounded-lg border border-border/70 bg-surface-2/60 py-1.5 text-muted"
-        >
-          <button
-            type="button"
-            aria-label="向上滚动页面"
-            onClick={(e) => scrollNearestAncestor(e.currentTarget, -220)}
-            className="flex h-7 w-full touch-pan-y items-center justify-center rounded text-muted/80 active:bg-surface-2 active:text-fg"
-          >
-            <ChevronUp className="h-4 w-4" />
-          </button>
-          <div className="flex flex-1 flex-col items-center justify-center gap-1 py-1">
-            <span className="h-10 w-1.5 rounded-full bg-muted/40" />
-            <span className="text-[9px] leading-none text-muted/75 [writing-mode:vertical-rl]">滑屏</span>
-          </div>
-          <button
-            type="button"
-            aria-label="向下滚动页面"
-            onClick={(e) => scrollNearestAncestor(e.currentTarget, 220)}
-            className="flex h-7 w-full touch-pan-y items-center justify-center rounded text-muted/80 active:bg-surface-2 active:text-fg"
-          >
-            <ChevronDown className="h-4 w-4" />
-          </button>
-        </div>
       </div>
 
       {/* 控制区：第一排操控与高频操作 + 第二排画面设置（把次高频按键从 3D 画布请出来，不遮挡画面） */}
@@ -1303,6 +1379,17 @@ export default function Viewer({
         >
           <SlidersHorizontal className="h-3.5 w-3.5" /> 浮窗
         </Button>
+        {!popout && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={closeViewer}
+            className="text-muted hover:bg-danger/10 hover:text-danger"
+            title="关闭 3D 视角，断开画面流并释放内存与 GPU"
+          >
+            <X className="h-3.5 w-3.5" /> 关闭视角
+          </Button>
+        )}
         <button
           type="button"
           onClick={() => setShowHelp((v) => !v)}
@@ -1406,7 +1493,7 @@ export default function Viewer({
         <p className="rounded-lg border border-border bg-surface-2/40 px-3 py-2 text-[11px] leading-relaxed text-muted">
           <span className="text-fg">交互</span>：点选（触屏短按/左键）3D 里的 NPC 或方块可弹出操作条（一键右键/靠近/攻击/踩点），点右上角
           <span className="text-fg"> NPC / 箱子 </span>可不关闭 3D 直接弹窗选择；电脑端支持直接<span className="text-fg">鼠标右键</span>场景物体；
-          <span className="text-fg">手机滑屏</span>：在画面右侧「滑屏」竖条上下滑动，或点下方<span className="text-fg">锁视角</span>后直接在画面滑动翻页（不误转镜头）；开「操控」后可用 WASD / 摇杆走动。
+          <span className="text-fg">手机滑屏</span>：沿右侧滚动条边缘上下滑动，或点下方<span className="text-fg">锁视角</span>后直接在画面滑动翻页（不误转镜头）；开「操控」后可用 WASD / 摇杆走动。
         </p>
       )}
 

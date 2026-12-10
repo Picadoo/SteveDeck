@@ -16,6 +16,8 @@ import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 data class AndroidEngineConfig(
     val port: Int = 8723,
@@ -28,6 +30,7 @@ data class AndroidEngineConfig(
     val remoteToken: String = "",
     val batteryPromptDismissed: Boolean = false,
     val autoStartOnBoot: Boolean = true,
+    val remoteTokensByOrigin: Map<String, String> = emptyMap(),
 )
 
 data class ParsedRemoteTarget(
@@ -47,6 +50,7 @@ object AppConfig {
     private const val CONFIG_FILE = "android-config.json"
     private const val STATE_FILE = "engine-state.json"
     private const val CRASH_FILE = "engine-crash.json"
+    private const val LOCAL_NONCE_FILE = "engine-local.nonce"
     private const val CRASH_WINDOW_MS = 5 * 60 * 1000L
 
     fun dataDir(context: Context): File = File(context.filesDir, "data").apply { mkdirs() }
@@ -58,6 +62,88 @@ object AppConfig {
         SecureRandom().nextBytes(buf)
         val sb = StringBuilder(bytes * 2)
         for (b in buf) sb.append(String.format("%02x", b))
+        return sb.toString()
+    }
+
+    /** 标准化 Origin（小写 scheme://host:effectivePort），用于隔离不同远程实例与 WebView 白名单校验(P0-04 / P2-39)。 */
+    fun normalizeOrigin(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return null
+        val normalized = when {
+            trimmed.startsWith("mcbot+https://", ignoreCase = true) ->
+                "https://" + trimmed.substring("mcbot+https://".length)
+            trimmed.startsWith("mcbot://", ignoreCase = true) ->
+                "http://" + trimmed.substring("mcbot://".length)
+            trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            else -> "http://$trimmed"
+        }
+        val uri = try { Uri.parse(normalized) } catch (_: Throwable) { return null }
+        val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        val rawHost = uri.host?.trim()?.lowercase(Locale.US).orEmpty()
+        if (rawHost.isEmpty()) return null
+        val host = if (rawHost.contains(':') && !rawHost.startsWith("[")) "[$rawHost]" else rawHost
+        val port = if (uri.port > 0) uri.port else if (scheme == "https") 443 else 80
+        return "$scheme://$host:$port"
+    }
+
+    fun tokenForOrigin(cfg: AndroidEngineConfig, rawUrl: String): String {
+        val origin = normalizeOrigin(rawUrl) ?: return ""
+        cfg.remoteTokensByOrigin[origin]?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        val curOrigin = normalizeOrigin(cfg.remoteUrl)
+        if (curOrigin != null && curOrigin == origin) {
+            return cfg.remoteToken.trim()
+        }
+        return ""
+    }
+
+    fun withRemoteTarget(cfg: AndroidEngineConfig, target: ParsedRemoteTarget): AndroidEngineConfig {
+        val origin = normalizeOrigin(target.baseUrl)
+        val map = cfg.remoteTokensByOrigin.toMutableMap()
+        if (origin != null) {
+            if (target.token.isNotBlank()) map[origin] = target.token.trim()
+            else map.remove(origin)
+        }
+        return cfg.copy(
+            mode = MODE_REMOTE,
+            remoteUrl = target.baseUrl,
+            remoteToken = target.token,
+            remoteTokensByOrigin = map,
+        )
+    }
+
+    fun randomChallenge(): String = randomHexToken(16)
+
+    @Synchronized
+    fun generateAndSaveLocalNonce(context: Context): String {
+        val nonce = randomHexToken(24)
+        val dest = File(context.filesDir, LOCAL_NONCE_FILE)
+        val tmp = File(context.filesDir, "$LOCAL_NONCE_FILE.${Process.myPid()}.tmp")
+        tmp.writeText(nonce, Charsets.UTF_8)
+        if (!tmp.renameTo(dest)) {
+            dest.writeText(nonce, Charsets.UTF_8)
+            tmp.delete()
+        }
+        return nonce
+    }
+
+    fun readLocalNonce(context: Context): String? {
+        return try {
+            val file = File(context.filesDir, LOCAL_NONCE_FILE)
+            if (!file.exists()) return null
+            file.readText(Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun hmacSha256Hex(secret: String, message: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        val digest = mac.doFinal(message.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) sb.append(String.format("%02x", b))
         return sb.toString()
     }
 
@@ -77,8 +163,24 @@ object AppConfig {
                 val remoteToken = j.optString("remoteToken", "").trim()
                 val batteryPromptDismissed = j.optBoolean("batteryPromptDismissed", false)
                 val autoStartOnBoot = j.optBoolean("autoStartOnBoot", true)
+                val tokensMap = mutableMapOf<String, String>()
+                val mapObj = j.optJSONObject("remoteTokensByOrigin")
+                if (mapObj != null) {
+                    val keys = mapObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = mapObj.optString(k, "").trim()
+                        val normKey = normalizeOrigin(k) ?: k
+                        if (v.isNotEmpty()) tokensMap[normKey] = v
+                    }
+                }
+                if (remoteUrl.isNotEmpty() && remoteToken.isNotEmpty()) {
+                    normalizeOrigin(remoteUrl)?.let { origin ->
+                        if (!tokensMap.containsKey(origin)) tokensMap[origin] = remoteToken
+                    }
+                }
                 val mode = if (rawMode == MODE_REMOTE && remoteUrl.isNotEmpty()) MODE_REMOTE else MODE_LOCAL
-                val cfg = AndroidEngineConfig(port, token, lan, heap, mode, fullMode, remoteUrl, remoteToken, batteryPromptDismissed, autoStartOnBoot)
+                val cfg = AndroidEngineConfig(port, token, lan, heap, mode, fullMode, remoteUrl, remoteToken, batteryPromptDismissed, autoStartOnBoot, tokensMap)
                 if (j.optString("token", "").trim().isEmpty()) save(context, cfg)
                 return cfg
             } catch (_: Throwable) {
@@ -92,6 +194,10 @@ object AppConfig {
 
     @Synchronized
     fun save(context: Context, cfg: AndroidEngineConfig) {
+        val tokensJson = JSONObject()
+        for ((k, v) in cfg.remoteTokensByOrigin) {
+            if (v.isNotBlank()) tokensJson.put(k, v)
+        }
         val j = JSONObject().apply {
             put("port", cfg.port)
             put("token", cfg.token)
@@ -103,6 +209,7 @@ object AppConfig {
             put("remoteToken", cfg.remoteToken)
             put("batteryPromptDismissed", cfg.batteryPromptDismissed)
             put("autoStartOnBoot", cfg.autoStartOnBoot)
+            put("remoteTokensByOrigin", tokensJson)
         }
         val dest = File(context.filesDir, CONFIG_FILE)
         val tmp = File(context.filesDir, "$CONFIG_FILE.${Process.myPid()}.tmp")
@@ -251,7 +358,11 @@ object AppConfig {
      * - 连接串：mcbot://host:port?token=xxx 或 mcbot+https://host:port?token=xxx
      * - 普通地址：http(s)://host:port 或 host:port（配合 fallbackToken）
      */
-    fun parseRemoteInput(rawInput: String, fallbackToken: String = ""): ParsedRemoteTarget? {
+    fun parseRemoteInput(
+        rawInput: String,
+        fallbackToken: String = "",
+        fallbackOrigin: String? = null,
+    ): ParsedRemoteTarget? {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return null
         val fallback = fallbackToken.trim()
@@ -267,9 +378,15 @@ object AppConfig {
                 } catch (_: Throwable) {
                     m.groupValues[1]
                 }
-                val parsed = parseRemoteInput(decoded, fallback)
+                val parsed = parseRemoteInput(decoded, fallback, fallbackOrigin)
                 if (parsed != null) return parsed
             }
+        }
+
+        val allowFallbackFor = { baseUrl: String ->
+            if (fallback.isEmpty()) ""
+            else if (fallbackOrigin == null || normalizeOrigin(baseUrl) == fallbackOrigin) fallback
+            else ""
         }
 
         // 2. mcbot:// 或 mcbot+https:// 连接串
@@ -287,9 +404,10 @@ object AppConfig {
             if (host.isEmpty()) return null
             val portPart = if (uri.port > 0) ":${uri.port}" else ""
             val pathPart = uri.encodedPath?.trimEnd('/').orEmpty()
-            val tok = uri.getQueryParameter("token")?.trim().orEmpty().ifEmpty { fallback }
             val scheme = if (isHttps) "https" else "http"
-            return ParsedRemoteTarget("$scheme://$host$portPart$pathPart", tok)
+            val baseUrl = "$scheme://$host$portPart$pathPart"
+            val tok = uri.getQueryParameter("token")?.trim().orEmpty().ifEmpty { allowFallbackFor(baseUrl) }
+            return ParsedRemoteTarget(baseUrl, tok)
         }
 
         // 3. 普通 URL 或 host:port
@@ -307,8 +425,9 @@ object AppConfig {
         if (host.isEmpty()) return null
         val portPart = if (uri.port > 0) ":${uri.port}" else ""
         val pathPart = uri.encodedPath?.trimEnd('/').orEmpty()
-        val tok = uri.getQueryParameter("token")?.trim().orEmpty().ifEmpty { fallback }
-        return ParsedRemoteTarget("$scheme://$host$portPart$pathPart", tok)
+        val baseUrl = "$scheme://$host$portPart$pathPart"
+        val tok = uri.getQueryParameter("token")?.trim().orEmpty().ifEmpty { allowFallbackFor(baseUrl) }
+        return ParsedRemoteTarget(baseUrl, tok)
     }
 
     /** 构造带 #mcbot= 自动配对参数的 WebView 目标地址（兼容 http 与 https）。 */

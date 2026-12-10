@@ -4,7 +4,12 @@
 // · 绑定解析供 BotManager.buildSummary、message_monitor、dragoncore/profiles 零 I/O 读取。
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const { matchRulePackHost, validateRulePack } = require("./schema");
+
+function computePackRev(pack) {
+  return crypto.createHash("sha1").update(JSON.stringify(pack)).digest("hex").slice(0, 12);
+}
 
 const logger = require("../utils/logger");
 
@@ -66,7 +71,7 @@ function ensureCache() {
         try {
           const parsed = JSON.parse(fs.readFileSync(full, "utf8").replace(/^\uFEFF/, ""));
           const v = validateRulePack(parsed);
-          if (v.ok) next.set(v.pack.id, { pack: v.pack, source: "file", filePath: full });
+          if (v.ok) next.set(v.pack.id, { pack: v.pack, rev: computePackRev(v.pack), source: "file", filePath: full });
           else logger.warn(`[rulePacks] 跳过无效规则包文件 ${f}: ${v.error}`);
         } catch (e) {
           logger.warn(`[rulePacks] 读取规则包文件 ${f} 失败: ${e.message}`);
@@ -85,7 +90,7 @@ function ensureCache() {
   if (uiMap && typeof uiMap === "object" && !Array.isArray(uiMap)) {
     for (const rawPack of Object.values(uiMap)) {
       const v = validateRulePack(rawPack);
-      if (v.ok) next.set(v.pack.id, { pack: v.pack, source: "ui" });
+      if (v.ok) next.set(v.pack.id, { pack: v.pack, rev: computePackRev(v.pack), source: "ui" });
       else logger.warn(`[rulePacks] 忽略无效存储规则包: ${v.error}`);
     }
   }
@@ -98,10 +103,12 @@ function ensureCache() {
 function summarizeRulePack(entryOrPack, sourceOverride) {
   const pack = entryOrPack?.pack ? entryOrPack.pack : entryOrPack;
   const source = sourceOverride || entryOrPack?.source || "ui";
+  const rev = entryOrPack?.rev || computePackRev(pack);
   const priceCount =
     Object.keys(pack.pricing?.prices || {}).length + (pack.pricing?.regexPrices?.length || 0);
   return {
     id: pack.id,
+    rev,
     name: pack.name,
     description: pack.description,
     author: pack.author,
@@ -139,10 +146,17 @@ function getRulePack(id) {
   return entry ? entry.pack : null;
 }
 
+function getRulePackRev(id) {
+  const entry = ensureCache().get(String(id || ""));
+  return entry ? entry.rev || computePackRev(entry.pack) : "";
+}
+
 function persistUiMapFromCache(map) {
-  const uiObj = {};
+  const uiObj = Object.create(null);
   for (const [id, entry] of map.entries()) {
-    if (entry.source === "ui") uiObj[id] = entry.pack;
+    if (entry.source === "ui" && id && id !== "__proto__" && id !== "constructor" && id !== "prototype") {
+      uiObj[id] = entry.pack;
+    }
   }
   const storage = loadStorageModule();
   if (storage?.saveRulePacks) storage.saveRulePacks(uiObj);
@@ -153,9 +167,10 @@ function saveRulePack(raw) {
   const v = validateRulePack(raw);
   if (!v.ok) throw new Error(v.error);
   const map = ensureCache();
-  map.set(v.pack.id, { pack: v.pack, source: "ui" });
+  const rev = computePackRev(v.pack);
+  map.set(v.pack.id, { pack: v.pack, rev, source: "ui" });
   persistUiMapFromCache(map);
-  return summarizeRulePack(v.pack, "ui");
+  return summarizeRulePack({ pack: v.pack, rev, source: "ui" });
 }
 
 function deleteRulePack(id) {
@@ -220,6 +235,7 @@ module.exports = {
   listRulePacks,
   getAllRulePacks,
   getRulePack,
+  getRulePackRev,
   saveRulePack,
   deleteRulePack,
   summarizeRulePack,

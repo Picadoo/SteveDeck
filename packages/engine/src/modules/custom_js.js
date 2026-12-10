@@ -1,8 +1,9 @@
 // 原生 JS 自定义脚本运行时：高级用户用文档化的 bot API 写真正的 JS，运行时加载执行。
 // 仅在 ENGINE_ALLOW_JS !== '0' 时开放（见 moduleHandlers 网关）。
 
-const { goals, Movements } = require("mineflayer-pathfinder");
+const { goals } = require("mineflayer-pathfinder");
 const vec3 = require("vec3");
+const gotoWithTimeout = require("../utils/gotoWithTimeout");
 
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 
@@ -15,7 +16,8 @@ module.exports = (botInstance) => {
 
   // 统一解绑某次运行经 api 注册的监听/定时器(MODB-1)。直接用 bot.on / 全局 setInterval 的不在此列（文档已说明）。
   function disposeRun(st) {
-    if (!st) return;
+    if (!st || st.disposed) return;
+    st.disposed = true;
     for (const t of st._timers || []) {
       try { clearInterval(t); clearTimeout(t); } catch (_e) { /* ignore */ }
     }
@@ -44,41 +46,30 @@ module.exports = (botInstance) => {
       observe: () => require("../ai/observe").buildObservation(botInstance.config.id),
       // 可选第 5 参 timeoutMs（默认 60s，上限 10min）：目标不可达时 goal_reached 永不触发，
       // 没有超时 await api.goto() 会永久挂起、监听器泄漏（MODB-1 修复：监听/定时器都登记进本次运行，停脚本必回收）
-      goto: (x, y, z, range = 1, timeoutMs = 60000) =>
-        new Promise((resolve) => {
-          try {
-            // 复用实例的「无破坏模式」策略（受保护地图不挖不搭）；老实例回退默认
-            const mv =
-              typeof botInstance.makeMovements === "function"
-                ? botInstance.makeMovements()
-                : new Movements(bot, botInstance.getMcData());
-            bot.pathfinder.setMovements(mv);
-            bot.pathfinder.setGoal(new goals.GoalNear(x, y, z, range));
-            let timer = null;
-            const done = (ok) => {
-              if (timer) { clearTimeout(timer); timer = null; }
-              bot.removeListener("goal_reached", onReached);
-              resolve(ok);
-            };
-            const onReached = () => done(true);
-            bot.once("goal_reached", onReached);
-            st._listeners.push(["goal_reached", onReached]); // 登记：脚本停止时 disposeRun 能解绑
-            timer = setTimeout(() => {
-              try { bot.pathfinder.setGoal(null); } catch (_e) { /* ignore */ }
-              done(false); // 超时视为走不到：停掉寻路目标，别让 bot 无限撞墙
-            }, Math.max(1000, Math.min(Number(timeoutMs) || 60000, 600000)));
-            st._timers.push(timer);
-          } catch (_e) {
-            resolve(false);
-          }
-        }),
+      goto: async (x, y, z, range = 1, timeoutMs = 60000) => {
+        if (st.cancelled || !bot?.entity) return false;
+        const ms = Math.max(1000, Math.min(Number(timeoutMs) || 60000, 600000));
+        try {
+          await gotoWithTimeout(
+            bot,
+            new goals.GoalNear(Number(x), Number(y), Number(z), Number(range) || 1),
+            ms,
+            { botInstance },
+          );
+          return !st.cancelled;
+        } catch (_e) {
+          return false;
+        }
+      },
       stopGoto: () => {
         try {
-          bot.pathfinder.setGoal(null);
+          if (botInstance.clearPathfinderGoal) botInstance.clearPathfinderGoal();
+          else bot.pathfinder?.setGoal(null);
         } catch {
           /* ignore */
         }
       },
+      runSteps: (steps, label) => botInstance.runSteps?.(steps, label, { draft: true }),
       // 容器 / GUI
       openContainer: (x, y, z) => botInstance.openContainerAt(x, y, z),
       clickSlot: (slot, button = 0, mode = 0) => botInstance.clickWindowSlot(slot, button, mode),
@@ -142,6 +133,7 @@ module.exports = (botInstance) => {
       })
       .catch((e) => emitLog(`错误: ${e?.message ? e.message : e}`))
       .finally(() => {
+        disposeRun(st);
         if (state === st) {
           state = null;
           botInstance._customJs = null;

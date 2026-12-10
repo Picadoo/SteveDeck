@@ -16,6 +16,22 @@ export function formatSessionTime(ms: number, now = Date.now()): string {
   return `${datePart} ${timePart}`;
 }
 
+/** 紧凑时段格式：同天省略结束日期（12-10 08:00:00 – 12:30:15），跨天或进行中展示完整边界。 */
+export function formatSessionRange(onlineAt: number, offlineAt: number | null, now = Date.now()): string {
+  const start = formatSessionTime(onlineAt, now);
+  if (offlineAt == null) return `${start} – 至今`;
+  const s = new Date(onlineAt);
+  const e = new Date(offlineAt);
+  const sameDay =
+    s.getFullYear() === e.getFullYear() &&
+    s.getMonth() === e.getMonth() &&
+    s.getDate() === e.getDate();
+  if (sameDay) {
+    return `${start} – ${pad2(e.getHours())}:${pad2(e.getMinutes())}:${pad2(e.getSeconds())}`;
+  }
+  return `${start} – ${formatSessionTime(offlineAt, now)}`;
+}
+
 export function sessionReasonLabel(reason?: BotSessionEndReason | null): string {
   switch (reason) {
     case "kick":

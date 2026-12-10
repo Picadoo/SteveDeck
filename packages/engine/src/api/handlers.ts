@@ -63,6 +63,7 @@ export function registerHandlers(io: IOServer, socket: Socket): void {
       if (!inst?.bot) return ack?.(fail("机器人不在线"));
       if (isChatBlocked(message)) return ack?.(fail("该命令已被安全策略禁止发送"));
       try {
+        inst.markManualGuiIntent?.();
         inst.bot.chat(message);
         (inst as any).recorder?.note?.("chat", { message });
         ack?.(ok());

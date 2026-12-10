@@ -23,6 +23,7 @@ function LiveTab({
   const pushToast = useStore((s) => s.pushToast);
   const disabled = !bot.online;
   const [popout, setPopout] = useState(false);
+  const [viewerWalk, setViewerWalk] = useState(false);
   const [xyz, setXyz] = useState({ x: "", y: "", z: "" });
 
   async function goto() {
@@ -43,6 +44,7 @@ function LiveTab({
           paused={paused}
           onPopout={() => setPopout(true)}
           onOpenNearby={onOpenNearby}
+          onWalkChange={setViewerWalk}
         />
       ) : (
         <div className="flex h-[clamp(260px,46vh,560px)] items-center justify-center rounded-lg border border-border bg-surface-2/40 text-sm text-muted">
@@ -54,6 +56,7 @@ function LiveTab({
         open={popout}
         onClose={() => setPopout(false)}
         onOpenNearby={onOpenNearby}
+        onWalkChange={setViewerWalk}
       />
 
       {/* 前往坐标（手动操控用视角里的摇杆/键盘；这里只管自动寻路到指定坐标） */}
@@ -76,7 +79,7 @@ function LiveTab({
       </Card>
 
       {/* 模拟按键：攻击/使用/换手/丢弃/选栏 + 移动姿态（无头 bot 发真封包，手机可点） */}
-      <SimKeys bot={bot} />
+      <SimKeys bot={bot} paused={paused || popout || viewerWalk} />
 
       {/* 附近 NPC 与容器快捷弹窗入口（也可随时点页面右上或 3D 视角右上小图标打开） */}
       <Card className="p-4">
@@ -102,7 +105,7 @@ function LiveTab({
           </Button>
         </div>
         <p className="mt-2 text-[11px] leading-relaxed text-muted">
-          点击直接弹出选择窗（不关闭 3D 视角），右上角小图标随时可开；服务器菜单发 <code className="rounded bg-surface-2 px-1">/menu</code> 或{" "}
+          点击直接弹出选择窗（不关闭 3D 视角），3D 画面右上角也可直接打开；服务器菜单发 <code className="rounded bg-surface-2 px-1">/menu</code> 或{" "}
           <code className="rounded bg-surface-2 px-1">/bp</code> 即可弹出。
         </p>
       </Card>

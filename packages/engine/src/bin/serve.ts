@@ -1,6 +1,6 @@
 import "dotenv/config";
 import crypto from "crypto";
-import { startEngine, ENGINE_VERSION } from "../server";
+import { startEngine, ENGINE_VERSION, type EngineHandle } from "../server";
 import { buildConnectionInfo } from "../net/connectionInfo";
 import { botManager } from "../botManager";
 
@@ -18,8 +18,7 @@ process.on("uncaughtException", (err) => {
 let shuttingDown = false;
 
 async function main(): Promise<void> {
-  const engine = await startEngine();
-  const { port, token } = engine;
+  let activeEngine: EngineHandle | null = null;
 
   // 优雅关停(CORE-3)：停所有 bot（关 mineflayer TCP / 模块定时器 / viewer http+io）、关引擎 io/http server，再退出。
   // Ctrl+C(SIGINT)、docker stop(SIGTERM)、宿主退出共用此路径，避免把连接丢给 OS 留下"幽灵会话"。
@@ -64,17 +63,25 @@ async function main(): Promise<void> {
       /* ignore */
     }
     try {
-      engine.io.close();
+      activeEngine?.io.close();
     } catch {
       /* ignore */
     }
     try {
-      engine.server.close(() => process.exit(0));
+      if (activeEngine) {
+        activeEngine.server.close(() => process.exit(0));
+      } else {
+        process.exit(0);
+      }
     } catch {
       process.exit(0);
     }
     setTimeout(() => process.exit(0), 3000).unref(); // 兜底：3s 内没关干净就强退
   };
+
+  const engine = await startEngine({ onShutdown: (reason) => shutdown(reason) });
+  activeEngine = engine;
+  const { port, token } = engine;
   process.on("SIGINT", () => shutdown("收到 SIGINT"));
   process.on("SIGTERM", () => shutdown("收到 SIGTERM"));
 

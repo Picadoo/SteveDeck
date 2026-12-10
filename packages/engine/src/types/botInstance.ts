@@ -53,6 +53,9 @@ export interface BotInstance {
   _fatalReason?: string | null;
   _maintenanceKick?: boolean;
   _actionBar?: { text: string; at: number } | null;
+  _connEpoch?: number;
+  _manualControlActive?: boolean;
+  _manualControlStates?: Map<string, Set<string>>;
 
   // ===== 生命周期 / 连接 =====
   init(): Promise<void> | void;
@@ -86,6 +89,7 @@ export interface BotInstance {
   stopLightWalk?(): void;
   _lightWalkActive?: boolean;
   restoreChunkRetention?(requestedRadius?: number): void;
+  syncClientViewDistance?(): void;
   stopAllActions(): { stopped: string[] } | any;
   _signScanCache?: { key: string; at: number; signs: any[] } | null;
   rawMoveEnabled: boolean;
@@ -102,9 +106,12 @@ export interface BotInstance {
   syncInventory(force?: boolean): void;
   getWindow(): any;
   clickWindowSlot(slot: number, button?: number, mode?: number, expectedWindowId?: number): Promise<any> | any;
-  closeGui(): boolean | void;
+  closeGui(expectedWindowId?: number): boolean | void;
   getAutoGuiSource?(): string | null;
   withAutoGui?<T>(label: string, fn: () => Promise<T> | T): Promise<T>;
+  markAutoGuiIntent?(label: string, ttlMs?: number): void;
+  clearAutoGuiIntent?(): void;
+  markManualGuiIntent?(ttlMs?: number): void;
   openContainerAt(x: number, y: number, z: number): Promise<any> | any;
   exploreMenuItem(item: string, opts?: { keep?: boolean; clickPath?: string[] }): Promise<any>;
   listMenuCandidates(): any[];
@@ -189,7 +196,8 @@ export interface BotInstance {
   deleteScript(name: string): boolean;
   startScript(name: string): void;
   stopScript(): boolean | void;
-  runSteps?: (steps: any[], name?: string) => Promise<any>;
+  runSteps?: (steps: any[], name?: string, opts?: { draft?: boolean; loop?: boolean; loopDelay?: number }) => { success: boolean; error?: string };
+  getScriptRuntimeSnapshot?: () => any;
   getScriptVars?: () => Record<string, unknown>;
 
   // ===== 自定义 JS（custom_js 模块挂载，ENGINE_ALLOW_JS 网关控制） =====

@@ -1,5 +1,13 @@
 import { create } from "zustand";
-import type { BotStatus, BotSummary, LogLine, InventoryItem, WindowState, MonitorStat } from "@mcbot/protocol";
+import type {
+  BotStatus,
+  BotSummary,
+  LogLine,
+  InventoryItem,
+  WindowState,
+  MonitorStat,
+  ScriptTraceEntry,
+} from "@mcbot/protocol";
 import { MAX_LITE_LOG_LINES, MAX_LOG_LINES, mergeLogHistory, pushLogLine, pushLogLines } from "@/lib/logBuffer";
 
 export type ConnStatus = "disconnected" | "connecting" | "online" | "error";
@@ -36,6 +44,7 @@ export interface ScriptRuntime {
   loopIter?: number;
   error?: { path?: string; action?: string; message: string; time: string } | null;
   vars?: Record<string, unknown>;
+  trace?: ScriptTraceEntry[];
 }
 
 interface AppState {
@@ -72,6 +81,7 @@ interface AppState {
   setInventory: (user: string, items: InventoryItem[]) => void;
   setWindow: (user: string, win: WindowState | null) => void;
   mergeScriptRuntime: (id: string, patch: Partial<ScriptRuntime>) => void;
+  appendScriptTrace: (id: string, entry: ScriptTraceEntry) => void;
   setMonitorStats: (id: string, stats: Record<string, MonitorStat>) => void;
   pushCmd: (c: string) => void;
   pushToast: (message: string, tone?: ToastTone) => void;
@@ -222,6 +232,30 @@ export const useStore = create<AppState>((set, get) => ({
   setWindow: (user, win) => set((s) => ({ windows: { ...s.windows, [user]: win } })),
   mergeScriptRuntime: (id, patch) =>
     set((s) => ({ scriptRuntime: { ...s.scriptRuntime, [id]: { ...s.scriptRuntime[id], ...patch } } })),
+  appendScriptTrace: (id, entry) =>
+    set((s) => {
+      const prev = s.scriptRuntime[id] || {};
+      const list = Array.isArray(prev.trace) ? prev.trace.slice() : [];
+      const last = list[list.length - 1];
+      if (
+        entry.status === "error" &&
+        last &&
+        last.path === entry.path &&
+        last.action === entry.action &&
+        last.status === "ok"
+      ) {
+        list[list.length - 1] = { ...last, status: "error", detail: entry.detail ?? last.detail };
+      } else {
+        list.push(entry);
+        if (list.length > 40) list.shift();
+      }
+      return {
+        scriptRuntime: {
+          ...s.scriptRuntime,
+          [id]: { ...prev, trace: list },
+        },
+      };
+    }),
   setMonitorStats: (id, stats) =>
     set((s) => ({ monitorStats: { ...s.monitorStats, [id]: stats } })),
   pushCmd: (c) =>
@@ -276,17 +310,39 @@ export const useStore = create<AppState>((set, get) => ({
       let selectedId = s.selectedId;
       if (!selectedId && bots.length) selectedId = bots[0].id;
       if (selectedId && !ids.has(selectedId)) selectedId = bots[0]?.id ?? null;
-      return { bots, selectedId };
+      let windows = s.windows;
+      let winChanged = false;
+      for (const b of bots) {
+        if (!b.online && (windows[b.id] || (b.username && windows[b.username]))) {
+          if (!winChanged) {
+            windows = { ...windows };
+            winChanged = true;
+          }
+          delete windows[b.id];
+          if (b.username) delete windows[b.username];
+        }
+      }
+      return winChanged ? { bots, selectedId, windows } : { bots, selectedId };
     }),
   upsertBot: (bot) =>
     set((s) => {
       const idx = s.bots.findIndex((b) => b.id === bot.id);
-      if (idx === -1) return { bots: [...s.bots, bot] };
+      let windows = s.windows;
+      let winChanged = false;
+      if (!bot.online && (windows[bot.id] || (bot.username && windows[bot.username]))) {
+        windows = { ...windows };
+        delete windows[bot.id];
+        if (bot.username) delete windows[bot.username];
+        winChanged = true;
+      }
+      if (idx === -1) {
+        return winChanged ? { bots: [...s.bots, bot], windows } : { bots: [...s.bots, bot] };
+      }
       // 注：不做「无变化短路」——BOT_STATUS 的 uptime 每帧必变，短路永远打不中（复查证实是死优化）。
       // 重渲收敛靠 BotRow/QuickCommands 的 memo + 未变化 bot 保留旧引用（slice 只换目标项）。
       const next = s.bots.slice();
       next[idx] = { ...next[idx], ...bot };
-      return { bots: next };
+      return winChanged ? { bots: next, windows } : { bots: next };
     }),
   removeBot: (id) =>
     set((s) => {

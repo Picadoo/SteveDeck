@@ -39,7 +39,7 @@ function Console({ botId }: { botId: string }) {
   const adapterId = useStore((s) => s.bots.find((b) => b.id === botId)?.serverAdapter?.id ?? "");
   const defaultLogFilter = useStore((s) => s.bots.find((b) => b.id === botId)?.serverAdapter?.defaultLogFilter ?? "");
   const activePackKey = useStore((s) =>
-    (s.bots.find((b) => b.id === botId)?.activeRulePacks || []).map((p) => p.id).join(","),
+    (s.bots.find((b) => b.id === botId)?.activeRulePacks || []).map((p) => `${p.id}:${p.rev ?? ""}`).join(","),
   );
   const clearLog = useStore((s) => s.clearLog);
   const pushToast = useStore((s) => s.pushToast);
@@ -137,7 +137,7 @@ function Console({ botId }: { botId: string }) {
                 level === v ? "bg-accent/15 text-accent" : "text-muted hover:text-fg",
               )}
             >
-              {v === "all" ? "全部" : v === "chat" ? "消息" : v === "fishing" ? "钓鱼" : v === "sessions" ? "上下线" : "操作"}
+              {v === "all" ? "全部" : v === "chat" ? "消息" : v === "fishing" ? "钓鱼" : v === "sessions" ? "连接" : "操作"}
             </button>
           ))}
           {packViews.map((pv) => (

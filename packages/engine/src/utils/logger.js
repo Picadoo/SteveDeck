@@ -54,6 +54,7 @@ class Logger {
         if (day !== this._cachedDateDay) {
             this._cachedDateDay = day;
             this._cachedDate = new Date().toISOString().slice(0, 10);
+            this._bytesSinceSizeCheck.clear();
         }
         return this._cachedDate;
     }
@@ -172,7 +173,9 @@ class Logger {
 
                     const age = (now - stats.mtime.getTime()) / (1000 * 60 * 60 * 24);
                     if (age > daysToKeep) {
-                        fs.unlink(filePath, () => {});
+                        fs.unlink(filePath, (unlinkErr) => {
+                            if (!unlinkErr) this._bytesSinceSizeCheck.delete(filePath);
+                        });
                     }
                 });
             });

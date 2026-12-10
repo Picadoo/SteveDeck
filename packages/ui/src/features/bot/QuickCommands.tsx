@@ -18,7 +18,7 @@ function QuickCommands({ bot }: { bot: BotSummary }) {
   const [packActions, setPackActions] = useState<Array<{ packId: string; packName: string; action: RulePackQuickAction }>>([]);
   const [editing, setEditing] = useState(false);
 
-  const activePackKey = (bot.activeRulePacks || []).map((p) => p.id).join(",");
+  const activePackKey = (bot.activeRulePacks || []).map((p) => `${p.id}:${p.rev ?? ""}`).join(",");
 
   useEffect(() => {
     setList(loadQuickCmds(bot.host));
@@ -151,8 +151,8 @@ export default memo(
     a.bot.id === b.bot.id &&
     a.bot.host === b.bot.host &&
     a.bot.online === b.bot.online &&
-    (a.bot.activeRulePacks || []).map((p) => p.id).join(",") ===
-      (b.bot.activeRulePacks || []).map((p) => p.id).join(","),
+    (a.bot.activeRulePacks || []).map((p) => `${p.id}:${p.rev ?? ""}`).join(",") ===
+      (b.bot.activeRulePacks || []).map((p) => `${p.id}:${p.rev ?? ""}`).join(","),
 );
 
 /** 编辑器：增删行、改名字/指令。只配「名字 + 指令」，不再有触发键。 */

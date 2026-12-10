@@ -60,7 +60,9 @@ module.exports = async function gotoWithTimeout(bot, goal, timeoutMs = 20000, op
     try {
         await Promise.race([pathing, timeout]);
     } catch (e) {
-        try { bot.pathfinder.setGoal(null); } catch (_) { /* ignore */ }
+        try {
+            if (bot.pathfinder?.goal === goal) bot.pathfinder.setGoal(null);
+        } catch (_) { /* ignore */ }
         pathing.catch(() => {}); // 吞掉败者后续 reject（setGoal(null) 会让它以 GoalChanged 拒绝）
         throw e;
     } finally {

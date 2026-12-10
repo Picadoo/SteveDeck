@@ -84,13 +84,14 @@ module.exports.mixin = {
             if (!this.isExplicitlyQuitting && !this.destroyed) {
                 this.uiLog('⚠️ 与服务器连接已断开', { level: 'warn', important: true });
             }
+            // 先清理 bot 引用并调度重连，再推送权威离线快照，避免 buildSummary 读到尚未清空的旧 bot 误推 online:true
+            this.cleanup();
+            this.handleReconnect();
             this.io.to(this._room).to('admin').emit('status', {
                 user: this.config.username,
                 ownerId: this.config.ownerId,
                 online: false
             });
-            this.cleanup();
-            this.handleReconnect();
         };
         bot.on('end', onEnd);
 

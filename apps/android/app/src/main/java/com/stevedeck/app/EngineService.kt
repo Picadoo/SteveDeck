@@ -30,6 +30,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipInputStream
 
@@ -82,6 +84,8 @@ class EngineService : Service() {
     private var lastNetworkNudgeAtMs = 0L
     @Volatile
     private var stopping = false
+    @Volatile
+    private var currentLocalNonce: String? = null
 
     private data class HealthSnapshot(val total: Int, val online: Int, val reconnecting: Int)
 
@@ -90,6 +94,40 @@ class EngineService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
+    }
+
+    private fun requestGracefulShutdownAndKill() {
+        val cfg = AppConfig.load(this)
+        val killed = AtomicBoolean(false)
+        val killNow = {
+            if (killed.compareAndSet(false, true)) {
+                Process.killProcess(Process.myPid())
+            }
+        }
+        // 兜底强杀定时（2.2 秒）：防止引擎卡死时服务进程残留
+        Handler(Looper.getMainLooper()).postDelayed({ killNow() }, 2200L)
+        Thread({
+            try {
+                val url = URL("http://127.0.0.1:${cfg.port}/api/local-shutdown")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 500
+                    readTimeout = 1200
+                    requestMethod = "POST"
+                    setRequestProperty("Authorization", "Bearer ${cfg.token}")
+                    setFixedLengthStreamingMode(0)
+                    doOutput = true
+                }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code == 200) {
+                    // 给 Node 进程短暂窗口刷盘会话/每日在线记录并平滑断开 MC Socket(P1-24)
+                    Thread.sleep(600L)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                Handler(Looper.getMainLooper()).post { killNow() }
+            }
+        }, "stevedeck-graceful-stop").start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -103,10 +141,8 @@ class EngineService : Service() {
             releaseLocks()
             stopForegroundCompat()
             stopSelf()
-            // 结束独立 :engine 进程，下次启动可干净重建 V8 实例
-            Handler(Looper.getMainLooper()).postDelayed({
-                Process.killProcess(Process.myPid())
-            }, 150)
+            // 先请求本地 Node 优雅落盘关停，再退出独立 :engine 进程
+            requestGracefulShutdownAndKill()
             return START_NOT_STICKY
         }
 
@@ -199,6 +235,9 @@ class EngineService : Service() {
             AppConfig.writeState(this, "starting", "正在启动本地挂机引擎（端口 ${cfg.port}）…")
             updateNotification("正在启动挂机引擎（端口 ${cfg.port}）…")
 
+            val localNonce = AppConfig.generateAndSaveLocalNonce(this)
+            currentLocalNonce = localNonce
+
             // 后台监测 /health 并执行 60s 保活巡检（确认锁不脱落 + 进程未假死）
             Thread({ watchHealthAndKeepAlive(cfg) }, "stevedeck-health-watch").start()
 
@@ -208,6 +247,7 @@ class EngineService : Service() {
                 "PORT=${cfg.port}",
                 "ENGINE_HOST=${if (cfg.lanEnabled) "0.0.0.0" else "127.0.0.1"}",
                 "ENGINE_TOKEN=${cfg.token}",
+                "STEVEDECK_LOCAL_NONCE=$localNonce",
                 "MCBOT_DATA_DIR=${dataDir.absolutePath}",
                 "MCBOT_UI_DIST=${uiDistDir.absolutePath}",
                 "HOME=${dataDir.absolutePath}",
@@ -347,12 +387,15 @@ class EngineService : Service() {
     }
 
     private fun probeLocalHealth(port: Int, timeoutMs: Int): HealthSnapshot? {
+        val nonce = currentLocalNonce ?: AppConfig.readLocalNonce(this) ?: return null
+        val challenge = AppConfig.randomChallenge()
         val url = URL("http://127.0.0.1:$port/health")
         return try {
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 requestMethod = "GET"
+                setRequestProperty("X-SteveDeck-Challenge", challenge)
             }
             val code = conn.responseCode
             val body = if (code == 200) {
@@ -362,12 +405,21 @@ class EngineService : Service() {
             }
             conn.disconnect()
             if (code != 200) return null
-            val json = try { JSONObject(body) } catch (_: Throwable) { null }
-            val bots = json?.optJSONObject("bots")
+            val json = try { JSONObject(body) } catch (_: Throwable) { null } ?: return null
+            if (json.optString("status", "") != "ok") return null
+            if (json.optInt("protocolVersion", 0) < 1) return null
+            val proof = json.optString("instanceProof", "").trim().lowercase(Locale.US)
+            val expectedProof = AppConfig.hmacSha256Hex(nonce, challenge)
+            if (proof.length != expectedProof.length ||
+                !MessageDigest.isEqual(proof.toByteArray(Charsets.UTF_8), expectedProof.toByteArray(Charsets.UTF_8))
+            ) {
+                return null
+            }
+            val bots = json.optJSONObject("bots") ?: return null
             HealthSnapshot(
-                total = bots?.optInt("total", 0) ?: 0,
-                online = bots?.optInt("online", 0) ?: 0,
-                reconnecting = bots?.optInt("reconnecting", 0) ?: 0,
+                total = bots.optInt("total", 0),
+                online = bots.optInt("online", 0),
+                reconnecting = bots.optInt("reconnecting", 0),
             )
         } catch (_: Throwable) {
             null

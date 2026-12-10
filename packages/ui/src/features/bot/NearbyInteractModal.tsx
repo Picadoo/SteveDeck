@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Boxes, RefreshCw, Search } from "lucide-react";
 import Modal from "@/components/ui/Modal";
 import { Button, Input } from "@/components/ui/primitives";
@@ -52,15 +52,29 @@ export default function NearbyInteractModal({
   const [showHolo, setShowHolo] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [actingKey, setActingKey] = useState<string | null>(null);
+  const botIdRef = useRef(bot.id);
+  botIdRef.current = bot.id;
+  const openRef = useRef(open);
+  openRef.current = open;
+  const modalGenRef = useRef(0);
+  const scanSeqRef = useRef(0);
 
   useEffect(() => {
+    modalGenRef.current += 1;
+    scanSeqRef.current += 1;
     setNpcs(null);
     setContainers(null);
     setQuery("");
     setShowHolo(false);
+    setScanning(false);
+    setActingKey(null);
   }, [bot.id]);
 
   useEffect(() => {
+    modalGenRef.current += 1;
+    scanSeqRef.current += 1;
+    setActingKey(null);
+    setScanning(false);
     if (open) {
       setTab(initialTab);
     }
@@ -69,19 +83,26 @@ export default function NearbyInteractModal({
   const runScan = useCallback(
     async (targetTab: NearbyTab) => {
       if (!bot.online) return;
+      const myBotId = bot.id;
+      const myGen = modalGenRef.current;
+      const mySeq = ++scanSeqRef.current;
       setScanning(true);
       try {
         if (targetTab === "npc") {
-          const r = await cmd.moduleAction<NpcItem[]>(bot.id, "npc", "scan");
+          const r = await cmd.moduleAction<NpcItem[]>(myBotId, "npc", "scan");
+          if (botIdRef.current !== myBotId || modalGenRef.current !== myGen || scanSeqRef.current !== mySeq) return;
           if (r.ok) setNpcs(r.data ?? []);
           else pushToast(r.error || "扫描附近 NPC 失败", "error");
         } else {
-          const r = await cmd.moduleAction<ContainerItem[]>(bot.id, "container", "scan");
+          const r = await cmd.moduleAction<ContainerItem[]>(myBotId, "container", "scan");
+          if (botIdRef.current !== myBotId || modalGenRef.current !== myGen || scanSeqRef.current !== mySeq) return;
           if (r.ok) setContainers(r.data ?? []);
           else pushToast(r.error || "扫描附近容器失败", "error");
         }
       } finally {
-        setScanning(false);
+        if (modalGenRef.current === myGen && scanSeqRef.current === mySeq) {
+          setScanning(false);
+        }
       }
     },
     [bot.id, bot.online, pushToast],
@@ -122,32 +143,38 @@ export default function NearbyInteractModal({
   async function interactNpc(n: NpcItem) {
     const key = `npc:${n.id}`;
     if (actingKey) return;
+    const myBotId = bot.id;
+    const myGen = modalGenRef.current;
     setActingKey(key);
     onClose();
     pushToast("走过去并交互…", "info");
     try {
-      const r = await cmd.moduleAction(bot.id, "npc", "interact", { id: n.id }, 20000);
+      const r = await cmd.moduleAction(myBotId, "npc", "interact", { id: n.id }, 20000);
+      if (botIdRef.current !== myBotId) return;
       if (!r.ok) pushToast(r.error || "交互失败", "error");
     } finally {
-      setActingKey(null);
+      if (modalGenRef.current === myGen) setActingKey(null);
     }
   }
 
   async function openContainer(c: ContainerItem) {
     const key = `box:${c.x},${c.y},${c.z}`;
     if (actingKey) return;
+    const myBotId = bot.id;
+    const myGen = modalGenRef.current;
     setActingKey(key);
     pushToast("正在走过去并打开…", "info");
     try {
-      const r = await cmd.window.openAt(bot.id, c.x, c.y, c.z);
+      const r = await cmd.window.openAt(myBotId, c.x, c.y, c.z);
+      if (botIdRef.current !== myBotId) return;
       if (r.ok && r.data) {
-        setWindow(bot.id, r.data);
-        onClose();
+        setWindow(myBotId, r.data);
+        if (modalGenRef.current === myGen && openRef.current) onClose();
       } else {
         pushToast(r.error || "打开失败", "error");
       }
     } finally {
-      setActingKey(null);
+      if (modalGenRef.current === myGen) setActingKey(null);
     }
   }
 

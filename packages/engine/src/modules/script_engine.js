@@ -32,6 +32,25 @@ module.exports = (botInstance) => {
     botInstance._scheduleFired = {};   // "HH:MM" -> dateStringYMD
     botInstance._lastVarsEmit = 0;
 
+    const MAX_TRACE = 40;
+    const formatClock = (d) =>
+        `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+    const resetRuntime = (name, status, draft = false) => {
+        botInstance._scriptRuntime = {
+            name: String(name || ''),
+            status,
+            draft: !!draft,
+            startedAt: status === 'running' ? Date.now() : null,
+            finishedAt: null,
+            path: null,
+            action: null,
+            loopIter: 0,
+            error: null,
+            trace: [],
+        };
+    };
+    resetRuntime('', 'stopped', false);
+
     const emitLog = (msg) => botInstance.uiLog(`[脚本] ${msg}`);
 
     const emitStatus = (name, status, detail) => {
@@ -42,6 +61,15 @@ module.exports = (botInstance) => {
     };
 
     const emitProgress = (path, action, loopIter) => {
+        const pathStr = String(path);
+        const rt = botInstance._scriptRuntime;
+        if (rt) {
+            rt.path = pathStr;
+            rt.action = action;
+            rt.loopIter = loopIter;
+            rt.trace.push({ path: pathStr, action, status: 'ok', at: Date.now(), loopIter });
+            if (rt.trace.length > MAX_TRACE) rt.trace.shift();
+        }
         botInstance.io.to(botInstance._room).to('admin').emit(ServerEvents.SCRIPT_PROGRESS, {
             user: bot.username, ownerId: botInstance.config.ownerId,
             path, action, loopIter
@@ -49,6 +77,19 @@ module.exports = (botInstance) => {
     };
 
     const emitError = (path, action, message) => {
+        const pathStr = String(path);
+        const rt = botInstance._scriptRuntime;
+        if (rt) {
+            rt.error = { path: pathStr, action, message, time: formatClock(new Date()) };
+            const last = rt.trace[rt.trace.length - 1];
+            if (last && last.path === pathStr && last.action === action && last.status === 'ok') {
+                last.status = 'error';
+                last.detail = message;
+            } else {
+                rt.trace.push({ path: pathStr, action, status: 'error', at: Date.now(), detail: message });
+                if (rt.trace.length > MAX_TRACE) rt.trace.shift();
+            }
+        }
         botInstance.io.to(botInstance._room).to('admin').emit(ServerEvents.SCRIPT_ERROR, {
             user: bot.username, ownerId: botInstance.config.ownerId,
             path, action, message
@@ -263,12 +304,39 @@ module.exports = (botInstance) => {
     // 保留分发表入口，协议适配新增动作可更新入口而无需终止正在挂机的脚本。
     botInstance._scriptActions = actions;
 
+    const GUI_INTENT_ACTIONS = new Set([
+        'interact',
+        'click_slot',
+        'close_gui',
+        'wait_gui_item',
+        'find_and_click_slot',
+        'deposit',
+        'use_item',
+        'chat',
+        'cmd',
+        'mod_key',
+        'mod_click',
+        'mod_refresh',
+        'dragoncore_key',
+        'dragoncore_wait_gui',
+    ]);
+
     async function executeAction(rawStep, ctx) {
         if (ctx.aborted || !bot.entity) return;
         const step = resolveStep(rawStep);     // 所有 string 字段先解析变量
         const action = step.do;
         const fn = actions[action];
         if (!fn) { emitLog(`未知动作: ${action}`); return; }
+        if (GUI_INTENT_ACTIONS.has(action) && typeof botInstance.withAutoGui === 'function') {
+            const label = `脚本：${ctx.name}`;
+            botInstance.markAutoGuiIntent?.(label, 3500);
+            try {
+                await botInstance.withAutoGui(label, () => fn(step, ctx));
+            } finally {
+                if (!ctx.aborted) botInstance.markAutoGuiIntent?.(label, 2500);
+            }
+            return;
+        }
         await fn(step, ctx);
     }
 
@@ -303,23 +371,47 @@ module.exports = (botInstance) => {
         // urgent：由保命触发器(health_below/damage)启动的脚本，运行期间不再被其它保命触发器抢占
         const ctx = { name, aborted: false, callDepth: 0, totalSteps: 0, loopIter: 0, urgent: !!opts.urgent };
         botInstance._runningScript = ctx;
+        resetRuntime(name, 'running', false);
         emitStatus(name, 'running');
         emitLog(`启动脚本: ${name}`);
 
         try {
             const doLoop = script.loop === true;
-            const loopDelay = (Number(script.loopDelay) || Number(script.delay) || 0) * 1000;
+            const loopDelay = Math.max(0, Number(script.loopDelay) || Number(script.delay) || 0) * 1000;
+            let fastSpinCount = 0;
+            let lastSpinWarnAt = 0;
 
             do {
                 // 每轮归零步数：熔断语义是「单轮 10 万步=疑似死循环」。不归零的话 100 步/轮的
                 // 24/7 循环挂机脚本累计约 3 小时就被误杀——恰好砸中无人值守核心场景。
                 ctx.totalSteps = 0;
+                const iterStart = Date.now();
                 await executeSteps(script.steps || [], ctx);
                 if (ctx.aborted) break;
-                if (doLoop && loopDelay > 0) {
-                    emitLog(`循环等待 ${loopDelay / 1000}秒...`);
-                    const end = Date.now() + loopDelay;
-                    while (Date.now() < end && !ctx.aborted) await sleep(500);
+                if (doLoop) {
+                    if (loopDelay > 0) {
+                        emitLog(`循环等待 ${loopDelay / 1000}秒...`);
+                        const end = Date.now() + loopDelay;
+                        while (Date.now() < end && !ctx.aborted) await sleep(500);
+                        fastSpinCount = 0;
+                    } else {
+                        // 始终让出至少一个宏任务切片，防止空/全禁用/纯同步脚本锁死整个 Node 事件循环
+                        await sleep(0);
+                        const elapsed = Date.now() - iterStart;
+                        if (elapsed < 15) {
+                            fastSpinCount++;
+                            if (fastSpinCount >= 3) {
+                                const backoff = Math.min(1000, 50 * 2 ** Math.min(fastSpinCount - 3, 5));
+                                if (Date.now() - lastSpinWarnAt >= 10000) {
+                                    lastSpinWarnAt = Date.now();
+                                    emitLog('循环间隔为 0 且无有效耗时步骤，已自动节流防卡死');
+                                }
+                                await sleep(backoff);
+                            }
+                        } else {
+                            fastSpinCount = 0;
+                        }
+                    }
                 }
             } while (doLoop && !ctx.aborted);
 
@@ -328,6 +420,10 @@ module.exports = (botInstance) => {
             emitError('-', '-', err.message);
         } finally {
             if (botInstance._runningScript === ctx) botInstance._runningScript = null;
+            if (botInstance._scriptRuntime) {
+                botInstance._scriptRuntime.status = 'stopped';
+                botInstance._scriptRuntime.finishedAt = Date.now();
+            }
             emitStatus(name, 'stopped');
             emitLog(`脚本结束: ${name}`);
         }
@@ -363,6 +459,7 @@ module.exports = (botInstance) => {
             // 槽位被占：只评估保命触发器。保命脚本自身运行中不再被抢占（防互相抢占死循环）。
             if (running.urgent || botInstance._preempting) return;
             for (const [name, script] of Object.entries(botInstance._scripts)) {
+                if (script.enabled === false) continue;
                 if (!script.trigger || !URGENT_TRIGGERS.has(script.trigger.type)) continue;
                 if (name === running.name) continue;
                 try {
@@ -378,6 +475,7 @@ module.exports = (botInstance) => {
         }
 
         for (const [name, script] of Object.entries(botInstance._scripts)) {
+            if (script.enabled === false) continue;
             if (!script.trigger || script.trigger.type === 'manual') continue;
             try {
                 if (shouldTrigger(name, script.trigger)) {
@@ -411,6 +509,7 @@ module.exports = (botInstance) => {
         let auto = false;
         const chatPats = [];
         for (const script of Object.values(botInstance._scripts || {})) {
+            if (script?.enabled === false) continue;
             const trig = script?.trigger;
             if (!trig || trig.type === 'manual') continue;
             auto = true;
@@ -461,7 +560,7 @@ module.exports = (botInstance) => {
     bot.on('health', onHealthForTrigger);
 
     // ==================== 公开 API ====================
-    botInstance.saveScript = (script, silent) => {
+    const saveScriptFn = (script, silent) => {
         if (!script?.name) return { success: false, error: '脚本缺少名称' };
         if (!script.steps || !Array.isArray(script.steps)) return { success: false, error: '脚本缺少 steps' };
         botInstance._scripts[script.name] = script;
@@ -469,8 +568,9 @@ module.exports = (botInstance) => {
         if (!silent) emitLog(`脚本已保存: ${script.name}`);
         return { success: true };
     };
+    botInstance.saveScript = saveScriptFn;
 
-    botInstance.preloadScripts = (scripts) => {
+    const preloadScriptsFn = (scripts) => {
         // 批量灌入用户脚本库（供 run_script 子脚本调用）
         if (!scripts || typeof scripts !== 'object') return;
         botInstance._scripts = {};
@@ -481,6 +581,7 @@ module.exports = (botInstance) => {
         }
         refreshTriggerIndex();
     };
+    botInstance.preloadScripts = preloadScriptsFn;
 
     botInstance.startScript = (name) => {
         // 手动启动的“循环脚本”持久化标记：bot 断线重连后自动续跑（无人值守关键）
@@ -508,7 +609,7 @@ module.exports = (botInstance) => {
         }
     };
 
-    botInstance.deleteScript = (name) => {
+    const deleteScriptFn = (name) => {
         if (botInstance._runningScript?.name === name) {
             botInstance.stopScript();
         }
@@ -517,12 +618,16 @@ module.exports = (botInstance) => {
         emitLog(`脚本已删除: ${name}`);
         return { success: true };
     };
+    botInstance.deleteScript = deleteScriptFn;
 
     botInstance.listScripts = () => {
         return Object.entries(botInstance._scripts).map(([name, script]) => ({
             name,
+            enabled: script.enabled !== false,
+            description: script.description,
             trigger: script.trigger || { type: 'manual' },
             loop: !!script.loop,
+            loopDelay: script.loopDelay,
             server: script.server,
             category: script.category,
             stepCount: (script.steps || []).length,
@@ -534,25 +639,66 @@ module.exports = (botInstance) => {
 
     botInstance.getScriptVars = () => ({ ...botInstance._scriptVars });
 
-    // 运行一段临时步骤（地点「到达脚本」复用脚本引擎，含 GUI 等待/寻路/重试全套逻辑）。
+    botInstance.getScriptRuntimeSnapshot = () => ({
+        ...botInstance._scriptRuntime,
+        trace: Array.isArray(botInstance._scriptRuntime?.trace) ? botInstance._scriptRuntime.trace.slice() : [],
+        vars: { ...botInstance._scriptVars },
+    });
+
+    // 运行一段临时步骤（地点「到达脚本」/ 编辑器草稿试跑共用）。
     // 与命名脚本共用单运行槽：已有脚本在跑时拒绝，避免并发抢操作。
-    botInstance.runSteps = (steps, label) => {
+    botInstance.runSteps = (steps, label, opts = {}) => {
         if (!Array.isArray(steps) || steps.length === 0) return { success: false, error: '没有可执行的步骤' };
         if (botInstance._runningScript) {
             emitLog(`已有脚本在运行 (${botInstance._runningScript.name})，无法${label || '执行'}`);
             return { success: false, error: '已有脚本在运行，请先停止' };
         }
-        const name = label || '临时步骤';
+        const name = label || (opts.draft ? '试跑草稿' : '临时步骤');
         const ctx = { name, aborted: false, callDepth: 0, totalSteps: 0, loopIter: 0 };
         botInstance._runningScript = ctx;
-        emitStatus(name, 'running');
+        resetRuntime(name, 'running', !!opts.draft);
+        emitStatus(name, 'running', opts.draft ? 'draft' : undefined);
         emitLog(`执行: ${name}`);
         (async () => {
-            try { await executeSteps(steps, ctx); }
-            catch (err) { emitLog(`${name} 异常: ${err.message}`); }
+            try {
+                const doLoop = opts.loop === true;
+                const loopDelay = Math.max(0, Number(opts.loopDelay) || 0) * 1000;
+                let fastSpinCount = 0;
+                do {
+                    ctx.totalSteps = 0;
+                    const iterStart = Date.now();
+                    await executeSteps(steps, ctx);
+                    if (ctx.aborted) break;
+                    if (doLoop) {
+                        if (loopDelay > 0) {
+                            const end = Date.now() + loopDelay;
+                            while (Date.now() < end && !ctx.aborted) await sleep(500);
+                            fastSpinCount = 0;
+                        } else {
+                            await sleep(0);
+                            if (Date.now() - iterStart < 15) {
+                                fastSpinCount++;
+                                if (fastSpinCount >= 3) {
+                                    await sleep(Math.min(1000, 50 * 2 ** Math.min(fastSpinCount - 3, 5)));
+                                }
+                            } else {
+                                fastSpinCount = 0;
+                            }
+                        }
+                    }
+                } while (doLoop && !ctx.aborted);
+            }
+            catch (err) {
+                emitLog(`${name} 异常: ${err.message}`);
+                emitError('-', '-', err.message);
+            }
             finally {
                 if (botInstance._runningScript === ctx) botInstance._runningScript = null;
-                emitStatus(name, 'stopped');
+                if (botInstance._scriptRuntime) {
+                    botInstance._scriptRuntime.status = 'stopped';
+                    botInstance._scriptRuntime.finishedAt = Date.now();
+                }
+                emitStatus(name, 'stopped', opts.draft ? 'draft' : undefined);
             }
         })();
         return { success: true };
@@ -567,6 +713,9 @@ module.exports = (botInstance) => {
         if (botInstance._runningScript) botInstance._runningScript.aborted = true;
         if (botInstance._triggerTimer) { clearInterval(botInstance._triggerTimer); botInstance._triggerTimer = null; }
         if (botInstance._varsEmitTimer) { clearTimeout(botInstance._varsEmitTimer); botInstance._varsEmitTimer = null; }
+        if (botInstance.saveScript === saveScriptFn) botInstance.saveScript = undefined;
+        if (botInstance.preloadScripts === preloadScriptsFn) botInstance.preloadScripts = undefined;
+        if (botInstance.deleteScript === deleteScriptFn) botInstance.deleteScript = undefined;
         bot.removeListener('message', onChatForTrigger);
         bot.removeListener('respawn', onRespawnForTrigger);
         bot.removeListener('health', onHealthForTrigger);

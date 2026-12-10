@@ -711,11 +711,10 @@ function releaseControls(bot) {
     }
 }
 
-function normalizeYawDelta(targetYaw, currentYaw) {
-    let diff = targetYaw - (currentYaw || 0);
-    while (diff > Math.PI) diff -= Math.PI * 2;
-    while (diff < -Math.PI) diff += Math.PI * 2;
-    return diff;
+function normalizeYawDelta(targetYaw, currentYaw = 0) {
+    const diff = Number(targetYaw) - (Number.isFinite(currentYaw) ? currentYaw : 0);
+    if (!Number.isFinite(diff)) return 0;
+    return Math.atan2(Math.sin(diff), Math.cos(diff));
 }
 
 function hasGoalArrived(pos, parsedGoal, finalWp) {
@@ -859,10 +858,29 @@ async function walkToGoal(bot, rawGoal, opts = {}) {
     const botInstance = opts.botInstance || null;
     let cancelled = false;
     let abortTick = null;
+    const isCancelled = () => cancelled || Boolean(opts.signal?.cancelled);
+    const ownsActiveWalk = () => {
+        if (!botInstance) return true;
+        return opts.parentHandle
+            ? botInstance._activeLightWalk === opts.parentHandle
+            : botInstance._activeLightWalk === walkHandle;
+    };
     const walkHandle = {
         cancel: () => {
+            if (cancelled) return;
             cancelled = true;
             abortTick?.();
+            if (ownsActiveWalk()) {
+                releaseControls(bot);
+            }
+            if (botInstance) {
+                if (!opts.parentHandle && botInstance._activeLightWalk === walkHandle) {
+                    botInstance._activeLightWalk = null;
+                    botInstance._lightWalkActive = false;
+                } else if (opts.parentHandle && botInstance._activeLightWalk === opts.parentHandle) {
+                    botInstance._lightWalkActive = false;
+                }
+            }
         },
     };
     opts.onCancelHook?.(walkHandle.cancel);
@@ -882,7 +900,6 @@ async function walkToGoal(bot, rawGoal, opts = {}) {
     const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 20000;
     const deadline = Date.now() + timeoutMs;
     const maxSegments = Number.isFinite(opts.maxSegments) ? opts.maxSegments : 6;
-    const isCancelled = () => cancelled || Boolean(opts.signal?.cancelled);
     const stuckState = { stuckCount: 0 };
 
     try {
@@ -920,7 +937,10 @@ async function walkToGoal(bot, rawGoal, opts = {}) {
                 setTickAbort: (fn) => { abortTick = fn; },
                 clearTickAbort: () => { abortTick = null; },
             });
-            releaseControls(bot);
+            // 若已经被取消（如手动操作抢占）或失去控制权，绝不在异步恢复后清空新手动按键
+            if (!isCancelled() && ownsActiveWalk()) {
+                releaseControls(bot);
+            }
 
             if (outcome === 'reached') return { ok: true, usedFallback: false };
             if (outcome === 'cancelled') return { ok: false, reason: 'cancelled' };
@@ -938,7 +958,9 @@ async function walkToGoal(bot, rawGoal, opts = {}) {
             ? { ok: true, usedFallback: false }
             : { ok: false, reason: 'stuck' };
     } finally {
-        releaseControls(bot);
+        if (!isCancelled() && ownsActiveWalk()) {
+            releaseControls(bot);
+        }
         if (botInstance) {
             if (!opts.parentHandle && botInstance._activeLightWalk === walkHandle) {
                 botInstance._activeLightWalk = null;
@@ -982,6 +1004,7 @@ function createLightFollower(bot, botInstance, entity, range, opts = {}) {
 
     const handle = {
         isFollower: true,
+        isActive: () => !stopped,
         cancel: stop,
         stop,
     };
@@ -1045,6 +1068,7 @@ module.exports = {
     createWorldCache,
     hasLineOfSightGround,
     findGroundPath,
+    normalizeYawDelta,
     walkToGoal,
     createLightFollower,
 };

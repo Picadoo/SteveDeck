@@ -47,6 +47,12 @@ function safeEqualToken(a: string, b: string): boolean {
 export interface EngineOptions {
   port?: number;
   token?: string;
+  onShutdown?: (reason: string) => void;
+}
+
+function isLoopbackRemote(ip: string | undefined): boolean {
+  const raw = String(ip || "").trim();
+  return raw === "127.0.0.1" || raw === "::1" || raw === "::ffff:127.0.0.1";
 }
 
 export interface EngineHandle {
@@ -108,7 +114,7 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
     }
   });
 
-  app.get("/health", (_req: Request, res: Response): void => {
+  app.get("/health", (req: Request, res: Response): void => {
     const bots = botManager.buildSnapshot();
     let online = 0;
     let reconnecting = 0;
@@ -116,11 +122,36 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
       if (b.online) online++;
       else if (b.reconnecting) reconnecting++;
     }
+    const localNonce = process.env.STEVEDECK_LOCAL_NONCE || "";
+    const rawChallenge = req.headers["x-stevedeck-challenge"];
+    const challenge = Array.isArray(rawChallenge) ? rawChallenge[0] : String(rawChallenge || "").trim();
+    const instanceProof =
+      localNonce && /^[a-zA-Z0-9_-]{8,128}$/.test(challenge)
+        ? crypto.createHmac("sha256", localNonce).update(challenge).digest("hex")
+        : undefined;
     res.json({
       status: "ok",
       uptime: Math.floor(process.uptime()),
       version: ENGINE_VERSION,
+      protocolVersion: PROTOCOL_VERSION,
+      ...(instanceProof ? { instanceProof } : {}),
       bots: { total: bots.length, online, reconnecting },
+    });
+  });
+
+  app.post("/api/local-shutdown", authGuard, (req: Request, res: Response): void => {
+    if (!process.env.STEVEDECK_LOCAL_NONCE && typeof opts.onShutdown !== "function") {
+      res.status(403).json({ error: "local shutdown not enabled" });
+      return;
+    }
+    const remoteIp = req.socket?.remoteAddress || req.ip;
+    if (!isLoopbackRemote(remoteIp)) {
+      res.status(403).json({ error: "loopback only" });
+      return;
+    }
+    res.json({ ok: true });
+    setImmediate(() => {
+      opts.onShutdown?.("收到本地宿主优雅关停请求");
     });
   });
 
@@ -150,8 +181,13 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
   });
 
   app.delete("/api/bots/:id/sessions", authGuard, (req: Request, res: Response): void => {
-    if (!botManager.clearSessionHistory(String(req.params.id || ""))) {
+    const status = botManager.clearSessionHistory(String(req.params.id || ""));
+    if (status === "not_found") {
       res.status(404).json({ error: "bot not found" });
+      return;
+    }
+    if (status === "persist_failed") {
+      res.status(500).json({ error: "持久化失败，请稍后重试" });
       return;
     }
     res.json({ ok: true });

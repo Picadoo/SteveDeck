@@ -4,6 +4,7 @@ import {
   computeOfflineGapSec,
   extractFallbackSessionsFromLogs,
   filterSessionRecords,
+  formatSessionRange,
   formatSessionTime,
   sessionReasonLabel,
 } from "./sessionLogView";
@@ -16,6 +17,17 @@ describe("sessionLogView", () => {
 
     expect(formatSessionTime(sameYear, baseNow)).toBe("12-09 08:05:09");
     expect(formatSessionTime(lastYear, baseNow)).toBe("2025-12-31 23:59:00");
+  });
+
+  it("formatSessionRange 在同天省略结束日期，跨天与进行中完整展示", () => {
+    const baseNow = new Date(2026, 11, 10, 23, 0, 0).getTime();
+    const t1 = new Date(2026, 11, 10, 8, 0, 0).getTime();
+    const t2SameDay = new Date(2026, 11, 10, 12, 30, 15).getTime();
+    const t3NextDay = new Date(2026, 11, 11, 1, 5, 6).getTime();
+
+    expect(formatSessionRange(t1, t2SameDay, baseNow)).toBe("12-10 08:00:00 – 12:30:15");
+    expect(formatSessionRange(t1, t3NextDay, baseNow)).toBe("12-10 08:00:00 – 12-11 01:05:06");
+    expect(formatSessionRange(t1, null, baseNow)).toBe("12-10 08:00:00 – 至今");
   });
 
   it("sessionReasonLabel 与 computeOfflineGapSec 正确翻译原因并计算离线间隔", () => {

@@ -15,7 +15,14 @@ module.exports = (botInstance) => {
   const bot = botInstance.bot;
   let dirty = false;
   const extension = require('../adapters').getServerAdapter(botInstance.config)?.createMonitor?.(botInstance, { pushStats: () => pushStats() });
-  botInstance._monitorStats = botInstance._monitorStats || {};
+  const toSafeDict = (src) => {
+    const d = Object.create(null);
+    if (src && typeof src === "object") {
+      for (const k of Object.keys(src)) d[k] = src[k];
+    }
+    return d;
+  };
+  botInstance._monitorStats = toSafeDict(botInstance._monitorStats);
 
   const loadRules = () => {
     const r = botInstance.config.settings?.monitorRules;
@@ -56,7 +63,7 @@ module.exports = (botInstance) => {
   compile();
 
   const ensureStat = (id) => {
-    if (!botInstance._monitorStats[id]) {
+    if (!Object.hasOwn(botInstance._monitorStats, id)) {
       botInstance._monitorStats[id] = { total: 0, count: 0, last: null, max: null, firstAt: null, lastAt: null };
     }
     return botInstance._monitorStats[id];
@@ -114,8 +121,8 @@ module.exports = (botInstance) => {
             const key = keyRaw != null ? String(keyRaw).trim() : null;
             if (key) {
               matchKey = key;
-              st.byKey = st.byKey || {};
-              let b = st.byKey[key];
+              if (!st.byKey) st.byKey = Object.create(null);
+              let b = Object.hasOwn(st.byKey, key) ? st.byKey[key] : undefined;
               // E8：键数上限——捕获组是任意聊天片段，长跑可无限造新键（无界内存）。
               // 满 500 后丢弃新键（已有键照常累计；UI 只展示 top30，无感）。
               // 注意不能用 continue 跳过——会绕过循环尾部的零宽/guard 守卫（非全局正则会死循环）。
@@ -146,7 +153,7 @@ module.exports = (botInstance) => {
     const out = {};
     const now = Date.now();
     for (const rule of effectiveRules()) {
-      const st = botInstance._monitorStats[rule.id];
+      const st = Object.hasOwn(botInstance._monitorStats, rule.id) ? botInstance._monitorStats[rule.id] : undefined;
       if (!st) {
         out[rule.id] = { count: 0, total: 0, last: null, max: null, perMin: 0 };
         continue;
@@ -164,8 +171,11 @@ module.exports = (botInstance) => {
         const entries = Object.entries(st.byKey).sort(
           (a, b) => b[1].total - a[1].total || b[1].count - a[1].count,
         );
-        payload.byKey = {};
-        for (const [k, v] of entries.slice(0, 30)) payload.byKey[k] = v;
+        const byKeyOut = {};
+        for (const [k, v] of entries.slice(0, 30)) {
+          Object.defineProperty(byKeyOut, k, { value: v, enumerable: true, writable: true, configurable: true });
+        }
+        payload.byKey = byKeyOut;
       }
       out[rule.id] = payload;
     }
@@ -229,17 +239,18 @@ module.exports = (botInstance) => {
     return botInstance.getMonitor();
   };
 
-  botInstance.reloadRulePacks = () => {
+  const reloadRulePacksFn = () => {
     packRuntime.reload();
     compile();
     pushStats();
     return botInstance.getMonitor();
   };
+  botInstance.reloadRulePacks = reloadRulePacksFn;
 
   botInstance.runRulePackAction = (packId, actionId) => packRuntime.runQuickAction(packId, actionId);
 
   botInstance.resetMonitorStats = () => {
-    botInstance._monitorStats = {};
+    botInstance._monitorStats = Object.create(null);
     extension?.reset?.();
     packRuntime.reset?.();
     saveStats();
@@ -257,7 +268,7 @@ module.exports = (botInstance) => {
     } catch (e) {
       return { ok: false, error: `正则无效: ${e.message}` };
     }
-    const text = stripColor(sample || "");
+    const text = stripColor(String(sample || "").slice(0, 1000));
     let m;
     try {
       m = re.exec(text);
@@ -274,6 +285,7 @@ module.exports = (botInstance) => {
     saveStats();
     extension?.close?.();
     packRuntime.close?.();
+    if (botInstance.reloadRulePacks === reloadRulePacksFn) botInstance.reloadRulePacks = undefined;
     bot.removeListener("message", onMessage);
     if (pushDebounce) { clearTimeout(pushDebounce); pushDebounce = null; }
     if (periodicTimer) { clearInterval(periodicTimer); periodicTimer = null; }

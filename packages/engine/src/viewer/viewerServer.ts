@@ -7,6 +7,13 @@ import { botManager } from "../botManager";
 import { getVersionVisualMap, type VersionVisualMap } from "./blockVisuals";
 import { packChunkColumn, resolveBlockUpdateVisualId } from "./chunkPacker";
 import { createEntitySyncState, round2, round3, syncViewerEntities, type EntitySyncState } from "./entitySync";
+import {
+  hasPngHeader,
+  isAllowedSkinUrl,
+  lookupSafeSkinAddress,
+  signSkinToken,
+  verifySkinToken,
+} from "./skinSafety";
 
 /**
  * 极简自研 3D 视角服务端（单端口、零 prismarine-viewer、二进制压缩流）：
@@ -47,7 +54,7 @@ function spiralOffsets(radius: number): Array<[number, number]> {
 function getSkinUrl(bot: any, username: string | undefined): string | null {
   if (!username || !bot?.players) return null;
   const url = bot.players[username]?.skinData?.url;
-  return typeof url === "string" && /^https?:\/\//.test(url) ? url : null;
+  return typeof url === "string" && isAllowedSkinUrl(url) ? url : null;
 }
 
 interface ViewerSession {
@@ -70,28 +77,57 @@ interface ViewerSession {
   entitySync: EntitySyncState;
   paused: boolean;
   pausedDirtyChunks: Set<string>;
+  needsFullResync: boolean;
   frameTick: number;
   cleanup: () => void;
 }
 
-// 每个 bot 当前活跃的视角会话数（驱动 _viewerActive，通知 packetFilter 放行实体/光照包）
-const activeCountByBot = new Map<string, number>();
+// 每个 bot 当前活跃的 3D 视角会话集合（用于驱动 _viewerActive 及按全部看客最大视距同步服务端视距，P2-35）
+const activeSessionsByBot = new Map<string, Set<ViewerSession>>();
 
-function incActive(botId: string, inst: { _viewerActive?: boolean; _viewerDistance?: number; restoreChunkRetention?: (r?: number) => void }): void {
-  const next = (activeCountByBot.get(botId) || 0) + 1;
-  activeCountByBot.set(botId, next);
-  inst._viewerActive = true;
-  inst.restoreChunkRetention?.(inst._viewerDistance);
+function syncBotViewerState(
+  botId: string,
+  inst: {
+    _viewerActive?: boolean;
+    _viewerDistance?: number;
+    restoreChunkRetention?: (r?: number) => void;
+    syncClientViewDistance?: () => void;
+  },
+): void {
+  const set = activeSessionsByBot.get(botId);
+  const active = !!(set && set.size > 0);
+  inst._viewerActive = active;
+  let maxDist = 0;
+  if (set) {
+    for (const s of set) {
+      if (s.viewDistance > maxDist) maxDist = s.viewDistance;
+    }
+  }
+  inst._viewerDistance = active ? maxDist : 0;
+  if (active) {
+    inst.restoreChunkRetention?.(maxDist);
+  } else {
+    inst.syncClientViewDistance?.();
+  }
 }
 
-function decActive(botId: string, inst: { _viewerActive?: boolean }): void {
-  const next = Math.max(0, (activeCountByBot.get(botId) || 1) - 1);
-  if (next === 0) {
-    activeCountByBot.delete(botId);
-    inst._viewerActive = false;
-  } else {
-    activeCountByBot.set(botId, next);
+function addViewerSession(s: ViewerSession): void {
+  let set = activeSessionsByBot.get(s.botId);
+  if (!set) {
+    set = new Set();
+    activeSessionsByBot.set(s.botId, set);
   }
+  set.add(s);
+  syncBotViewerState(s.botId, s.inst);
+}
+
+function removeViewerSession(s: ViewerSession): void {
+  const set = activeSessionsByBot.get(s.botId);
+  if (set) {
+    set.delete(s);
+    if (set.size === 0) activeSessionsByBot.delete(s.botId);
+  }
+  syncBotViewerState(s.botId, s.inst);
 }
 
 export interface ViewerAuthDeps {
@@ -121,12 +157,23 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
     return skinUrlMemo.get(key) || null;
   };
 
-  app.get("/api/viewer/skin/:botId/:username", (req: Request, res: Response): void => {
+  app.get("/api/viewer/skin/:botId/:username", async (req: Request, res: Response): Promise<void> => {
     const botId = String(req.params.botId || "");
     const username = String(req.params.username || "");
+    const authHeader = String(req.headers.authorization || "");
+    const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+    const sig = String(req.query.sig || "");
+    const authedByBearer = bearer ? authDeps.safeEqualToken(bearer, authDeps.token) : false;
+    const authedBySig = sig ? verifySkinToken(botId, sig, authDeps.token, authDeps.safeEqualToken) : false;
+    if (!authedByBearer && !authedBySig) {
+      res.status(401).json({ error: "unauthorized" });
+      return;
+    }
+
     const inst = botManager.getInstance(botId);
     const url = resolveSkinUrl(botId, inst?.bot, username);
-    if (!url) {
+    const parsedUrl = url ? isAllowedSkinUrl(url) : null;
+    if (!url || !parsedUrl) {
       res.status(404).end();
       return;
     }
@@ -134,44 +181,108 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
     const hit = skinCache.get(cacheKey);
     if (hit && Date.now() - hit.at < 10 * 60 * 1000) {
       res.set("Content-Type", "image/png");
-      res.set("Cache-Control", "public, max-age=600");
+      res.set("Cache-Control", "private, max-age=600");
       res.end(hit.buf);
       return;
     }
-    const lib = url.startsWith("https") ? https : http;
-    const up = lib.get(url, { timeout: 8000 }, (r) => {
-      if (r.statusCode !== 200) {
-        r.resume();
-        if (!res.headersSent) res.status(502).end();
-        return;
-      }
-      const chunks: Buffer[] = [];
-      let total = 0;
-      r.on("data", (c: Buffer) => {
-        total += c.length;
-        if (total <= 512 * 1024) chunks.push(c);
-      });
-      r.on("end", () => {
-        if (total > 512 * 1024) {
-          if (!res.headersSent) res.status(502).end();
+
+    // DNS 解析与私网地址检查，防止 DNS 重绑定或游戏服投毒内网 HTTP SSRF
+    const resolved = await lookupSafeSkinAddress(parsedUrl.hostname);
+    if (!resolved || res.destroyed || res.writableEnded) {
+      if (!res.headersSent && !res.writableEnded) res.status(403).end();
+      return;
+    }
+
+    const lib = parsedUrl.protocol === "https:" ? https : http;
+    let settled = false;
+    const up = lib.get(
+      parsedUrl.href,
+      {
+        timeout: 8000,
+        lookup: (_host, _opts, cb) => cb(null, resolved.address, resolved.family),
+      } as https.RequestOptions,
+      (r) => {
+        if (r.statusCode !== 200) {
+          r.resume();
+          if (!settled && !res.headersSent && !res.writableEnded) res.status(502).end();
+          settled = true;
           return;
         }
-        const buf = Buffer.concat(chunks);
-        if (skinCache.size > 256) skinCache.clear();
-        skinCache.set(cacheKey, { buf, at: Date.now() });
-        if (!res.headersSent) {
-          res.set("Content-Type", "image/png");
-          res.set("Cache-Control", "public, max-age=600");
-          res.end(buf);
+        const upstreamCt = String(r.headers["content-type"] || "").toLowerCase().split(";")[0].trim();
+        if (upstreamCt && upstreamCt !== "image/png" && upstreamCt !== "application/octet-stream") {
+          r.destroy();
+          up.destroy();
+          if (!settled && !res.headersSent && !res.writableEnded) res.status(502).end();
+          settled = true;
+          return;
         }
-      });
-    });
+        const chunks: Buffer[] = [];
+        let total = 0;
+        let magicChecked = false;
+        r.on("data", (c: Buffer) => {
+          total += c.length;
+          if (total > 512 * 1024) {
+            r.destroy();
+            up.destroy();
+            if (!settled && !res.headersSent && !res.writableEnded) res.status(502).end();
+            settled = true;
+            return;
+          }
+          chunks.push(c);
+          if (!magicChecked && total >= 8) {
+            magicChecked = true;
+            const head = Buffer.concat(chunks, Math.min(total, 8));
+            if (!hasPngHeader(head)) {
+              r.destroy();
+              up.destroy();
+              if (!settled && !res.headersSent && !res.writableEnded) res.status(502).end();
+              settled = true;
+            }
+          }
+        });
+        r.on("error", () => {
+          up.destroy();
+          if (!settled && !res.headersSent && !res.writableEnded) res.status(502).end();
+          settled = true;
+        });
+        r.on("aborted", () => {
+          if (!settled && !res.headersSent && !res.writableEnded) res.status(502).end();
+          settled = true;
+        });
+        r.on("end", () => {
+          if (settled) return;
+          settled = true;
+          if (total > 512 * 1024) {
+            if (!res.headersSent && !res.writableEnded) res.status(502).end();
+            return;
+          }
+          const buf = Buffer.concat(chunks);
+          if (!hasPngHeader(buf)) {
+            if (!res.headersSent && !res.writableEnded) res.status(502).end();
+            return;
+          }
+          if (skinCache.size > 256) skinCache.clear();
+          skinCache.set(cacheKey, { buf, at: Date.now() });
+          if (!res.headersSent && !res.writableEnded) {
+            res.set("Content-Type", "image/png");
+            res.set("Cache-Control", "private, max-age=600");
+            res.end(buf);
+          }
+        });
+      },
+    );
+    const onClientClose = () => {
+      if (!settled && !up.destroyed) up.destroy();
+    };
+    res.once("close", onClientClose);
     up.on("timeout", () => {
       up.destroy();
-      if (!res.headersSent) res.status(504).end();
+      if (!settled && !res.headersSent && !res.writableEnded) res.status(504).end();
+      settled = true;
     });
     up.on("error", () => {
-      if (!res.headersSent) res.status(502).end();
+      if (!settled && !res.headersSent && !res.writableEnded) res.status(502).end();
+      settled = true;
     });
   });
 
@@ -389,6 +500,15 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
           }
         };
 
+        const markPausedChunkDirty = (s: ViewerSession, cxCoord: number, czCoord: number) => {
+          if (s.needsFullResync) return;
+          s.pausedDirtyChunks.add(`${cxCoord},${czCoord}`);
+          if (s.pausedDirtyChunks.size > 128) {
+            s.needsFullResync = true;
+            s.pausedDirtyChunks.clear();
+          }
+        };
+
         const onBlockUpdate = (oldBlock: any, newBlock: any) => {
           if (!session || session.bot !== bot) return;
           const bp = newBlock?.position || oldBlock?.position;
@@ -401,7 +521,7 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
           // 跳过视觉效果完全相同的纯状态跳变（水流等级/红石信号/作物生长）
           if (oldBlock && resolveBlockUpdateVisualId(oldBlock, visualMap) === vid) return;
           if (session.paused) {
-            if (session.pausedDirtyChunks.size < 64) session.pausedDirtyChunks.add(chunkKey);
+            markPausedChunkDirty(session, bcx, bcz);
             return;
           }
           const bx = bp.x | 0;
@@ -442,6 +562,7 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
           entitySync: createEntitySyncState(),
           paused: false,
           pausedDirtyChunks: new Set(),
+          needsFullResync: false,
           frameTick: 0,
           cleanup: () => {
             if (s.queueTimer) clearTimeout(s.queueTimer);
@@ -454,25 +575,25 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
             } catch {
               /* ignore */
             }
-            decActive(botId, inst);
+            removeViewerSession(s);
           },
         };
 
         session = s;
-        inst._viewerDistance = viewDistance;
-        incActive(botId, inst);
-        inst.restoreChunkRetention?.(viewDistance);
+        addViewerSession(s);
 
         bot.on("chunkColumnLoad", onChunkLoad);
         bot.on("blockUpdate", onBlockUpdate);
         bot.once("end", onEnd);
 
         const uname = String(bot.username || "");
+        const skinSig = signSkinToken(botId, authDeps.token);
         socket.emit("viewer:init", {
           botId,
           version,
           minY,
           worldHeight,
+          skinSig,
           palette: Buffer.from(visualMap.paletteBytes),
           self: {
             username: uname,
@@ -500,8 +621,7 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
       if (next === session.viewDistance) return;
       session.viewDistance = next;
       if (session.inst) {
-        session.inst._viewerDistance = next;
-        session.inst.restoreChunkRetention?.(next);
+        syncBotViewerState(session.botId, session.inst);
       }
       syncVisibleChunks(session);
     });
@@ -517,18 +637,55 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
         clearTimeout(session.blockFlushTimer);
         session.blockFlushTimer = null;
       }
+      // 尚未发送的方块增量转记入脏区块，防止恢复后界面保留过期方块
+      for (const [bx, _by, bz] of session.pendingBlocks.values()) {
+        const ck = `${bx >> 4},${bz >> 4}`;
+        if (session.sentChunks.has(ck) && !session.needsFullResync) {
+          session.pausedDirtyChunks.add(ck);
+          if (session.pausedDirtyChunks.size > 128) {
+            session.needsFullResync = true;
+            session.pausedDirtyChunks.clear();
+          }
+        }
+      }
       session.pendingBlocks.clear();
     });
 
     socket.on("viewer:resume", () => {
       if (!session?.paused) return;
       session.paused = false;
-      for (const ck of session.pausedDirtyChunks) {
-        session.sentChunks.delete(ck);
+      if (session.needsFullResync) {
+        session.needsFullResync = false;
+        session.sentChunks.clear();
+        session.chunkQueue.length = 0;
+        session.queuedSet.clear();
+        session.pausedDirtyChunks.clear();
+      } else {
+        for (const ck of session.pausedDirtyChunks) {
+          session.sentChunks.delete(ck);
+        }
+        session.pausedDirtyChunks.clear();
       }
-      session.pausedDirtyChunks.clear();
+      // 剔除暂停期间因移动已超出新视距的陈旧待发坐标
+      const pos = session.bot?.entity?.position;
+      const curCx = pos ? Math.floor(pos.x / 16) : session.centerCx;
+      const curCz = pos ? Math.floor(pos.z / 16) : session.centerCz;
+      if (session.chunkQueue.length > 0) {
+        const kept: Array<[number, number]> = [];
+        session.queuedSet.clear();
+        for (const [qcx, qcz] of session.chunkQueue) {
+          if (Math.abs(qcx - curCx) <= session.viewDistance && Math.abs(qcz - curCz) <= session.viewDistance) {
+            kept.push([qcx, qcz]);
+            session.queuedSet.add(`${qcx},${qcz}`);
+          }
+        }
+        session.chunkQueue = kept;
+      }
       pushFrame(session);
       syncVisibleChunks(session);
+      if (session.chunkQueue.length > 0 && !session.queueTimer) {
+        pumpChunks(session);
+      }
     });
 
     socket.on("viewer:leave", () => {

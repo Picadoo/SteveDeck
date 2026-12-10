@@ -52,15 +52,15 @@ function Key({
   );
 }
 
-export default function SimKeys({ bot }: { bot: BotSummary }) {
+export default function SimKeys({ bot, paused = false }: { bot: BotSummary; paused?: boolean }) {
   const disabled = !bot.online;
   const hasMenuKey = bot.serverAdapter?.menu === true;
   const [sneak, setSneak] = useState(false);
   const [sprint, setSprint] = useState(false);
   const [slot, setSlot] = useState(0);
 
-  // 桌面物理键盘直控（在线即生效；输入框打字自动让路）。放大视角弹窗时本组件仍挂载，同样可用。
-  useKeyboardControl(bot.id, !disabled);
+  // 桌面物理键盘直控（仅在当前页可见且未与 3D 操控/放大弹窗竞争时启用；输入框打字自动让路）
+  useKeyboardControl(bot.id, !disabled && !paused);
 
   // 潜行/疾跑是「屏幕开关」型持续状态：切 bot / 卸载时必须释放，否则旧 bot 永久潜行
   // 且无 UI 可见（本地 toggle 状态已随组件消失）。cleanup 用闭包捕获的当时 botId 发送。

@@ -35,8 +35,10 @@ import type { BotInstance, BotInstanceCtor } from "./types/botInstance";
 const BotInstanceClass = require("./BotInstance") as BotInstanceCtor;
 const logger = require("./utils/logger");
 const { getServerAdapter } = require("./adapters");
+const { validateAuthCommandTemplate } = require("./utils/chatSafety");
 const {
   getAllRulePacks,
+  getRulePackRev,
   reloadRulePacks: reloadRulePackStore,
   resolveRulePacksForBot,
   saveRulePack: saveRulePackStore,
@@ -59,7 +61,9 @@ const warnedPassthrough = new Set<string>();
 
 // API-6：bot 配置输入校验——端口范围、字段类型/长度，挡类型混淆与无界字段入盘/广播。
 const MAX_STR = 120;
-function validateBotInput(input: Partial<BotConfigInput> | undefined): string | null {
+function validateBotInput(
+  input: (Partial<BotConfigInput> & { loginPassword?: string | null; clearLoginPassword?: boolean }) | undefined,
+): string | null {
   if (!input) return null;
   if (input.port !== undefined && input.port !== null) {
     const p = Number(input.port);
@@ -79,7 +83,51 @@ function validateBotInput(input: Partial<BotConfigInput> | undefined): string | 
     if (typeof v !== "string") return `${String(k)} 类型无效`;
     if (v.length > max) return `${String(k)} 过长(>${max})`;
   }
+  if (typeof input.loginCommand === "string" && input.loginCommand.trim()) {
+    const check = validateAuthCommandTemplate(input.loginCommand);
+    if (!check.ok) return check.error || "登录指令格式无效";
+  }
+  const regCmd = (input.settings as any)?.registerCommand;
+  if (typeof regCmd === "string" && regCmd.trim()) {
+    const check = validateAuthCommandTemplate(regCmd);
+    if (!check.ok) return check.error || "注册指令格式无效";
+  }
   return null;
+}
+
+/** 逐项清洗地点配置（挡 null / 非有限坐标 / 畸形步骤破坏所有快照与初始化）。 */
+export function sanitizeSavedLocations(v: unknown): any[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: any[] = [];
+  for (const item of v) {
+    if (out.length >= 200) break;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const loc = item as Record<string, unknown>;
+    const x = Number(loc.x);
+    const y = Number(loc.y);
+    const z = Number(loc.z);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    const id = typeof loc.id === "string" ? loc.id.trim().slice(0, 80) : "";
+    const name = typeof loc.name === "string" ? loc.name.trim().slice(0, 80) : "";
+    if (!id || !name) continue;
+    const cleaned: Record<string, unknown> = { id, name, x, y, z };
+    if (typeof loc.dimension === "string" && loc.dimension.trim()) {
+      cleaned.dimension = loc.dimension.trim().slice(0, 40);
+    }
+    if (typeof loc.command === "string" && loc.command.trim()) {
+      cleaned.command = loc.command.trim().slice(0, 256);
+    }
+    if (Array.isArray(loc.steps)) {
+      cleaned.steps = loc.steps
+        .filter((s) => s && typeof s === "object" && !Array.isArray(s) && typeof (s as any).do === "string")
+        .slice(0, 200);
+    }
+    if (typeof loc.createdAt === "number" && Number.isFinite(loc.createdAt)) {
+      cleaned.createdAt = loc.createdAt;
+    }
+    out.push(cleaned);
+  }
+  return out;
 }
 
 // API-7：settings 白名单。客户端传入的 settings 不再「整对象浅 spread 原样并入并落盘」，
@@ -106,7 +154,11 @@ const SETTINGS_SANITIZERS: Record<string, (v: unknown) => unknown | undefined> =
   lite: (v) => (typeof v === "boolean" ? v : undefined),
   antiAfk: (v) => (typeof v === "boolean" ? v : undefined),
   rejoinCommand: (v) => (typeof v === "string" && v.length <= 256 ? v : undefined),
-  registerCommand: (v) => (typeof v === "string" && v.length <= 256 ? v : undefined),
+  registerCommand: (v) => {
+    if (typeof v !== "string" || v.length > 256) return undefined;
+    const c = validateAuthCommandTemplate(v);
+    return c.ok ? c.template : undefined;
+  },
   registered: (v) => (typeof v === "boolean" ? v : undefined),
   // —— 模块开关 / 配置 ——（对象/数组按引用并入，元素形状由各模块自身防御）
   combat: (v) => (typeof v === "boolean" ? v : undefined),
@@ -125,7 +177,7 @@ const SETTINGS_SANITIZERS: Record<string, (v: unknown) => unknown | undefined> =
   playerWatch: (v) => (v && typeof v === "object" ? v : undefined),
   // —— 定时 / 脚本 / 地点 / 监听 ——
   schedules: (v) => (Array.isArray(v) ? v : undefined),
-  savedLocations: (v) => (Array.isArray(v) ? v : undefined),
+  savedLocations: sanitizeSavedLocations,
   activeScript: (v) => (typeof v === "string" || v === null ? v : undefined),
   monitorRules: (v) => (Array.isArray(v) ? v : undefined),
   rulePackIds: (v) =>
@@ -178,6 +230,7 @@ class BotManager {
   private dailyOnline = new DailyOnlineTracker();
   private dailyOnlineTimer: ReturnType<typeof setInterval> | null = null;
   private lastDailySaveAt = 0;
+  private lastSessionHeartbeatSaveAt = 0;
   private sessionLog = new SessionLogTracker();
   private sessionSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private shuttingDownReason: string | null = null;
@@ -259,7 +312,6 @@ class BotManager {
       this.botLogsSaveDueAt = 0;
     }
     if (!this.botLogsDirty) return;
-    this.botLogsDirty = false;
     const bots: Record<string, LogLine[]> = {};
     for (const [id, arr] of this.logHistory.entries()) {
       if (arr.length === 0) continue;
@@ -274,7 +326,11 @@ class BotManager {
         return out;
       });
     }
-    saveBotLogs({ nextEid: this.nextLogEid, bots });
+    if (saveBotLogs({ nextEid: this.nextLogEid, bots })) {
+      this.botLogsDirty = false;
+    } else {
+      this.scheduleBotLogsSave(15_000);
+    }
   }
 
   getLogHistorySnapshot(): Record<string, LogLine[]> {
@@ -289,7 +345,13 @@ class BotManager {
 
   init(io: IOServer): void {
     this.io = io;
-    this.configs = loadBots();
+    this.configs = loadBots().map((c) => {
+      if (c?.settings?.savedLocations !== undefined) {
+        const cleaned = sanitizeSavedLocations(c.settings.savedLocations);
+        c.settings = { ...c.settings, savedLocations: cleaned ?? [] };
+      }
+      return c;
+    });
     this.configById = new Map(this.configs.map((c) => [c.id, c]));
     if (this.botLogsSaveTimer) {
       clearTimeout(this.botLogsSaveTimer);
@@ -368,7 +430,7 @@ class BotManager {
     this.shuttingDownReason = reason;
   }
 
-  flushSessionLogs(): void {
+  flushSessionLogs(): boolean {
     if (this.sessionSaveTimer !== null) {
       clearTimeout(this.sessionSaveTimer);
       this.sessionSaveTimer = null;
@@ -376,9 +438,15 @@ class BotManager {
     if (this.shuttingDownReason) {
       this.sessionLog.closeAllOpen(Date.now(), "restart", this.shuttingDownReason);
     }
-    if (!this.sessionLog.isDirty()) return;
-    saveSessionLogs(this.sessionLog.snapshotForDisk());
-    this.sessionLog.markSaved();
+    if (!this.sessionLog.isDirty()) return true;
+    const written = saveSessionLogs(this.sessionLog.snapshotForDisk());
+    if (written) {
+      this.sessionLog.markSaved();
+      this.lastSessionHeartbeatSaveAt = Date.now();
+      return true;
+    }
+    this.scheduleSessionLogSave(15_000);
+    return false;
   }
 
   private handleSessionEvent(
@@ -422,12 +490,12 @@ class BotManager {
     };
   }
 
-  clearSessionHistory(id: string): boolean {
-    if (!this.configById.has(id)) return false;
+  clearSessionHistory(id: string): "ok" | "not_found" | "persist_failed" {
+    if (!this.configById.has(id)) return "not_found";
     if (this.sessionLog.clearHistory(id)) {
-      this.flushSessionLogs();
+      if (!this.flushSessionLogs()) return "persist_failed";
     }
-    return true;
+    return "ok";
   }
 
   private getOnlineIds(): string[] {
@@ -439,14 +507,22 @@ class BotManager {
   }
 
   private tickDailyOnline(forceSave: boolean): void {
-    const { changed, dirty } = this.dailyOnline.advanceAll(this.getOnlineIds());
-    if (dirty && (forceSave || changed || Date.now() - this.lastDailySaveAt >= 60_000)) {
+    const now = Date.now();
+    const onlineIds = this.getOnlineIds();
+    const { changed, dirty } = this.dailyOnline.advanceAll(onlineIds);
+    if (dirty && (forceSave || changed || now - this.lastDailySaveAt >= 60_000)) {
       try {
         saveDailyOnline(this.dailyOnline.snapshotForDisk());
         this.dailyOnline.markSaved();
-        this.lastDailySaveAt = Date.now();
+        this.lastDailySaveAt = now;
       } catch {
         /* ignore */
+      }
+    }
+    // 定期刷新未闭合会话的 lastSeenAt 心跳并落盘，避免异常强制退出现象下会话仅记几秒
+    if (onlineIds.length > 0 && this.sessionLog.touchOnline(onlineIds, now)) {
+      if (forceSave || now - this.lastSessionHeartbeatSaveAt >= 60_000) {
+        this.scheduleSessionLogSave(1000);
       }
     }
   }
@@ -597,13 +673,18 @@ class BotManager {
     // biome-ignore lint/complexity/useOptionalChain: 换成 bot?.entity 会断掉 TS 的别名收窄链（inst 变 possibly undefined）
     const online = !!(inst && bot && bot.entity);
     this.dailyOnline.syncOne(cfg.id, online);
-    const activeRulePacks = resolveRulePacksForBot(cfg).map((p: any) => ({ id: p.id, name: p.name }));
+    const activeRulePacks = resolveRulePacksForBot(cfg).map((p: any) => ({
+      id: p.id,
+      name: p.name,
+      rev: getRulePackRev(p.id),
+    }));
     return {
       id: cfg.id,
       username: cfg.username,
       host: cfg.host,
       serverAdapter: getServerAdapter(cfg)?.summary?.(cfg),
       ...(activeRulePacks.length ? { activeRulePacks } : {}),
+      connEpoch: inst?._connEpoch || 0,
       // 在线时报真实协商版本（auto 模式下 cfg.version 只是 "auto"，贴图地址等要用真版本）
       version: (online && bot.version) || (cfg.version !== "auto" ? cfg.version : undefined),
       note: cfg.note ?? null,
@@ -648,8 +729,9 @@ class BotManager {
       fatalReason: (inst?._fatalReason) || null,
       // 瘦身：summary 只带地点元信息（列表展示用），完整 steps 在编辑/录制时经 ack 单独获取——
       // 移动中每 2s 一次的 BOT_STATUS 若携带录制好的到达脚本（可达数 KB/地点）纯属重复广播。
-      savedLocations: (((inst?.savedLocations) || cfg.settings?.savedLocations || []) as any[]).map(
-        (l: any) => ({
+      savedLocations: ((inst?.savedLocations || cfg.settings?.savedLocations || []) as any[])
+        .filter((l: any) => l && typeof l === "object" && Number.isFinite(Number(l.x)) && Number.isFinite(Number(l.y)) && Number.isFinite(Number(l.z)))
+        .map((l: any) => ({
           id: l.id,
           name: l.name,
           x: l.x,
@@ -658,8 +740,7 @@ class BotManager {
           dimension: l.dimension,
           command: l.command,
           stepCount: Array.isArray(l.steps) ? l.steps.length : 0,
-        }),
-      ),
+        })),
     };
   }
 
@@ -733,15 +814,16 @@ class BotManager {
         // 按白名单字段重建（与 addBot 同口径，API-7）：原样 spread 会把 bundle 里的任意顶层键
         // 和未消毒的 settings 整对象灌进引擎状态和 bots.json——导入是唯一旁路，损坏/恶意的
         // 备份文件可借此夹带任意键。settings 同样过 sanitizeSettingsPatch。
+        const auth = b.auth === "microsoft" ? "microsoft" : "offline";
         const cfg: BotConfig = {
           id: randomUUID(), // 新 id，避免与现有冲突
           username,
           host,
           port,
           version: typeof b.version === "string" && b.version.trim() ? b.version.trim() : "auto",
-          auth: b.auth === "microsoft" ? "microsoft" : "offline",
-          loginPassword: typeof b.loginPassword === "string" ? b.loginPassword : undefined,
-          loginCommand: typeof b.loginCommand === "string" && b.loginCommand.trim() ? b.loginCommand.trim() : undefined,
+          auth,
+          loginPassword: auth === "offline" && typeof b.loginPassword === "string" && b.loginPassword ? b.loginPassword : undefined,
+          loginCommand: auth === "offline" && typeof b.loginCommand === "string" && b.loginCommand.trim() ? b.loginCommand.trim() : undefined,
           note: typeof b.note === "string" ? b.note : undefined,
           settings: { combat: false, fishing: false, reconnectDelay: 5, schedules: [], ...sanitizeSettingsPatch(b.settings) },
         };
@@ -830,9 +912,10 @@ class BotManager {
   saveCustomScripts(scripts: Record<string, any>): void {
     saveCustomScriptsFile(scripts);
   }
-  /** 遍历所有在线实例（用于同步脚本库等）。 */
+  /** 遍历所有活跃在线实例（跳过已停止/销毁的旧壳，防止热更新重新拉起规则定时器）。 */
   eachInstance(fn: (inst: BotInstance) => void): void {
     for (const inst of this.bots.values()) {
+      if (!inst?.bot || inst.isExplicitlyQuitting || inst.destroyed) continue;
       try {
         fn(inst);
       } catch {
@@ -863,6 +946,7 @@ class BotManager {
       throw new Error(`机器人 ${username}@${addr} 已存在`);
     }
 
+    const auth = input.auth ?? "offline";
     const cfg: BotConfig = {
       id: randomUUID(),
       username,
@@ -870,9 +954,9 @@ class BotManager {
       port: resolvedPort,
       // 版本不填 = "auto"：连接前 ping 服务器自动识别（mineflayer 原生支持），不再瞎猜默认版本
       version: input.version?.trim() || "auto",
-      auth: input.auth ?? "offline",
-      loginPassword: input.loginPassword,
-      loginCommand: input.loginCommand?.trim() || undefined,
+      auth,
+      loginPassword: auth === "offline" && input.loginPassword ? input.loginPassword : undefined,
+      loginCommand: auth === "offline" ? input.loginCommand?.trim() || undefined : undefined,
       note: input.note,
       // 合并默认值：即便前端只传了重连相关键，也保留 combat/fishing/schedules 等默认，不被整体替换。
       // API-7：客户端 settings 同样走白名单挑键 + 类型校验，避免新增机器人时把任意键灌进引擎状态/持久化。
@@ -914,12 +998,19 @@ class BotManager {
     return true;
   }
 
-  updateBot(id: string, patch: Partial<BotConfigInput>): boolean {
+  updateBot(
+    id: string,
+    patch: Partial<BotConfigInput> & { loginPassword?: string | null; clearLoginPassword?: boolean },
+  ): boolean {
     const cfg = this.configs.find((c) => c.id === id);
     if (!cfg) return false;
     const verr = validateBotInput(patch); // API-6（BOT_UPDATE handler 已 try/catch 接住）
     if (verr) throw new Error(verr);
     let reconnect = false;
+    const prevUsername = cfg.username;
+    const prevHost = cfg.host;
+    const prevPort = cfg.port || 25565;
+    const prevAuth = cfg.auth;
     const chg = <K extends keyof BotConfig>(k: K, v: BotConfig[K]) => {
       if (v !== undefined && v !== cfg[k]) {
         cfg[k] = v;
@@ -955,14 +1046,43 @@ class BotManager {
     chg("port", pPort as any);
     // 版本清空 = 回到自动识别
     chg("version", (typeof patch.version === "string" ? patch.version.trim() || "auto" : patch.version) as any);
-    // 密码保留契约：仅当传入「非空字符串」才更新；空串/undefined＝不修改，保留已存旧密码
-    // （前端编辑态不再回填明文，留空表示「保持不变」，绝不能用空覆盖掉真实密码）。
-    if (typeof patch.loginPassword === "string" && patch.loginPassword.length > 0) {
-      chg("loginPassword", patch.loginPassword as any);
-    }
-    // 登录方式/登录指令（非敏感，可回传可清空）：undefined＝不动；指令空串＝清掉回默认 /login
     chg("auth", patch.auth as any);
-    if (typeof patch.loginCommand === "string") {
+
+    const identityChanged =
+      cfg.username !== prevUsername ||
+      cfg.host !== prevHost ||
+      (cfg.port || 25565) !== prevPort ||
+      cfg.auth !== prevAuth;
+    const hasNewPassword = typeof patch.loginPassword === "string" && patch.loginPassword.length > 0;
+    const wantsClear =
+      patch.clearLoginPassword === true || patch.loginPassword === null || cfg.auth === "microsoft";
+
+    if (wantsClear) {
+      if (cfg.loginPassword !== undefined) reconnect = true;
+      cfg.loginPassword = undefined;
+      if (cfg.settings?.registered) {
+        cfg.settings = { ...cfg.settings, registered: false };
+      }
+    } else if (hasNewPassword) {
+      chg("loginPassword", patch.loginPassword as any);
+      if (identityChanged && cfg.settings?.registered) {
+        cfg.settings = { ...cfg.settings, registered: false };
+      }
+    } else if (identityChanged) {
+      // 换服、换号或切认证方式未显式填新密码时，绝不继续发送旧服务器/旧身份凭据
+      if (cfg.loginPassword !== undefined) reconnect = true;
+      cfg.loginPassword = undefined;
+      if (cfg.settings?.registered) {
+        cfg.settings = { ...cfg.settings, registered: false };
+      }
+    }
+
+    if (cfg.auth === "microsoft") {
+      if (cfg.loginCommand !== undefined) {
+        cfg.loginCommand = undefined;
+        reconnect = true;
+      }
+    } else if (typeof patch.loginCommand === "string") {
       const v = patch.loginCommand.trim() || undefined;
       if (v !== cfg.loginCommand) {
         cfg.loginCommand = v;

@@ -53,9 +53,17 @@ export default function AddBotDialog({
   const [rawMove, setRawMove] = useState(false);
   // 编辑态：后端只告诉我们「是否已设密码」（不回明文）。据此给密码框占位提示并实现「留空＝不改」。
   const [hasSavedPassword, setHasSavedPassword] = useState(false);
+  const [clearPassword, setClearPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const isEdit = !!editId;
+  const identityChangedWhileEditing =
+    isEdit &&
+    !!initial &&
+    (form.username.trim() !== (initial.username || "") ||
+      form.host.trim() !== (initial.host || "") ||
+      (Number(form.port) || 25565) !== (initial.port ?? 25565) ||
+      auth !== (initial.auth === "microsoft" ? "microsoft" : "offline"));
   const bots = useStore((s) => (open ? s.bots : EMPTY_BOTS));
   // 已有服务器去重（按 host）：加多个号时一键复用服务器信息，省得反复输地址/端口/版本等
   const servers = useMemo(() => {
@@ -101,12 +109,14 @@ export default function AddBotDialog({
       });
       setAuth(initial.auth === "microsoft" ? "microsoft" : "offline");
       setHasSavedPassword(!!initial.hasLoginPassword);
+      setClearPassword(false);
       setAutoReconnect(s.autoReconnect !== false); // 未设/true → 开
       setRawMove(!!s.rawMove);
     } else {
       setForm({ ...EMPTY });
       setAuth("offline");
       setHasSavedPassword(false);
+      setClearPassword(false);
       setAutoReconnect(true);
       setRawMove(false);
     }
@@ -123,6 +133,11 @@ export default function AddBotDialog({
       setErr("用户名和服务器地址必填");
       return;
     }
+    const trimmedLoginCmd = form.loginCommand.trim();
+    if (auth === "offline" && trimmedLoginCmd && !trimmedLoginCmd.startsWith("/")) {
+      setErr("登录指令模板必须以 / 开头（防止把密码发送到公共聊天）");
+      return;
+    }
     setBusy(true);
     setErr(null);
     const payload = {
@@ -132,9 +147,10 @@ export default function AddBotDialog({
       version: form.version.trim() || undefined,
       auth,
       // 仅当用户输入了新密码才提交；留空＝不带该字段（配合引擎「空＝保留旧密码」契约，编辑态不会误清密码）
-      loginPassword: auth === "offline" && form.loginPassword ? form.loginPassword : undefined,
+      loginPassword: auth === "offline" && form.loginPassword && !clearPassword ? form.loginPassword : undefined,
+      clearLoginPassword: isEdit && clearPassword ? true : undefined,
       // 指令模板非敏感：编辑态空串=清掉回默认 /login（引擎契约），所以始终带上
-      loginCommand: auth === "offline" ? form.loginCommand.trim() : "",
+      loginCommand: auth === "offline" ? trimmedLoginCmd : "",
       note: form.note.trim() || undefined,
       // 只传连接相关键；引擎侧 merge，不会覆盖模块配置/定时等其它设置
       // Forge/FML 服务器由引擎自动识别，不再手传 forge 开关
@@ -253,12 +269,46 @@ export default function AddBotDialog({
           {auth === "offline" ? (
             <div className="mt-2.5 grid gap-3 border-t border-border/40 pt-2.5 sm:grid-cols-2">
               <Field label="登录密码（服务器要 /login 才填）">
-                <Input
-                  type="password"
-                  value={form.loginPassword}
-                  onChange={(e) => set("loginPassword", e.target.value)}
-                  placeholder={isEdit && hasSavedPassword ? "已保存，留空＝不修改" : "没有就留空"}
-                />
+                <div className="space-y-1.5">
+                  <Input
+                    type="password"
+                    disabled={clearPassword}
+                    value={form.loginPassword}
+                    onChange={(e) => {
+                      setClearPassword(false);
+                      set("loginPassword", e.target.value);
+                    }}
+                    placeholder={
+                      clearPassword
+                        ? "将在保存时清除已存密码"
+                        : isEdit && hasSavedPassword
+                          ? "已保存，留空＝不修改"
+                          : "没有就留空"
+                    }
+                  />
+                  {isEdit && hasSavedPassword && (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setClearPassword((v) => !v);
+                          set("loginPassword", "");
+                        }}
+                        className={cn(
+                          "rounded px-1.5 py-0.5 transition-colors",
+                          clearPassword
+                            ? "bg-danger/15 text-danger"
+                            : "bg-surface-2 text-muted hover:text-fg",
+                        )}
+                      >
+                        {clearPassword ? "已标记清除密码（点此撤销）" : "清除已存密码"}
+                      </button>
+                      {identityChangedWhileEditing && !clearPassword && !form.loginPassword && (
+                        <span className="text-amber-500">服务器/账号已变更，未填新密码将自动清除旧密码</span>
+                      )}
+                    </div>
+                  )}
+                </div>
               </Field>
               <Field label="登录指令模板（留空＝/login {password}）">
                 <Input

@@ -3,8 +3,70 @@ import { mcPlain } from "@/lib/format";
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+function hasUnsafeRegex(pattern: string): boolean {
+  if (pattern.length > 220) return true;
+  // 禁止反向引用 \1..\9
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === "[") {
+      i++;
+      while (i < pattern.length && pattern[i] !== "]") {
+        if (pattern[i] === "\\") i++;
+        i++;
+      }
+      continue;
+    }
+    if (c === "\\") {
+      const next = pattern[i + 1];
+      if (next >= "1" && next <= "9") return true;
+      i++;
+    }
+  }
+  const stack: number[] = [];
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === "\\") { i++; continue; }
+    if (c === "[") {
+      i++;
+      while (i < pattern.length && pattern[i] !== "]") {
+        if (pattern[i] === "\\") i++;
+        i++;
+      }
+      continue;
+    }
+    if (c === "(") stack.push(i);
+    else if (c === ")") {
+      const start = stack.pop();
+      if (start == null) continue;
+      const next = pattern[i + 1];
+      if (next === "+" || next === "*" || next === "{") {
+        let inner = pattern.slice(start + 1, i);
+        if (inner.startsWith("?:") || inner.startsWith("?=") || inner.startsWith("?!")) inner = inner.slice(2);
+        else if (inner.startsWith("?<=") || inner.startsWith("?<!")) inner = inner.slice(3);
+        let depth = 0;
+        for (let j = 0; j < inner.length; j++) {
+          const ch = inner[j];
+          if (ch === "\\") { j++; continue; }
+          if (ch === "[") {
+            j++;
+            while (j < inner.length && inner[j] !== "]") {
+              if (inner[j] === "\\") j++;
+              j++;
+            }
+            continue;
+          }
+          if (ch === "(") depth++;
+          else if (ch === ")") depth--;
+          if (ch === "+" || ch === "*" || (ch === "?" && !(j > 0 && inner[j - 1] === "(")) || ch === "{" || (ch === "|" && depth === 0)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function compilePattern(pattern: string, username: string): RegExp | null {
-  if (!pattern) return null;
+  if (!pattern || hasUnsafeRegex(pattern)) return null;
   try {
     const resolved = username ? pattern.replace(/\{username\}/g, escapeRe(username)) : pattern;
     return new RegExp(resolved);
@@ -29,7 +91,7 @@ export function applyRulePackLogView(logs: LogLine[], view: RulePackLogView, use
     const kept: string[] = [];
 
     for (const raw of rawLines) {
-      const plain = mcPlain(raw).trim();
+      const plain = mcPlain(raw).trim().slice(0, 1000);
       if (!plain) continue;
       if (isErr && view.keepErrors !== false) {
         kept.push(raw);

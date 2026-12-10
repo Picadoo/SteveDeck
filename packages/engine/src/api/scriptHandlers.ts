@@ -1,9 +1,28 @@
 import type { Socket } from "socket.io";
-import { ClientCommands } from "@mcbot/protocol";
+import { ClientCommands, validateBotScript } from "@mcbot/protocol";
 import { botManager } from "../botManager";
 import { type Ack, ok, fail } from "./ack";
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function hasExecutableSteps(steps: unknown): boolean {
+  if (!Array.isArray(steps)) return false;
+  for (const s of steps) {
+    if (!s || typeof s !== "object") continue;
+    const step = s as Record<string, unknown>;
+    if (step.disabled || typeof step.do !== "string" || step.do === "note") continue;
+    if (step.do === "if") {
+      if (hasExecutableSteps(step.then) || hasExecutableSteps(step.else)) return true;
+      continue;
+    }
+    if (step.do === "repeat" || step.do === "while") {
+      if (hasExecutableSteps(step.steps)) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
 
 /** 脚本库为全局（单主人）。运行/停止作用于指定机器人实例。 */
 export function registerScriptHandlers(socket: Socket): void {
@@ -13,8 +32,11 @@ export function registerScriptHandlers(socket: Socket): void {
     const running: string | null = inst?._runningScript?.name || null;
     const list = Object.entries(lib).map(([name, s]: [string, any]) => ({
       name,
+      enabled: s.enabled !== false,
+      description: s.description,
       trigger: s.trigger || { type: "manual" },
       loop: !!s.loop,
+      loopDelay: s.loopDelay,
       server: s.server,
       category: s.category,
       stepCount: Array.isArray(s.steps) ? s.steps.length : 0,
@@ -43,11 +65,17 @@ export function registerScriptHandlers(socket: Socket): void {
     if (!script.steps.every((s: any) => s && typeof s === "object" && typeof s.do === "string")) {
       return ack?.(fail("脚本步骤格式不正确（每步需含 do 字段）"));
     }
+    if (script.loop === true && !hasExecutableSteps(script.steps)) {
+      return ack?.(fail("无限循环脚本至少需要 1 个已启用的有效步骤"));
+    }
+    const normalized = { ...script, name };
     const lib = botManager.loadScripts();
-    lib[name] = { ...script, name };
+    lib[name] = normalized;
     botManager.saveScripts(lib);
     botManager.eachInstance((inst) => inst.preloadScripts?.(lib));
-    ack?.(ok());
+    const check = validateBotScript(normalized, { knownScripts: Object.keys(lib) });
+    const warnings = check.issues.filter((i) => i.severity !== "info");
+    ack?.(ok({ warnings }));
   });
 
   socket.on(ClientCommands.SCRIPT_DELETE, ({ name }: { name: string }, ack?: Ack) => {

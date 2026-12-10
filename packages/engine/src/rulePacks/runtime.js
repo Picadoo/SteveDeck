@@ -4,7 +4,9 @@
 // 持久化统计落盘（persist）以及快捷指令动作（quickActions）。
 const path = require("path");
 const { isChatBlocked } = require("../utils/chatSafety");
+const { validatePattern } = require("../utils/safePattern");
 const { stripColor } = require("../utils/monitorParse");
+const { FORBIDDEN_KEYS } = require("./schema");
 const { getRulePack, loadBotRulePackStats, resolveRulePacksForBot, saveBotRulePackStats } = require("./store");
 
 function loadNotifyModule() {
@@ -26,6 +28,8 @@ function escapeRegExp(s) {
 
 function compilePattern(pattern, username, flags = "") {
   if (!pattern) return null;
+  const normalized = username ? String(pattern).replace(/\{username\}/g, "player") : String(pattern);
+  if (!validatePattern(normalized).ok) return null;
   const resolved = username
     ? String(pattern).replace(/\{username\}/g, escapeRegExp(username))
     : String(pattern);
@@ -127,29 +131,52 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   const lastHitAt = new Map();
   const reactionCooldowns = new Map();
   const reactionHits = new Map();
+  const reactionFingerprints = new Map();
   let idleTimer = null;
   let persistTimer = null;
+  let closed = false;
 
-  botInstance._rulePackBucketStates = botInstance._rulePackBucketStates || {};
+  const toNullDict = (src) => {
+    const out = Object.create(null);
+    if (src && typeof src === "object" && !Array.isArray(src)) {
+      for (const k of Object.keys(src)) {
+        if (!FORBIDDEN_KEYS.has(k)) out[k] = src[k];
+      }
+    }
+    return out;
+  };
+
+  botInstance._rulePackBucketStates = toNullDict(botInstance._rulePackBucketStates);
   const bucketStates = botInstance._rulePackBucketStates;
 
   function ensureBucketState(ruleId, spec, now) {
-    if (!bucketStates[ruleId]) {
+    if (FORBIDDEN_KEYS.has(ruleId)) return null;
+    if (!Object.hasOwn(bucketStates, ruleId)) {
       bucketStates[ruleId] = {
         startedAt: now,
         escapes: 0,
-        buckets: {},
+        buckets: Object.create(null),
         recent: [],
       };
     }
     const st = bucketStates[ruleId];
+    if (!st.buckets || Object.getPrototypeOf(st.buckets) !== null) {
+      st.buckets = toNullDict(st.buckets);
+    }
     if (spec) {
       for (const b of spec.buckets) {
-        if (!st.buckets[b.key]) st.buckets[b.key] = { label: b.label, total: 0, byName: {} };
-        else st.buckets[b.key].label = b.label;
+        if (FORBIDDEN_KEYS.has(b.key)) continue;
+        if (!Object.hasOwn(st.buckets, b.key)) {
+          st.buckets[b.key] = { label: b.label, total: 0, byName: Object.create(null) };
+        } else {
+          st.buckets[b.key].label = b.label;
+          if (!st.buckets[b.key].byName || Object.getPrototypeOf(st.buckets[b.key].byName) !== null) {
+            st.buckets[b.key].byName = toNullDict(st.buckets[b.key].byName);
+          }
+        }
       }
-      if (!st.buckets[spec.defaultBucket]) {
-        st.buckets[spec.defaultBucket] = { label: spec.defaultLabel, total: 0, byName: {} };
+      if (!FORBIDDEN_KEYS.has(spec.defaultBucket) && !Object.hasOwn(st.buckets, spec.defaultBucket)) {
+        st.buckets[spec.defaultBucket] = { label: spec.defaultLabel, total: 0, byName: Object.create(null) };
       }
     }
     return st;
@@ -175,21 +202,39 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
         .map((r) => r.id),
     );
     if (saved.monitorStats && typeof saved.monitorStats === "object") {
-      botInstance._monitorStats = botInstance._monitorStats || {};
+      if (!botInstance._monitorStats || Object.getPrototypeOf(botInstance._monitorStats) !== null) {
+        botInstance._monitorStats = toNullDict(botInstance._monitorStats);
+      }
       for (const [id, st] of Object.entries(saved.monitorStats)) {
-        if (persistIds.has(id) && !botInstance._monitorStats[id]) {
-          botInstance._monitorStats[id] = st;
+        if (FORBIDDEN_KEYS.has(id) || !persistIds.has(id) || Object.hasOwn(botInstance._monitorStats, id)) continue;
+        if (st && typeof st === "object") {
+          const cleanSt = { ...st };
+          if (cleanSt.byKey && typeof cleanSt.byKey === "object") cleanSt.byKey = toNullDict(cleanSt.byKey);
+          botInstance._monitorStats[id] = cleanSt;
         }
       }
     }
     if (saved.bucketStates && typeof saved.bucketStates === "object") {
       const now = Date.now();
       for (const [id, b] of Object.entries(saved.bucketStates)) {
-        if (persistIds.has(id) && !bucketStates[id] && b && typeof b === "object") {
+        if (!FORBIDDEN_KEYS.has(id) && persistIds.has(id) && !Object.hasOwn(bucketStates, id) && b && typeof b === "object") {
+          const cleanBuckets = toNullDict(b.buckets);
+          for (const bk of Object.keys(cleanBuckets)) {
+            const entry = cleanBuckets[bk];
+            if (entry && typeof entry === "object") {
+              cleanBuckets[bk] = {
+                label: typeof entry.label === "string" ? entry.label : bk,
+                total: Number.isFinite(Number(entry.total)) ? Number(entry.total) : 0,
+                byName: toNullDict(entry.byName),
+              };
+            } else {
+              delete cleanBuckets[bk];
+            }
+          }
           bucketStates[id] = {
             startedAt: Number.isFinite(Number(b.startedAt)) ? Number(b.startedAt) : now,
             escapes: Number.isFinite(Number(b.escapes)) ? Number(b.escapes) : 0,
-            buckets: b.buckets && typeof b.buckets === "object" && !Array.isArray(b.buckets) ? b.buckets : {},
+            buckets: cleanBuckets,
             recent: Array.isArray(b.recent) ? b.recent : [],
           };
         }
@@ -198,7 +243,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   }
 
   function save() {
-    if (!hasAnyPersistRule()) return;
+    if (closed || !hasAnyPersistRule()) return;
     const botId = botInstance.config?.id;
     if (!botId) return;
     const persistIds = new Set(
@@ -208,11 +253,13 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
     );
     const monitorStats = {};
     for (const id of persistIds) {
-      if (botInstance._monitorStats?.[id]) monitorStats[id] = botInstance._monitorStats[id];
+      if (botInstance._monitorStats && Object.hasOwn(botInstance._monitorStats, id)) {
+        monitorStats[id] = botInstance._monitorStats[id];
+      }
     }
     const savedBuckets = {};
     for (const id of persistIds) {
-      if (bucketStates[id]) savedBuckets[id] = bucketStates[id];
+      if (Object.hasOwn(bucketStates, id)) savedBuckets[id] = bucketStates[id];
     }
     saveBotRulePackStats(botId, { version: 1, updatedAt: Date.now(), monitorStats, bucketStates: savedBuckets });
   }
@@ -295,6 +342,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   }
 
   function syncTimers() {
+    if (closed) return;
     const needsIdle = reactions.some((r) => r.rx.trigger.type === "idle_zero");
     if (needsIdle && !idleTimer) {
       idleTimer = setInterval(() => {
@@ -319,7 +367,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   }
 
   function checkIdleWatchdogs(now) {
-    if (!botInstance.bot?.entity) return;
+    if (closed || !botInstance.bot?.entity) return;
     for (const item of reactions) {
       const trig = item.rx.trigger;
       if (trig.type !== "idle_zero") continue;
@@ -340,12 +388,15 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   }
 
   function reload() {
+    if (closed) return { activePacks: [], packRules: [] };
     const now = Date.now();
     const username = botInstance.config?.username || "";
     activePacks = resolveRulePacksForBot(botInstance.config);
 
     // 1. monitorRules（按首次出现的 rule.id 去重）
     const seenRuleIds = new Set();
+    const validReactionKeys = new Set();
+    const validIdleRuleIds = new Set();
     packRules = [];
     classifyByRuleId = new Map();
     pricingSpecs = [];
@@ -392,16 +443,47 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
       for (const rx of pack.reactions || []) {
         if (!rx.enabled) continue;
         const key = `${pack.id}:${rx.id}`;
+        const fp = JSON.stringify(rx);
+        const changed = reactionFingerprints.get(key) !== fp;
+        reactionFingerprints.set(key, fp);
+        if (changed) {
+          reactionCooldowns.delete(key);
+          reactionHits.delete(key);
+        }
+        validReactionKeys.add(key);
         reactions.push({
           key,
           packId: pack.id,
           rx,
           chatRe: rx.trigger.type === "chat_regex" ? compilePattern(rx.trigger.pattern, username) : null,
         });
-        if (rx.trigger.type === "idle_zero" && !lastHitAt.has(rx.trigger.ruleId)) {
-          lastHitAt.set(rx.trigger.ruleId, now);
+        if (rx.trigger.type === "idle_zero") {
+          validIdleRuleIds.add(rx.trigger.ruleId);
+          if (changed || !lastHitAt.has(rx.trigger.ruleId)) {
+            lastHitAt.set(rx.trigger.ruleId, now);
+          }
         }
       }
+    }
+
+    // P2-36：热更新时清除已停用、删除或改写的旧反应冷却/次数/空闲计时
+    for (const k of Array.from(reactionFingerprints.keys())) {
+      if (!validReactionKeys.has(k)) {
+        reactionFingerprints.delete(k);
+        reactionCooldowns.delete(k);
+        reactionHits.delete(k);
+      }
+    }
+    const activeRuleIds = new Set(validIdleRuleIds);
+    for (const ruleId of classifyByRuleId.keys()) activeRuleIds.add(ruleId);
+    for (const r of packRules) activeRuleIds.add(r.id);
+    if (Array.isArray(botInstance._monitorRules)) {
+      for (const r of botInstance._monitorRules) {
+        if (r?.id) activeRuleIds.add(r.id);
+      }
+    }
+    for (const ruleId of Array.from(lastHitAt.keys())) {
+      if (!activeRuleIds.has(ruleId)) lastHitAt.delete(ruleId);
     }
 
     loadPersistedStatsOnce();
@@ -452,12 +534,15 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   }
 
   function onMessage(_jsonMsg, text, now) {
+    if (closed) return false;
     let changed = false;
     for (const [ruleId, spec] of classifyByRuleId.entries()) {
       if (spec.escapeRe?.test(text)) {
         const st = ensureBucketState(ruleId, spec, now);
-        st.escapes = (st.escapes || 0) + 1;
-        changed = true;
+        if (st) {
+          st.escapes = (st.escapes || 0) + 1;
+          changed = true;
+        }
       }
     }
     for (const item of reactions) {
@@ -478,6 +563,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   }
 
   function onRuleMatch(rule, matchInfo, now) {
+    if (closed || FORBIDDEN_KEYS.has(rule.id)) return;
     lastHitAt.set(rule.id, now);
     const spec = classifyByRuleId.get(rule.id);
     let hitBucketKey = null;
@@ -485,18 +571,26 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
     if (spec) {
       const st = ensureBucketState(rule.id, spec, now);
       hitBucketKey = classifyMatch(spec, matchInfo, now);
-      const bucket = st.buckets[hitBucketKey] || (st.buckets[hitBucketKey] = { label: hitBucketKey, total: 0, byName: {} });
-      const count = typeof matchInfo.val === "number" && Number.isFinite(matchInfo.val) ? matchInfo.val : 1;
-      const itemName = String(matchInfo.key || matchInfo.rawVal || rule.label || "未命名").trim();
-      bucket.total += count;
-      if (Object.hasOwn(bucket.byName, itemName) || Object.keys(bucket.byName).length < 500) {
-        bucket.byName[itemName] = (bucket.byName[itemName] || 0) + count;
-      }
-      const pricing = pricingForRule(rule.id);
-      const primaryBucket = pricing?.bucketKey || spec.buckets[0]?.key;
-      if (!primaryBucket || hitBucketKey === primaryBucket) {
-        st.recent.push({ at: now, count, item: itemName });
-        st.recent = st.recent.filter((e) => now - e.at < 600000).slice(-2000);
+      if (st && hitBucketKey && !FORBIDDEN_KEYS.has(hitBucketKey)) {
+        if (!Object.hasOwn(st.buckets, hitBucketKey)) {
+          st.buckets[hitBucketKey] = { label: hitBucketKey, total: 0, byName: Object.create(null) };
+        }
+        const bucket = st.buckets[hitBucketKey];
+        if (!bucket.byName || Object.getPrototypeOf(bucket.byName) !== null) {
+          bucket.byName = toNullDict(bucket.byName);
+        }
+        const count = typeof matchInfo.val === "number" && Number.isFinite(matchInfo.val) ? matchInfo.val : 1;
+        const itemName = String(matchInfo.key || matchInfo.rawVal || rule.label || "未命名").trim();
+        bucket.total += count;
+        if (!FORBIDDEN_KEYS.has(itemName) && (Object.hasOwn(bucket.byName, itemName) || Object.keys(bucket.byName).length < 500)) {
+          bucket.byName[itemName] = (Object.hasOwn(bucket.byName, itemName) ? bucket.byName[itemName] : 0) + count;
+        }
+        const pricing = pricingForRule(rule.id);
+        const primaryBucket = pricing?.bucketKey || spec.buckets[0]?.key;
+        if (!primaryBucket || hitBucketKey === primaryBucket) {
+          st.recent.push({ at: now, count, item: itemName });
+          st.recent = st.recent.filter((e) => now - e.at < 600000).slice(-2000);
+        }
       }
     }
 
@@ -626,6 +720,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   }
 
   async function runQuickAction(packId, actionId) {
+    if (closed) throw new Error("机器人已离线");
     const pack = activePacks.find((p) => p.id === packId) || getRulePack(packId);
     if (!pack) throw new Error(`规则包不存在: ${packId}`);
     const qa = (pack.quickActions || []).find((q) => q.id === actionId);
@@ -669,17 +764,26 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   function reset() {
     const now = Date.now();
     for (const k of Object.keys(bucketStates)) delete bucketStates[k];
+    lastHitAt.clear();
     for (const [ruleId, spec] of classifyByRuleId.entries()) {
       ensureBucketState(ruleId, spec, now);
       lastHitAt.set(ruleId, now);
     }
+    for (const item of reactions) {
+      if (item.rx.trigger.type === "idle_zero") {
+        lastHitAt.set(item.rx.trigger.ruleId, now);
+      }
+    }
+    reactionCooldowns.clear();
     reactionHits.clear();
     save();
     pushStats();
   }
 
   function close() {
+    if (closed) return;
     save();
+    closed = true;
     if (idleTimer) {
       clearInterval(idleTimer);
       idleTimer = null;

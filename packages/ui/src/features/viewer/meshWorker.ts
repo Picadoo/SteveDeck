@@ -1,4 +1,4 @@
-import { decodeChunkPacket, decodePalette, VoxelWorldStore } from "./mesher";
+import { decodeChunkPacket, decodePalette, type MeshBatch, VoxelWorldStore } from "./mesher";
 
 /**
  * 极轻量 3D 区块网格 Worker（零 minecraft-data，打包后 < 8 KB）：
@@ -14,6 +14,7 @@ const workerSelf = self as unknown as {
 const world = new VoxelWorldStore();
 const dirty = new Set<string>();
 let flatMode = false;
+let currentEpoch = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
 function markDirty(cx: number, sy: number, cz: number): void {
@@ -26,6 +27,7 @@ function markDirty(cx: number, sy: number, cz: number): void {
 function flushDirty(): void {
   flushTimer = null;
   if (dirty.size === 0 || world.palette.length === 0) return;
+  const epoch = currentEpoch;
 
   // 每批最多处理 12 个 section，让主线程平滑逐帧出图不掉帧
   let count = 0;
@@ -40,9 +42,18 @@ function flushDirty(): void {
         mesh.transVerts.buffer,
         mesh.transIndices.buffer,
       ];
+      const extraOpaque: MeshBatch[] | undefined = mesh.extraOpaqueBatches;
+      const extraTrans: MeshBatch[] | undefined = mesh.extraTransBatches;
+      if (extraOpaque) {
+        for (const b of extraOpaque) transfers.push(b.verts.buffer, b.indices.buffer);
+      }
+      if (extraTrans) {
+        for (const b of extraTrans) transfers.push(b.verts.buffer, b.indices.buffer);
+      }
       workerSelf.postMessage(
         {
           type: "mesh",
+          epoch,
           key,
           cx,
           sy,
@@ -51,11 +62,13 @@ function flushDirty(): void {
           opaqueIndices: mesh.opaqueIndices,
           transVerts: mesh.transVerts,
           transIndices: mesh.transIndices,
+          ...(extraOpaque ? { extraOpaqueBatches: extraOpaque } : {}),
+          ...(extraTrans ? { extraTransBatches: extraTrans } : {}),
         },
         transfers,
       );
     } else {
-      workerSelf.postMessage({ type: "meshEmpty", key });
+      workerSelf.postMessage({ type: "meshEmpty", epoch, key });
     }
     if (++count >= 12) break;
   }
@@ -70,12 +83,18 @@ workerSelf.onmessage = (ev: MessageEvent) => {
   if (!msg || typeof msg !== "object") return;
 
   if (msg.type === "reset") {
+    if (typeof msg.epoch === "number") currentEpoch = msg.epoch;
+    else currentEpoch += 1;
     world.clear();
     dirty.clear();
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
     }
+    return;
+  }
+
+  if (typeof msg.epoch === "number" && msg.epoch !== currentEpoch) {
     return;
   }
 
@@ -89,7 +108,7 @@ workerSelf.onmessage = (ev: MessageEvent) => {
       Number(msg.dz),
       Number(msg.maxDist) || 24,
     );
-    workerSelf.postMessage({ type: "raycastResult", reqId: msg.reqId, hit });
+    workerSelf.postMessage({ type: "raycastResult", epoch: currentEpoch, reqId: msg.reqId, hit });
     return;
   }
 
@@ -119,13 +138,24 @@ workerSelf.onmessage = (ev: MessageEvent) => {
 
       world.setChunk(decoded);
 
-      // 通知主线程删掉已变空的旧 section
+      // 通知主线程删掉已变空的旧 section，并重建其上下与邻区块贴边 section
       if (oldKeys) {
         for (const oldSy of oldKeys) {
           if (!decoded.sections.has(oldSy)) {
             const k = `${decoded.cx},${oldSy},${decoded.cz}`;
             dirty.delete(k);
-            workerSelf.postMessage({ type: "meshEmpty", key: k });
+            workerSelf.postMessage({ type: "meshEmpty", epoch: currentEpoch, key: k });
+            if (decoded.sections.has(oldSy - 16)) markDirty(decoded.cx, oldSy - 16, decoded.cz);
+            if (decoded.sections.has(oldSy + 16)) markDirty(decoded.cx, oldSy + 16, decoded.cz);
+            const neighbors: Array<[number, number]> = [
+              [decoded.cx - 1, decoded.cz],
+              [decoded.cx + 1, decoded.cz],
+              [decoded.cx, decoded.cz - 1],
+              [decoded.cx, decoded.cz + 1],
+            ];
+            for (const [nx, nz] of neighbors) {
+              if (world.getChunkSections(nx, nz)?.has(oldSy)) markDirty(nx, oldSy, nz);
+            }
           }
         }
       }
@@ -154,16 +184,35 @@ workerSelf.onmessage = (ev: MessageEvent) => {
   if (msg.type === "unload") {
     const pairs = msg.chunks as Array<[number, number]>;
     if (!Array.isArray(pairs)) return;
+    const unloadedChunks = new Set<string>();
+    const unloadedSections: Array<[number, number, number]> = [];
     for (const [cx, cz] of pairs) {
+      unloadedChunks.add(`${cx},${cz}`);
       const secs = world.getChunkSections(cx, cz);
       if (secs) {
         for (const sy of secs.keys()) {
           const k = `${cx},${sy},${cz}`;
           dirty.delete(k);
-          workerSelf.postMessage({ type: "meshEmpty", key: k });
+          workerSelf.postMessage({ type: "meshEmpty", epoch: currentEpoch, key: k });
+          unloadedSections.push([cx, sy, cz]);
         }
       }
       world.removeChunk(cx, cz);
+    }
+    // P2-33：区块卸载后重建仍在世界中的 4 个水平邻居同高度 section，补齐原本被剔除的边界面
+    for (const [cx, sy, cz] of unloadedSections) {
+      const neighbors: Array<[number, number]> = [
+        [cx - 1, cz],
+        [cx + 1, cz],
+        [cx, cz - 1],
+        [cx, cz + 1],
+      ];
+      for (const [nx, nz] of neighbors) {
+        if (unloadedChunks.has(`${nx},${nz}`)) continue;
+        if (world.getChunkSections(nx, nz)?.has(sy)) {
+          markDirty(nx, sy, nz);
+        }
+      }
     }
     return;
   }

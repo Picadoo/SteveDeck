@@ -44,4 +44,41 @@ function isChatBlocked(msg) {
     return false;
 }
 
-module.exports = { isChatBlocked, BLOCKED_COMMANDS, ALLOWED_PREFIXES };
+const AUTH_CHAT_BROADCAST_VERBS = new Set([
+    'say', 'me', 'msg', 'tell', 'w', 'whisper', 'r', 'reply',
+    'broadcast', 'bc', 'shout', 'g', 'global', 'all', 'ac',
+    'helpop', 'mail', 'emsg', 'etell', 'ewhisper', 'minecraft:me',
+    'minecraft:msg', 'minecraft:tell', 'minecraft:w', 'minecraft:say',
+]);
+
+/** 校验自动登录/注册指令模板，防止漏写斜杠或通过广播命令把密码发到公屏。 */
+function validateAuthCommandTemplate(raw) {
+    if (raw === undefined || raw === null) return { ok: true, template: '' };
+    if (typeof raw !== 'string') return { ok: false, error: '认证指令模板类型无效' };
+    const trimmed = raw.trim();
+    if (!trimmed) return { ok: true, template: '' };
+    if (trimmed.length > 200) return { ok: false, error: '认证指令模板过长(>200)' };
+    for (let i = 0; i < trimmed.length; i++) {
+        const code = trimmed.charCodeAt(i);
+        if (code < 0x20 || code === 0x7f) return { ok: false, error: '认证指令模板包含非法控制字符' };
+    }
+    if (!trimmed.startsWith('/')) {
+        return { ok: false, error: '登录/注册指令必须以 / 开头，防止把密码发送到公共聊天' };
+    }
+    const m = /^\/([a-z0-9:_-]+)/i.exec(trimmed);
+    if (!m) return { ok: false, error: '登录/注册指令格式无效' };
+    const verb = m[1].toLowerCase();
+    const shortVerb = verb.includes(':') ? verb.split(':').pop() : verb;
+    if (AUTH_CHAT_BROADCAST_VERBS.has(verb) || AUTH_CHAT_BROADCAST_VERBS.has(shortVerb)) {
+        return { ok: false, error: `禁止使用聊天/私聊命令 /${shortVerb} 作为登录凭据指令` };
+    }
+    const probe = trimmed
+        .replace(/\{username\}/g, () => 'TestUser')
+        .replace(/\{password\}/g, () => 'TestPass123');
+    if (isChatBlocked(probe)) {
+        return { ok: false, error: '认证指令模板被安全策略拦截' };
+    }
+    return { ok: true, template: trimmed };
+}
+
+module.exports = { isChatBlocked, validateAuthCommandTemplate, BLOCKED_COMMANDS, ALLOWED_PREFIXES };

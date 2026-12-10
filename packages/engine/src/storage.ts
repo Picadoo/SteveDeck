@@ -158,7 +158,7 @@ export function loadBotLogs(): PersistedBotLogs | null {
   return readJson<PersistedBotLogs | null>(botLogsFile(), null);
 }
 
-function writeJsonCompact(file: string, data: unknown): void {
+function writeJsonCompact(file: string, data: unknown): boolean {
   const tmp = `${file}.tmp`;
   try {
     // 紧凑序列化且不复制 .bak，尽量减少手机闪存写入放大
@@ -167,7 +167,7 @@ function writeJsonCompact(file: string, data: unknown): void {
     for (let i = 0; ; i++) {
       try {
         fs.renameSync(tmp, file);
-        return;
+        return true;
       } catch (e: any) {
         const code = e?.code;
         if ((code === "EPERM" || code === "EBUSY") && i < delays.length) {
@@ -177,17 +177,19 @@ function writeJsonCompact(file: string, data: unknown): void {
         throw e;
       }
     }
-  } catch {
+  } catch (e: any) {
+    console.error(`[storage] 写入失败 ${file}:`, e?.message ?? e);
     try {
       if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
     } catch {
       /* ignore */
     }
+    return false;
   }
 }
 
-export function saveBotLogs(data: PersistedBotLogs): void {
-  writeJsonCompact(botLogsFile(), data);
+export function saveBotLogs(data: PersistedBotLogs): boolean {
+  return writeJsonCompact(botLogsFile(), data);
 }
 
 // ==================== 上下线会话历史（跨重连/重启持久化） ====================
@@ -199,8 +201,8 @@ export function loadSessionLogs(): PersistedSessionLogs | null {
   return readJson<PersistedSessionLogs | null>(sessionLogsFile(), null);
 }
 
-export function saveSessionLogs(data: PersistedSessionLogs): void {
-  writeJsonCompact(sessionLogsFile(), data);
+export function saveSessionLogs(data: PersistedSessionLogs): boolean {
+  return writeJsonCompact(sessionLogsFile(), data);
 }
 
 // ==================== 规则包与持久化监听统计 ====================
@@ -225,6 +227,6 @@ export function loadRulePackStats(botId: string): Record<string, unknown> | null
   return readJson<Record<string, unknown> | null>(rulePackStatsFile(botId), null);
 }
 
-export function saveRulePackStats(botId: string, data: Record<string, unknown>): void {
-  writeJsonCompact(rulePackStatsFile(botId), data);
+export function saveRulePackStats(botId: string, data: Record<string, unknown>): boolean {
+  return writeJsonCompact(rulePackStatsFile(botId), data);
 }

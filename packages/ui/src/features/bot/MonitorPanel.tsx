@@ -94,7 +94,7 @@ export default function MonitorPanel({ botId, fishing = false }: { botId: string
   const [incomeView, setIncomeView] = useState<"fishing" | "purchase" | "opening" | "other" | "history">("fishing");
   const [valuationBusy, setValuationBusy] = useState(false);
 
-  const activePackKey = (bot?.activeRulePacks || []).map((p) => p.id).join(",");
+  const activePackKey = (bot?.activeRulePacks || []).map((p) => `${p.id}:${p.rev ?? ""}`).join(",");
 
   const reloadMonitor = useCallback(async () => {
     const r = await cmd.monitor.get(botId);

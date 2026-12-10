@@ -46,6 +46,7 @@ class BotInstance {
         this.isExplicitlyQuitting = false;
         this.destroyed = false;        // stop()/deleteBot 后置位：init() 与延迟回调据此 bail，杜绝僵尸复活(CORE-1)
         this._epoch = 0;               // 连接世代：每次 init() +1，延迟回调比对防陈旧命中新会话(CORE-4)
+        this._connEpoch = 0;           // 进服世代：每次成功 spawn +1，供 3D 视角识别断线重连
 
         // 消息缓冲防止刷屏
         this.msgBuffer = "";
@@ -296,6 +297,7 @@ class BotInstance {
                     this.uiLog(`⚠️ 连接/登录超时（${sec}s 未进入游戏），正在重建连接…`, { level: 'warn', important: true });
                     this.cleanup();
                     this.handleReconnect();
+                    this.io.to(this._room).to('admin').emit('status', { user: this.config.username, ownerId: this.config.ownerId, online: false });
                 }, ms);
                 this._connectWatchdog.unref?.();
             };
@@ -342,6 +344,7 @@ class BotInstance {
             this.bot.once('spawn', () => {
               try {
                 this._hasSpawned = true;
+                this._connEpoch = (this._connEpoch || 0) + 1;
                 this._lastServerPacketAt = Date.now();
                 if (this._connectWatchdog) {
                     clearTimeout(this._connectWatchdog);
@@ -415,25 +418,29 @@ class BotInstance {
                 // - 其余情况发 loginCommand。两种模板都支持 {password}/{username} 占位，
                 //   模板没写 {password} 时把密码追加在末尾；登录默认 "/login {password}"。
                 // 适配 /l、/login、AuthMe 等各种离线服登录指令；正版(microsoft)服一般不设密码，自然跳过。
-                if (this.config.password) {
+                if (this.config.password && this.config.auth !== 'microsoft') {
                     this.pushOneShot(() => {
                         try {
                             if (this.bot && this._epoch === epoch) {
                                 const s = this.config.settings || {};
                                 const firstAuth = !!(s.registerCommand && !s.registered);
-                                const tpl = firstAuth
+                                const rawTpl = firstAuth
                                     ? String(s.registerCommand)
                                     : String(this.config.loginCommand || '/login {password}');
+                                const { isChatBlocked, validateAuthCommandTemplate } = require('./utils/chatSafety');
+                                const checked = validateAuthCommandTemplate(rawTpl);
+                                if (!checked.ok || !checked.template) {
+                                    logger.warn(`[${this.config.username}] ${firstAuth ? '注册' : '登录'}指令模板无效，已跳过自动发送（${checked.error || '空模板'}）`);
+                                    return;
+                                }
+                                const tpl = checked.template;
                                 let cmd = tpl
-                                    .replace(/\{username\}/g, this.config.username)
-                                    .replace(/\{password\}/g, this.config.password);
+                                    .replace(/\{username\}/g, () => String(this.config.username || ''))
+                                    .replace(/\{password\}/g, () => String(this.config.password || ''));
                                 if (!tpl.includes('{password}')) cmd = `${cmd} ${this.config.password}`;
-                                // 与 respawnCommand/地点前置/定时指令同一道闸(API-1)：登录模板也是用户可配
-                                // 的指令通道，且每次连接必然执行——不过滤即可夹带 /op、换行注入等危险指令。
-                                // 合法登录指令（/login /l /register 等）都在 ALLOWED_PREFIXES 白名单里，不受影响。
-                                const { isChatBlocked } = require('./utils/chatSafety');
-                                if (isChatBlocked(cmd)) {
-                                    logger.warn(`[${this.config.username}] ${firstAuth ? '注册' : '登录'}命令被安全策略拦截（模板: ${tpl}）`);
+                                // 渲染后二次校验：必须以 / 开头、无控制字符、未落入黑名单，防止将登录凭据发送到公共聊天
+                                if (!cmd.startsWith('/') || isChatBlocked(cmd)) {
+                                    logger.warn(`[${this.config.username}] ${firstAuth ? '注册' : '登录'}命令渲染结果被安全策略拦截，已拒绝发送`);
                                     return;
                                 }
                                 this.bot.chat(cmd);
@@ -442,7 +449,7 @@ class BotInstance {
                                     this.config.settings = s;
                                     if (typeof this.saveConfig === 'function') this.saveConfig();
                                 }
-                                logger.info(`[${this.config.username}] 已自动发送${firstAuth ? '注册' : '登录'}命令（模板: ${tpl}）`);
+                                logger.info(`[${this.config.username}] 已自动发送${firstAuth ? '注册' : '登录'}指令`);
                             }
                         } catch (err) {
                             logger.error(`[${this.config.username}] 自动登录失败:`, err?.message || err);
@@ -519,6 +526,7 @@ class BotInstance {
                         this._lastDisconnectReason = { reason: 'timeout', detail: '超过 60 秒未收到服务器响应' };
                         this.cleanup();
                         this.handleReconnect();
+                        this.io.to(this._room).to('admin').emit('status', { user: this.config.username, ownerId: this.config.ownerId, online: false });
                     }
                 }, 20_000);
                 silenceTimer.unref?.();
@@ -737,14 +745,37 @@ class BotInstance {
         }
     }
 
+    /** 标记即将到来的 GUI 归属自动任务（带短时效，避免延迟开窗脱离栈后丢失归属）。 */
+    markAutoGuiIntent(label, ttlMs = 3000) {
+        this._manualGuiUntil = 0;
+        this._autoGuiIntent = {
+            label: String(label || '自动任务'),
+            until: Date.now() + Math.max(200, Number(ttlMs) || 3000),
+        };
+    }
+
+    clearAutoGuiIntent() {
+        this._autoGuiIntent = null;
+    }
+
+    /** 记录用户手动触发的交互/菜单动作，防止运行中的后台脚本将手动弹窗误判为自动窗口(P2-28)。 */
+    markManualGuiIntent(ttlMs = 8000) {
+        this._autoGuiIntent = null;
+        this._manualGuiUntil = Date.now() + Math.max(500, Number(ttlMs) || 8000);
+    }
+
     /** 返回当前驱动 GUI 窗口的自动任务来源；人工交互返回 null。 */
     getAutoGuiSource() {
         if (Array.isArray(this._autoGuiStack) && this._autoGuiStack.length > 0) {
             return String(this._autoGuiStack[this._autoGuiStack.length - 1]);
         }
-        if (this._runningScript?.name) return `脚本：${this._runningScript.name}`;
-        if (this._customJs?.name) return `JS：${this._customJs.name}`;
         if (this._fishValuationProcess) return '库存估值';
+        const now = Date.now();
+        if (now < (this._manualGuiUntil || 0)) return null;
+        if (this._autoGuiIntent && now < this._autoGuiIntent.until) {
+            return this._autoGuiIntent.label;
+        }
+        if (this._customJs?.name) return `JS：${this._customJs.name}`;
         return null;
     }
 
@@ -781,17 +812,41 @@ class BotInstance {
         } catch (_e) { /* ignore */ }
     }
 
+    /** 同步当前所需客户端视距：取「配置基础视距」与「全部活跃 3D 视角最大视距」之较大者(P2-35)。 */
+    syncClientViewDistance() {
+        if (this._chunkRetentionShrunk) return;
+        const baseRadius = this._viewDistanceRadius || 4;
+        const viewerRadius = this._viewerActive && Number.isFinite(this._viewerDistance) && this._viewerDistance > 0
+            ? Math.min(7, Math.floor(this._viewerDistance))
+            : 0;
+        if (viewerRadius > baseRadius) {
+            this.applyClientViewDistance(viewerRadius);
+        } else {
+            this.applyClientViewDistance(this._configuredViewDistance ?? baseRadius);
+        }
+    }
+
     /** 移动或开启 3D 视角时重置静止计时并在曾收缩过时立即恢复正常区块接收视距。 */
     restoreChunkRetention(requestedRadius) {
         this._chunkIdleSince = 0;
+        const baseRadius = this._viewDistanceRadius || 4;
+        const reqVal = Number.isFinite(requestedRadius) && requestedRadius > 0
+            ? Math.min(7, Math.floor(requestedRadius))
+            : 0;
         if (this._chunkRetentionShrunk) {
             this._chunkRetentionShrunk = false;
-            const baseRadius = this._viewDistanceRadius || 4;
-            const restoreVal = Number.isFinite(requestedRadius) && requestedRadius > baseRadius
-                ? Math.min(7, Math.floor(requestedRadius))
-                : (this._configuredViewDistance ?? baseRadius);
-            this.applyClientViewDistance(restoreVal);
+            const target = Math.max(
+                baseRadius,
+                reqVal,
+                Number.isFinite(this._viewerDistance) ? Math.min(7, Math.floor(this._viewerDistance)) : 0,
+            );
+            this.applyClientViewDistance(target > baseRadius ? target : (this._configuredViewDistance ?? baseRadius));
+            return;
         }
+        if (reqVal > 0 && reqVal !== this._viewerDistance && this._viewerActive) {
+            this._viewerDistance = reqVal;
+        }
+        this.syncClientViewDistance();
     }
 
     // 仅在 pathfinder 已加载时清除目标，避免「停止/手动按键」无故唤醒懒加载的寻路插件。

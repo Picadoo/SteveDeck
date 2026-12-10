@@ -67,12 +67,12 @@
     -webkit-app-region: no-drag;
     app-region: no-drag;
   }
-  .viewer-scroll-rail {
+  .viewer-edge-scroll {
     display: none;
   }
   @media (max-width: 639px), (pointer: coarse) {
-    .viewer-scroll-rail {
-      display: flex;
+    .viewer-edge-scroll {
+      display: block;
     }
   }
 }

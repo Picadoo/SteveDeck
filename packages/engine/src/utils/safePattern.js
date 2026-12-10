@@ -38,6 +38,63 @@ function hasTopLevelPipe(s) {
   return false;
 }
 
+// 检查分组主体是否含前导分组修饰符（?:、?=、?!、?<=、?<!、?<name>），剥除后再检查内部量词，避免误杀 (?:abc)+
+function stripGroupHeader(inner) {
+  if (!inner.startsWith("?")) return inner;
+  if (inner.startsWith("?:") || inner.startsWith("?=") || inner.startsWith("?!")) return inner.slice(2);
+  if (inner.startsWith("?<=") || inner.startsWith("?<!")) return inner.slice(3);
+  if (inner.startsWith("?<")) {
+    const close = inner.indexOf(">");
+    if (close > 2) return inner.slice(close + 1);
+  }
+  return inner.slice(1);
+}
+
+// 扫描分组主体顶层或嵌套内是否含「任意量词」(+ * ? {n})，忽略转义和字符类中的字面符号
+function hasQuantifierInside(rawInner) {
+  const s = stripGroupHeader(rawInner);
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === "\\") { i++; continue; }
+    if (c === "[") {
+      i++;
+      while (i < s.length && s[i] !== "]") {
+        if (s[i] === "\\") i++;
+        i++;
+      }
+      continue;
+    }
+    if (c === "+" || c === "*") return true;
+    if (c === "?" && !(i > 0 && s[i - 1] === "(")) return true;
+    if (c === "{") {
+      // 识别 {m} / {m,} / {m,n} 重复量词
+      if (/^\{\d+(?:,\d*)?\}/.test(s.slice(i))) return true;
+    }
+  }
+  return false;
+}
+
+// 检测反向引用（\1..\9），跳过字符类与双重转义
+function hasBackreference(p) {
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === "[") {
+      i++;
+      while (i < p.length && p[i] !== "]") {
+        if (p[i] === "\\") i++;
+        i++;
+      }
+      continue;
+    }
+    if (c === "\\") {
+      const next = p[i + 1];
+      if (next >= "1" && next <= "9") return true;
+      i++;
+    }
+  }
+  return false;
+}
+
 function hasCatastrophicNesting(p) {
   const stack = []; // 每个未闭合 '(' 的起始下标
   let optionalHeavyGroups = 0; // (a+)? 形态计数（可选量词序列爆炸）
@@ -62,8 +119,8 @@ function hasCatastrophicNesting(p) {
       const inner = p.slice(start + 1, i);
       const innerUnbounded = /[+*]/.test(inner) || /\{\d+,\}/.test(inner);
       if (next === "+" || next === "*" || next === "{") {
-        // 组整体加无界/重复量词：内部有量词（量词套量词）或顶层交替（重叠分支）→ 拒
-        if (innerUnbounded || /\{\d+,\}?/.test(inner) || hasTopLevelPipe(inner)) return true;
+        // 组整体加重复量词：内部含任意量词（包括 (a?a)+$、(a{1,2})+$）或顶层交替（重叠分支）→ 拒
+        if (hasQuantifierInside(inner) || hasTopLevelPipe(stripGroupHeader(inner))) return true;
       } else if (next === "?" && innerUnbounded) {
         // 可选组内含无界量词：单个无害，连续堆叠才爆炸
         optionalHeavyGroups++;
@@ -81,6 +138,9 @@ function validatePattern(pattern) {
   if (pattern.length > MAX_PATTERN_LEN) {
     return { ok: false, error: `正则过长(>${MAX_PATTERN_LEN} 字符)，已拒绝` };
   }
+  if (hasBackreference(pattern)) {
+    return { ok: false, error: "不支持正则反向引用（防指数级回溯）" };
+  }
   if (hasCatastrophicNesting(pattern)) {
     return { ok: false, error: "疑似灾难性回溯(嵌套量词，如 (a+)+)，已拒绝" };
   }
@@ -92,4 +152,4 @@ function validatePattern(pattern) {
   return { ok: true };
 }
 
-module.exports = { validatePattern, hasCatastrophicNesting, MAX_PATTERN_LEN };
+module.exports = { validatePattern, hasCatastrophicNesting, hasBackreference, MAX_PATTERN_LEN };

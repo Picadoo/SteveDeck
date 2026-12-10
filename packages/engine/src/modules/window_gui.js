@@ -91,8 +91,9 @@ module.exports = (botInstance) => {
   const localAutoStack = [];
   const resolveAutoSource = () => {
     if (localAutoStack.length > 0) return localAutoStack[localAutoStack.length - 1];
-    const fromInst = botInstance.getAutoGuiSource?.();
-    if (fromInst) return fromInst;
+    if (typeof botInstance.getAutoGuiSource === "function") {
+      return botInstance.getAutoGuiSource();
+    }
     if (botInstance._runningScript?.name) return `脚本：${botInstance._runningScript.name}`;
     if (botInstance._customJs?.name) return `JS：${botInstance._customJs.name}`;
     if (botInstance._fishValuationProcess) return "库存估值";
@@ -101,7 +102,9 @@ module.exports = (botInstance) => {
   let activeWinId = null;
   let activeWinAutomatedBy = null;
   const serializeCurrent = (win) => {
-    const src = resolveAutoSource() || (win && win.id === activeWinId ? activeWinAutomatedBy : null);
+    if (!win) return null;
+    // P2-28：窗口开启瞬间已锁定其归属来源；同一窗口刷新槽位时沿用打开时归属，不被后续启动的脚本覆盖
+    const src = win.id === activeWinId ? activeWinAutomatedBy : resolveAutoSource();
     return serialize(win, src);
   };
 
@@ -197,9 +200,16 @@ module.exports = (botInstance) => {
   };
   bot._client.on("set_slot", onCursorSlot);
 
-  // 关闭当前窗口
-  botInstance.closeGui = () => {
+  // 关闭当前窗口（传 expectedWindowId 时校验窗口 ID，防止误关脚本后续打开的新窗口）
+  botInstance.closeGui = (expectedWindowId) => {
     if (bot.currentWindow) {
+      if (
+        expectedWindowId !== undefined &&
+        Number.isFinite(Number(expectedWindowId)) &&
+        bot.currentWindow.id !== Number(expectedWindowId)
+      ) {
+        return false;
+      }
       try {
         bot.closeWindow(bot.currentWindow);
       } catch {
@@ -410,6 +420,7 @@ module.exports = (botInstance) => {
 
   botInstance.cleanupHooks = botInstance.cleanupHooks || [];
   botInstance.cleanupHooks.push(() => {
+    const closingWinId = activeWinId ?? bot.currentWindow?.id;
     activeWinId = null;
     activeWinAutomatedBy = null;
     localAutoStack.length = 0;
@@ -419,5 +430,12 @@ module.exports = (botInstance) => {
     bindWindow(null);
     if (updateTimer) { clearTimeout(updateTimer); updateTimer = null; }
     if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
+    if (closingWinId != null) {
+      try {
+        emit(ServerEvents.WINDOW_CLOSE, { windowId: closingWinId });
+      } catch {
+        /* ignore */
+      }
+    }
   });
 };

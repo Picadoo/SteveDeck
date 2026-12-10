@@ -224,8 +224,9 @@ module.exports = (botInstance) => {
         let pos = null;
         while (task._veinQueue.length > 0) {
             const cand = task._veinQueue.shift();
+            if (!inMineArea(cand)) continue;
             const b = bot.blockAt(cand);
-            if (b && task.targetIds.includes(b.type)) { pos = cand; break; } // 失效的(被挖/塌掉)直接丢
+            if (b && task.targetIds.includes(b.type)) { pos = cand; break; } // 失效或越界直接丢
         }
         if (!pos) {
             if (task.queue.length === 0) { setState('SCAN'); return schedule(200); }
@@ -258,7 +259,7 @@ module.exports = (botInstance) => {
 
     async function doMine() {
         const pos = task._current;
-        if (!pos) return nextFromQueueOrScan();
+        if (!pos || !inMineArea(pos)) return nextFromQueueOrScan();
         const block = bot.blockAt(pos);
         // 挖前校验：仍是目标方块（防止被他人挖走/变化）
         if (!block || (!task.targetIds.includes(block.type) && !task.config.targets.includes(block.name))) {
@@ -294,6 +295,7 @@ module.exports = (botInstance) => {
                 for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
                     if (!dx && !dy && !dz) continue;
                     const np = pos.offset(dx, dy, dz);
+                    if (!inMineArea(np)) continue;
                     const nb = bot.blockAt(np);
                     if (!nb || !task.targetIds.includes(nb.type)) continue;
                     const k = posKey(np);
@@ -467,6 +469,9 @@ module.exports = (botInstance) => {
             x2: Math.max(task._sel1.x, s2.x), y2: Math.max(task._sel1.y, s2.y), z2: Math.max(task._sel1.z, s2.z),
         };
         task._sel1 = null;
+        task._veinQueue = [];
+        task._current = null;
+        task.queue = task.queue.filter(inMineArea);
         botInstance.config.settings = botInstance.config.settings || {};
         botInstance.config.settings.autoMine = botInstance.config.settings.autoMine || {};
         botInstance.config.settings.autoMine.area = task.area;
@@ -479,6 +484,8 @@ module.exports = (botInstance) => {
     botInstance.clearMineArea = () => {
         task.area = null;
         task._sel1 = null;
+        task._veinQueue = [];
+        task._current = null;
         if (botInstance.config.settings?.autoMine) {
             delete botInstance.config.settings.autoMine.area;
             if (typeof botInstance.saveConfig === 'function') botInstance.saveConfig();

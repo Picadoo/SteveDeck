@@ -4,6 +4,41 @@ import type { NextFunction, Request, RequestHandler, Response } from "express";
 const MIN_BYTES = 1024;
 const COMPRESSIBLE_RE = /^(?:text\/(?!event-stream)|application\/(?:json|javascript|ecmascript|xml|wasm)|image\/svg\+xml)/i;
 
+/**
+ * 解析 HTTP Accept-Encoding 请求头，严格遵守 q=0 拒绝与 * 通配符语义(P2-38)。
+ */
+export function acceptsGzip(headerVal: unknown): boolean {
+  const raw = Array.isArray(headerVal) ? headerVal.join(",") : String(headerVal || "");
+  if (!raw.trim()) return false;
+  let explicitGzipQ: number | null = null;
+  let wildcardQ: number | null = null;
+
+  for (const part of raw.split(",")) {
+    const seg = part.trim();
+    if (!seg) continue;
+    const pieces = seg.split(";");
+    const name = pieces[0].trim().toLowerCase();
+    let q = 1;
+    for (let i = 1; i < pieces.length; i++) {
+      const m = /^\s*q\s*=\s*([0-9.]+)\s*$/i.exec(pieces[i]);
+      if (m) {
+        const parsed = Number(m[1]);
+        q = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : 0;
+        break;
+      }
+    }
+    if (name === "gzip" || name === "x-gzip") {
+      explicitGzipQ = explicitGzipQ === null ? q : Math.max(explicitGzipQ, q);
+    } else if (name === "*") {
+      wildcardQ = wildcardQ === null ? q : Math.max(wildcardQ, q);
+    }
+  }
+
+  if (explicitGzipQ !== null) return explicitGzipQ > 0;
+  if (wildcardQ !== null) return wildcardQ > 0;
+  return false;
+}
+
 function addVaryAcceptEncoding(res: Response): void {
   const prev = res.getHeader("vary");
   if (!prev) {
@@ -43,14 +78,11 @@ export function createHttpCompressMiddleware(): RequestHandler {
       next();
       return;
     }
-    if (!String(req.headers["accept-encoding"] || "").toLowerCase().includes("gzip")) {
-      next();
-      return;
-    }
     if (req.headers.range || req.path.startsWith("/api/ai/agent/")) {
       next();
       return;
     }
+    const clientAcceptsGzip = acceptsGzip(req.headers["accept-encoding"]);
 
     const origWrite = res.write.bind(res) as (...args: any[]) => boolean;
     const origEnd = res.end.bind(res) as (...args: any[]) => Response;
@@ -101,11 +133,12 @@ export function createHttpCompressMiddleware(): RequestHandler {
 
       if (!decided) {
         decided = true;
+        const canCompress = canCompressNow();
+        if (canCompress) addVaryAcceptEncoding(res);
         const contentLenRaw = res.getHeader("content-length");
         const contentLen = contentLenRaw != null ? Number(contentLenRaw) : Number.NaN;
-        if (canCompressNow() && (!Number.isFinite(contentLen) || contentLen >= MIN_BYTES)) {
+        if (clientAcceptsGzip && canCompress && (!Number.isFinite(contentLen) || contentLen >= MIN_BYTES)) {
           compressing = true;
-          addVaryAcceptEncoding(res);
           weakenEtag(res);
           res.setHeader("Content-Encoding", "gzip");
           res.removeHeader("content-length");
@@ -191,9 +224,10 @@ export function createHttpCompressMiddleware(): RequestHandler {
       if (!decided) {
         decided = true;
         detachDrain();
+        const canCompress = canCompressNow();
+        if (canCompress) addVaryAcceptEncoding(res);
         const buf = toBuffer(chunk, encoding);
-        if (buf && buf.byteLength >= MIN_BYTES && canCompressNow()) {
-          addVaryAcceptEncoding(res);
+        if (clientAcceptsGzip && buf && buf.byteLength >= MIN_BYTES && canCompress) {
           weakenEtag(res);
           res.setHeader("Content-Encoding", "gzip");
           res.removeHeader("content-length");

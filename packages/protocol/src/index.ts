@@ -4,6 +4,9 @@
  * 单一事实源：事件名、命令、负载与状态结构都定义在此，两端共同 import。
  */
 
+import type { ScriptStep } from "./scriptSchema";
+export * from "./scriptSchema";
+
 // v2: 新增 dig/place/craft/interact/note/stop 动作、food_below/mob_nearby/damage 触发器、
 //     goto_location 到达链、AI 生成 warnings 字段。约定：动作/触发器/接口形状变化必须升此号，
 //     UI 据此对比 engine:info 提示「引擎旧于客户端」。
@@ -40,6 +43,8 @@ export interface BotConfigInput {
   auth?: McAuth;
   /** 登录服需要的 /login 密码（可选） */
   loginPassword?: string;
+  /** 编辑保存时显式清除已存登录密码 */
+  clearLoginPassword?: boolean;
   /**
    * 登录指令模板（离线登录服用，可选）。默认 "/login {password}"。
    * {password}/{username} 会被替换；模板里没写 {password} 时密码自动追加在末尾。
@@ -392,6 +397,7 @@ export interface RulePack {
 export interface RulePackSummary {
   id: string;
   name: string;
+  rev?: string;
   description?: string;
   author?: string;
   matchHost: string[];
@@ -512,7 +518,9 @@ export interface BotSummary {
   /** 可选服务器扩展能力；由引擎已注册的独立适配包提供。 */
   serverAdapter?: { id: string; menu?: boolean; defaultLogFilter?: string };
   /** 当前对该机器人生效的规则包摘要列表 */
-  activeRulePacks?: { id: string; name: string }[];
+  activeRulePacks?: { id: string; name: string; rev?: string }[];
+  /** 连接世代（每次进服递增，供 3D 视角识别快速重连） */
+  connEpoch?: number;
   id: BotId;
   username: string;
   host: string;
@@ -642,11 +650,11 @@ export interface ServerToClientPayloads {
   // 服务器」时会撞名，客户端应优先按 _bid 区分——只按 user 分发会把两个 bot 的数据串台。
   [ServerEvents.INVENTORY]: { user: string; items: InventoryItem[]; _bid?: BotId };
   [ServerEvents.WINDOW_OPEN]: { user: string; window: WindowState; _bid?: BotId };
-  [ServerEvents.WINDOW_CLOSE]: { user: string; _bid?: BotId };
+  [ServerEvents.WINDOW_CLOSE]: { user: string; _bid?: BotId; windowId?: number };
   [ServerEvents.WINDOW_UPDATE]: { user: string; window: WindowState; _bid?: BotId };
   [ServerEvents.BOT_ERROR]: { id: BotId; error: string; eid?: number };
   [ServerEvents.SCRIPT_STATUS]: { user: string; name: string; status: "running" | "stopped" | "rejected"; detail?: string; _bid?: BotId };
-  [ServerEvents.SCRIPT_PROGRESS]: { user: string; path: (string | number)[]; action: string; loopIter?: number; _bid?: BotId };
+  [ServerEvents.SCRIPT_PROGRESS]: { user: string; path: (string | number)[]; action: string; loopIter?: number; durationMs?: number; _bid?: BotId };
   [ServerEvents.SCRIPT_ERROR]: { user: string; path: string | (string | number)[]; action: string; message: string; _bid?: BotId };
   [ServerEvents.SCRIPT_VARS]: { user: string; vars: Record<string, unknown>; _bid?: BotId };
   [ServerEvents.MONITOR_STATS]: { user: string; stats: Record<string, unknown>; _bid?: BotId };
@@ -697,7 +705,10 @@ export interface ClientToServerPayloads {
   [ClientCommands.BOT_STOP]: { id: BotId };
   [ClientCommands.BOT_CHAT]: { id: BotId; message: string };
   [ClientCommands.BOT_GOTO]: { id: BotId; x: number; y: number; z: number };
-  [ClientCommands.BOT_UPDATE]: { id: BotId; patch: Partial<BotConfigInput> };
+  [ClientCommands.BOT_UPDATE]: {
+    id: BotId;
+    patch: Partial<BotConfigInput> & { loginPassword?: string | null; clearLoginPassword?: boolean };
+  };
   [ClientCommands.BOT_CONFIG]: { id: BotId };
   // config：开启模块时随带的配置（引擎与 UI 实际都在收发，此前协议漏声明——严格按协议
   // 实现的客户端会带不了配置）
@@ -746,11 +757,6 @@ export interface DragonCoreInspection {
   lastError?: string;
 }
 
-export interface ScriptStep {
-  do: string;
-  [key: string]: unknown;
-}
-
 export interface ScriptTrigger {
   type:
     | "manual"
@@ -769,6 +775,8 @@ export interface ScriptTrigger {
 
 export interface BotScript {
   name: string;
+  enabled?: boolean;
+  description?: string;
   loop?: boolean;
   loopDelay?: number;
   trigger?: ScriptTrigger;
@@ -781,8 +789,11 @@ export interface BotScript {
 
 export interface ScriptSummary {
   name: string;
+  enabled?: boolean;
+  description?: string;
   trigger: ScriptTrigger;
   loop: boolean;
+  loopDelay?: number;
   stepCount: number;
   running: boolean;
   /** 适用服务器(host)；空=通用 */
@@ -791,33 +802,10 @@ export interface ScriptSummary {
   category?: string;
 }
 
-/** 引擎脚本引擎支持的全部 do 类型（白名单）。
- *  AI 生成结果按此校验，UI 积木调色板是它的子集——新增动作两端都从这里对账。 */
-export const SCRIPT_DO_TYPES = [
-  // 基础
-  "chat", "cmd", "whisper", "wait", "log", "note", "stop",
-  // 移动 / 视角
-  "goto", "goto_location", "goto_nearest", "return_home", "look", "look_at",
-  "hold", "sneak", "jump",
-  // 物品 / 方块
-  "equip", "equip_best_weapon", "equip_best_tool", "drop", "drop_all", "deposit",
-  "use_item", "swap_hands", "craft", "dig", "place",
-  // 战斗 / 交互
-  "attack", "interact",
-  // GUI 菜单
-  "wait_gui_item", "find_and_click_slot", "click_slot", "close_gui",
-  "mod_key", "mod_click", "mod_refresh", "dragoncore_key", "dragoncore_wait_gui",
-  // 等待
-  "wait_chat", "wait_until", "wait_spawn",
-  // 变量
-  "set_var", "math_var",
-  // 控制流
-  "if", "repeat", "while", "break_if", "run_script",
-] as const;
-
 /** 给 AI 的脚本规范文本（引擎直连生成与 UI「复制提示词」共用，单一事实源）。 */
 export const SCRIPT_SPEC = `脚本格式：
-{ "name":"...", "loop":false, "trigger":{"type":"manual"}, "steps":[ {"do":"chat","msg":"hi"}, {"do":"wait","s":2} ] }
+{ "name":"...", "enabled":true, "description":"可选说明", "loop":false, "loopDelay":0, "trigger":{"type":"manual"}, "steps":[ {"do":"chat","msg":"hi"}, {"do":"wait","s":2} ] }
+单步可选通用字段：disabled(true=临时禁用跳过)、cond(条件守卫)、retry(失败重试次数)、retryDelay(重试间隔秒)。
 可用 do（只能用以下列出的，禁止编造）：
 基础：chat(msg) cmd(cmd) whisper(player,msg) wait(s) log(msg) note(text，注释不执行) stop
 移动：goto(x,y,z) goto_location(name=已保存地点，自动执行该地点配置的前置指令/到达脚本，跨世界用它) goto_nearest(target=player/mob/名字,distance) return_home(回名为「家」的保存地点，没有则用追怪返回点) look(x,y,z) look_at(target) hold(key=forward/back/left/right/jump/sneak/sprint,s) sneak(active) jump
@@ -1061,6 +1049,7 @@ export interface BotSessionRecord {
   reason?: BotSessionEndReason | null;
   detail?: string | null;
   host?: string;
+  recovered?: boolean;
 }
 
 export interface BotSessionHistory {

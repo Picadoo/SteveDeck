@@ -51,6 +51,14 @@ test('validatePattern：可选量词序列 (a+)?(a+)?(a+)? 拒绝（审查补的
   assert.equal(validatePattern('(a+)?(b+)?(c+)?(d+)?$').ok, false);
 });
 
+test('validatePattern：歧义可选叠加 (a?a)+$、限制量词嵌套 (a{1,2})+$、反向引用拒绝，(?:...) 合法放行', () => {
+  assert.equal(validatePattern('^(a?a)+$').ok, false);
+  assert.equal(validatePattern('(a{1,2})+$').ok, false);
+  assert.equal(validatePattern('(a)\\1+').ok, false);
+  assert.equal(validatePattern('(?:abc)+').ok, true);
+  assert.equal(validatePattern('((?:ab))+').ok, true);
+});
+
 test('validatePattern：语法非法拒绝', () => {
   assert.equal(validatePattern('(unclosed').ok, false);
   assert.equal(validatePattern('[z-a]').ok, false); // 字符类区间反序（各 V8 版本都稳定报错）

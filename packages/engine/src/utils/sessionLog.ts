@@ -5,6 +5,7 @@ export const MAX_SESSIONS_PER_BOT = 100;
 
 export interface PersistedSessionLogs {
   updatedAt: number;
+  lastSeenByBot?: Record<string, number>;
   bots: Record<string, BotSessionRecord[]>;
 }
 
@@ -36,16 +37,18 @@ function cloneRecord(r: BotSessionRecord, now?: number): BotSessionRecord {
     detail: r.detail ?? null,
   };
   if (r.host) out.host = r.host;
+  if (r.recovered) out.recovered = true;
   return out;
 }
 
 /**
  * 统计并持久化每个机器人的上下线会话流水（最新在前，单账号上限 100 条）。
- * 启动加载若遇到未闭合记录，说明上次引擎异常退出/重启，会自动按上次快照时间补齐下线记录。
+ * 启动加载若遇到未闭合记录，说明上次引擎异常退出/重启，会优先采用每只 Bot 最近的活跃心跳时间补齐下线记录。
  */
 export class SessionLogTracker {
   private readonly nowFn: () => number;
   private sessions = new Map<string, BotSessionRecord[]>();
+  private lastSeenByBot = new Map<string, number>();
   private dirty = false;
 
   constructor(opts?: { now?: () => number; initial?: PersistedSessionLogs | null }) {
@@ -55,10 +58,15 @@ export class SessionLogTracker {
       typeof initial?.updatedAt === "number" && Number.isFinite(initial.updatedAt) && initial.updatedAt > 0
         ? initial.updatedAt
         : this.nowFn();
+    const savedLastSeen =
+      initial?.lastSeenByBot && typeof initial.lastSeenByBot === "object" ? initial.lastSeenByBot : {};
 
     if (initial?.bots && typeof initial.bots === "object") {
       for (const [botId, rawList] of Object.entries(initial.bots)) {
         if (!Array.isArray(rawList) || rawList.length === 0) continue;
+        const botLastSeenRaw = Object.hasOwn(savedLastSeen, botId) ? Number(savedLastSeen[botId]) : NaN;
+        const botLastSeen =
+          Number.isFinite(botLastSeenRaw) && botLastSeenRaw > 0 ? botLastSeenRaw : updatedAt;
         const cleaned: BotSessionRecord[] = [];
         for (const raw of rawList) {
           if (!raw || typeof raw !== "object") continue;
@@ -72,7 +80,7 @@ export class SessionLogTracker {
             typeof raw.detail === "string" && raw.detail ? raw.detail.slice(0, 200) : null;
 
           if (raw.offlineAt === null || raw.offlineAt === undefined) {
-            const offlineAt = Math.max(onlineAt, updatedAt);
+            const offlineAt = Math.max(onlineAt, botLastSeen);
             const rec: BotSessionRecord = {
               id,
               onlineAt,
@@ -80,6 +88,7 @@ export class SessionLogTracker {
               durationSec: Math.max(0, Math.floor((offlineAt - onlineAt) / 1000)),
               reason: "restart",
               detail: "引擎异常中断",
+              recovered: true,
             };
             if (host) rec.host = host;
             cleaned.push(rec);
@@ -99,6 +108,7 @@ export class SessionLogTracker {
               detail,
             };
             if (host) rec.host = host;
+            if ((raw as Partial<BotSessionRecord>).recovered) rec.recovered = true;
             cleaned.push(rec);
           }
           if (cleaned.length >= MAX_SESSIONS_PER_BOT) break;
@@ -135,8 +145,26 @@ export class SessionLogTracker {
       list.length = MAX_SESSIONS_PER_BOT;
     }
     this.sessions.set(botId, list);
+    this.lastSeenByBot.set(botId, at);
     this.dirty = true;
     return cloneRecord(rec);
+  }
+
+  /** 周期性刷新在线机器人最后存活时间，防止进程异常退出后仅恢复到上线初期。 */
+  touchOnline(botIds: string[], now = this.nowFn()): boolean {
+    let touched = false;
+    for (const botId of botIds) {
+      const list = this.sessions.get(botId);
+      const open = list?.find((r) => r.offlineAt === null);
+      if (!open) continue;
+      const prev = this.lastSeenByBot.get(botId) ?? open.onlineAt;
+      if (now > prev) {
+        this.lastSeenByBot.set(botId, now);
+        this.dirty = true;
+        touched = true;
+      }
+    }
+    return touched;
   }
 
   recordOffline(
@@ -155,6 +183,7 @@ export class SessionLogTracker {
     open.durationSec = Math.max(0, Math.floor((offlineAt - open.onlineAt) / 1000));
     open.reason = normalizeReason(reason, "disconnect");
     open.detail = detail ? String(detail).slice(0, 200) : null;
+    this.lastSeenByBot.delete(botId);
     this.dirty = true;
     return true;
   }
@@ -167,7 +196,7 @@ export class SessionLogTracker {
     let closed = 0;
     const normalizedReason = normalizeReason(reason, "restart");
     const safeDetail = detail ? String(detail).slice(0, 200) : null;
-    for (const list of this.sessions.values()) {
+    for (const [botId, list] of this.sessions.entries()) {
       for (const r of list) {
         if (r.offlineAt === null) {
           const offlineAt = Math.max(r.onlineAt, at);
@@ -175,6 +204,7 @@ export class SessionLogTracker {
           r.durationSec = Math.max(0, Math.floor((offlineAt - r.onlineAt) / 1000));
           r.reason = normalizedReason;
           r.detail = safeDetail;
+          this.lastSeenByBot.delete(botId);
           closed++;
         }
       }
@@ -210,6 +240,7 @@ export class SessionLogTracker {
   }
 
   removeBot(botId: string): boolean {
+    this.lastSeenByBot.delete(botId);
     if (this.sessions.delete(botId)) {
       this.dirty = true;
       return true;
@@ -219,11 +250,21 @@ export class SessionLogTracker {
 
   snapshotForDisk(now = this.nowFn()): PersistedSessionLogs {
     const bots: Record<string, BotSessionRecord[]> = {};
+    const lastSeenByBot: Record<string, number> = {};
     for (const [id, list] of this.sessions.entries()) {
       if (list.length === 0) continue;
       bots[id] = list.map((r) => cloneRecord(r));
+      const hasOpen = list.some((r) => r.offlineAt === null);
+      if (hasOpen) {
+        const ts = this.lastSeenByBot.get(id);
+        if (ts) lastSeenByBot[id] = ts;
+      }
     }
-    return { updatedAt: now, bots };
+    return {
+      updatedAt: now,
+      ...(Object.keys(lastSeenByBot).length > 0 ? { lastSeenByBot } : {}),
+      bots,
+    };
   }
 
   isDirty(): boolean {

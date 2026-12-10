@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Play, Square, Save, Trash2, FileCode2, AlertTriangle, Pin } from "lucide-react";
 import { Button, Input } from "@/components/ui/primitives";
 import { cmd } from "@/lib/engine";
@@ -18,23 +18,68 @@ for (let i = 0; i < 4 && !api.stopped; i++) {
 }
 log("完成");`;
 
+const JS_SNIPPETS: { key: string; label: string; code: string }[] = [
+  { key: "basic", label: "基础：坐标移动与状态", code: SAMPLE },
+  {
+    key: "chat-watch",
+    label: "监听：聊天关键词自动回复",
+    code: `// 经 api.on 注册的事件会在脚本停止时自动解绑回收
+api.on("messagestr", (msg) => {
+  if (api.stopped) return;
+  if (msg.includes("在吗")) {
+    log("收到询问：" + msg);
+    chat("我在挂机中~");
+  }
+});
+log("已开始监听聊天，点击「停止」可退出");
+while (!api.stopped) {
+  await sleep(1000);
+}`,
+  },
+  {
+    key: "container",
+    label: "巡检：统计背包并开箱存物",
+    code: `const obs = api.observe();
+log("当前背包已用槽位：" + JSON.stringify(obs?.inventorySlots));
+// 填写箱子坐标后取消下方注释：
+// const win = await api.openContainer(100, 64, -200);
+// if (win) {
+//   for (const item of bot.inventory.items()) {
+//     await bot.currentWindow.deposit(item.type, item.metadata, item.count);
+//   }
+//   api.closeWindow();
+// }`,
+  },
+  {
+    key: "steps",
+    label: "联动：复用内置积木步骤试跑",
+    code: `// 把声明式积木步骤作为临时草稿运行（自动带寻路/GUI等待/安全过滤）
+api.runSteps([
+  { do: "equip_best_weapon" },
+  { do: "chat", msg: "准备完毕，开始巡检" },
+  { do: "wait", s: 2 },
+], "JS联动步骤");`,
+  },
+];
+
 export default function CustomJsPanel({ bot }: { bot: BotSummary }) {
   const pushToast = useStore((s) => s.pushToast);
   const [list, setList] = useState<{ name: string; pinned: boolean; updatedAt: number | null }[]>([]);
   const [name, setName] = useState("");
   const [code, setCode] = useState(SAMPLE);
-  // 删除两段确认：记录「待确认删除」的脚本名，2.5s 内再点才删（hook 不能进 map 循环，用单状态）
+  // 删除两段确认：记录「待确认删除」的脚本名，2.5s 内再点才删
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
   const confirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // 脏判断基线：上次 load/save 时的代码（初始为示例代码）；与当前不同即「有未保存修改」
+  // 脏判断基线：上次 load/save 时的代码
   const baseline = useRef<string | null>(SAMPLE);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const running = !!bot.modules.script && bot.modules.script.startsWith("JS:");
   const runningName = running ? bot.modules.script!.slice(3) : null;
 
   async function refresh(alive?: () => boolean) {
     const r = await cmd.js.list(bot.id);
-    if (alive && !alive()) return; // UIFEAT-9：卸载/切 bot 后不再 setState
+    if (alive && !alive()) return;
     if (r.ok && Array.isArray(r.data)) setList(r.data);
   }
   useEffect(() => {
@@ -46,10 +91,8 @@ export default function CustomJsPanel({ bot }: { bot: BotSummary }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bot.id]);
 
-  // 覆盖确认走两段式 toast 而非 window.confirm（部分 WebView 的原生 confirm 恒 falsy，会卡死流程）
   const loadArm = useRef<{ name: string; at: number } | null>(null);
   async function load(n: string) {
-    // 覆盖未保存的修改前先确认（编辑了半天点别的脚本一键蒸发是重灾区）
     if (baseline.current !== null && code !== baseline.current) {
       const arm = loadArm.current;
       if (!arm || arm.name !== n || Date.now() - arm.at > 3000) {
@@ -68,6 +111,41 @@ export default function CustomJsPanel({ bot }: { bot: BotSummary }) {
       pushToast(r.error || `加载「${n}」失败`, "error");
     }
   }
+
+  const snippetArm = useRef<{ key: string; at: number } | null>(null);
+  function pickSnippet(key: string) {
+    const snip = JS_SNIPPETS.find((x) => x.key === key);
+    if (!snip) return;
+    if (baseline.current !== null && code !== baseline.current && code.trim() !== "") {
+      const arm = snippetArm.current;
+      if (!arm || arm.key !== key || Date.now() - arm.at > 3000) {
+        snippetArm.current = { key, at: Date.now() };
+        pushToast(`当前代码有未保存修改——3 秒内再选一次「${snip.label}」将覆盖编辑器`, "info");
+        return;
+      }
+    }
+    snippetArm.current = null;
+    setCode(snip.code);
+    baseline.current = snip.code;
+    pushToast(`已载入模板：${snip.label}`, "success");
+  }
+
+  function handleCodeKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key !== "Tab") return;
+    e.preventDefault();
+    const ta = e.currentTarget;
+    const start = ta.selectionStart ?? 0;
+    const end = ta.selectionEnd ?? start;
+    const next = `${code.slice(0, start)}  ${code.slice(end)}`;
+    setCode(next);
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.selectionStart = start + 2;
+        textareaRef.current.selectionEnd = start + 2;
+      }
+    });
+  }
+
   async function save() {
     if (!name.trim()) return pushToast("请填写脚本名", "error");
     const r = await cmd.js.save(bot.id, name.trim(), code);
@@ -126,10 +204,18 @@ export default function CustomJsPanel({ bot }: { bot: BotSummary }) {
               <button type="button" onClick={() => load(s.name)} className="flex items-center gap-1 hover:text-accent">
                 <FileCode2 className="h-3 w-3" /> {s.name}
               </button>
-              <button type="button" onClick={() => togglePin(s.name, !s.pinned)} title={s.pinned ? "取消置顶" : "置顶到模块页一键开关"}>
+              <button
+                type="button"
+                onClick={() => togglePin(s.name, !s.pinned)}
+                title={s.pinned ? "取消置顶" : "置顶到模块页一键开关"}
+              >
                 <Pin className={cn("h-3 w-3", s.pinned ? "fill-accent text-accent" : "text-muted opacity-50 hover:opacity-100")} />
               </button>
-              <button type="button" onClick={() => requestDel(s.name)} title={confirmDel === s.name ? "再点一次确认删除" : "删除"}>
+              <button
+                type="button"
+                onClick={() => requestDel(s.name)}
+                title={confirmDel === s.name ? "再点一次确认删除" : "删除"}
+              >
                 {confirmDel === s.name ? (
                   <span className="text-[10px] font-medium text-danger">确认?</span>
                 ) : (
@@ -141,28 +227,50 @@ export default function CustomJsPanel({ bot }: { bot: BotSummary }) {
         </div>
       )}
 
-      <div className="flex gap-2">
-        <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="脚本名（用于保存/运行）" />
-        <Button size="sm" variant="secondary" onClick={save}>
+      <div className="flex flex-wrap gap-2">
+        <Input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="脚本名（用于保存/运行）"
+          className="min-w-[160px] flex-1"
+        />
+        <select
+          value=""
+          onChange={(e) => {
+            if (e.target.value) pickSnippet(e.target.value);
+          }}
+          className="h-9 rounded-lg border border-border bg-surface px-2 text-xs text-muted outline-none focus:ring-2 focus:ring-accent/50"
+          title="插入常用代码模板"
+        >
+          <option value="">插入模板…</option>
+          {JS_SNIPPETS.map((sn) => (
+            <option key={sn.key} value={sn.key}>
+              {sn.label}
+            </option>
+          ))}
+        </select>
+        <Button type="button" size="sm" variant="secondary" onClick={save}>
           <Save className="h-3.5 w-3.5" /> 保存
         </Button>
         {running ? (
-          <Button size="sm" variant="secondary" onClick={stop}>
+          <Button type="button" size="sm" variant="secondary" onClick={stop}>
             <Square className="h-3.5 w-3.5" /> 停止
           </Button>
         ) : (
-          <Button size="sm" variant="primary" disabled={!bot.online} onClick={run}>
+          <Button type="button" size="sm" variant="primary" disabled={!bot.online} onClick={run}>
             <Play className="h-3.5 w-3.5" /> 运行
           </Button>
         )}
       </div>
 
       <textarea
+        ref={textareaRef}
         value={code}
         onChange={(e) => setCode(e.target.value)}
+        onKeyDown={handleCodeKeyDown}
         spellCheck={false}
         className="h-72 w-full resize-y rounded-lg border border-border bg-surface-2/50 p-3 font-mono text-xs leading-relaxed outline-none focus:border-accent"
-        placeholder="// JavaScript…（可 await）"
+        placeholder="// JavaScript…（可 await，支持 Tab 缩进）"
       />
 
       {running && (
@@ -181,7 +289,10 @@ export default function CustomJsPanel({ bot }: { bot: BotSummary }) {
           <Doc k="api.stopped" v="是否被停止（循环里判断）" />
           <Doc k="api.pos()" v="当前坐标 Vec3" />
           <Doc k="api.health()" v="{ health, food }" />
-          <Doc k="await api.goto(x,y,z,range?)" v="寻路前往" />
+          <Doc k="await api.goto(x,y,z,range?,ms?)" v="轻量 2.5D 寻路 + 超时保护" />
+          <Doc k="api.stopGoto()" v="立即停止寻路" />
+          <Doc k="api.runSteps(steps, label?)" v="临时试跑一段积木步骤" />
+          <Doc k="api.on / once / setInterval" v="受控监听与定时器（停止自动回收）" />
           <Doc k="await api.openContainer(x,y,z)" v="打开容器，返回窗口" />
           <Doc k="await api.clickSlot(slot,btn?,mode?)" v="点击当前窗口槽位" />
           <Doc k="api.closeWindow()" v="关闭窗口" />

@@ -122,7 +122,9 @@ module.exports = (botInstance) => {
                     } catch (_e) {
                         throw Error('NPC 不可达，已停止');
                     } finally {
-                        try { botInstance.clearPathfinderGoal?.(); } catch (_e2) { /* ignore */ }
+                        try {
+                            if (bot.pathfinder?.goal === nearGoal) bot.pathfinder.setGoal(null);
+                        } catch (_e2) { /* ignore */ }
                     }
                     if (!bot.entity || !bot.entities[target.id] || bot.entity.position.distanceTo(target.position) > 3.5) {
                         throw Error('未靠近 NPC，未发送交互');
@@ -133,7 +135,9 @@ module.exports = (botInstance) => {
                     } catch (_e) {
                         /* 走不到也尝试直接交互，停下别再推进 */
                     } finally {
-                        try { botInstance.clearPathfinderGoal?.(); } catch (_e2) { /* ignore */ }
+                        try {
+                            if (bot.pathfinder?.goal === nearGoal) bot.pathfinder.setGoal(null);
+                        } catch (_e2) { /* ignore */ }
                     }
                 }
             }
@@ -174,12 +178,15 @@ module.exports = (botInstance) => {
         if (dist > 4.2) {
             const { goals } = require('mineflayer-pathfinder');
             const gotoWithTimeout = require('../utils/gotoWithTimeout');
+            const nearGoal = new goals.GoalNear(x, y, z, 3);
             try {
-                await gotoWithTimeout(bot, new goals.GoalNear(x, y, z, 3), 10000, { botInstance, noDig: true });
+                await gotoWithTimeout(bot, nearGoal, 10000, { botInstance, noDig: true });
             } catch (_e) {
                 throw new Error('目标方块不可达，已停止');
             } finally {
-                try { botInstance.clearPathfinderGoal?.(); } catch (_e2) { /* ignore */ }
+                try {
+                    if (bot.pathfinder?.goal === nearGoal) bot.pathfinder.setGoal(null);
+                } catch (_e2) { /* ignore */ }
             }
             if (!bot.entity || bot.entity.position.distanceTo(center) > 4.8) {
                 throw new Error('距离方块过远，未能走近');

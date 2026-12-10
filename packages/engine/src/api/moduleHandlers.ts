@@ -1,5 +1,5 @@
 import type { Server as IOServer, Socket } from "socket.io";
-import { ClientCommands, type CommandAck, type BotSettings } from "@mcbot/protocol";
+import { ClientCommands, type CommandAck, type BotSettings, validateBotScript } from "@mcbot/protocol";
 import { botManager } from "../botManager";
 import { type Ack, ok, fail } from "./ack";
 import type { BotInstance } from "../types/botInstance";
@@ -49,6 +49,49 @@ function sanitizeCombatConfig(prev: any, config: any): any {
 
 /** 注册全部功能模块的命令（开关 / 配置 / 动作）。 */
 export function registerModuleHandlers(_io: IOServer, socket: Socket): void {
+  const socketControlBots = new Set<string>();
+  const socketId = socket.id || "default";
+
+  socket.on("disconnect", () => {
+    // P1-17：控制端断开后释放其持有的手动移动键，避免机器人持续按原方向移动
+    for (const botId of socketControlBots) {
+      const inst = botManager.getInstance(botId);
+      if (!inst) continue;
+      const statesMap = inst._manualControlStates;
+      const ownedKeys = statesMap?.get(socketId);
+      statesMap?.delete(socketId);
+      const stillHeld = new Set<string>();
+      if (statesMap) {
+        for (const keys of statesMap.values()) {
+          for (const k of keys) stillHeld.add(k);
+        }
+      }
+      inst._manualControlActive = stillHeld.size > 0;
+      if (ownedKeys && ownedKeys.size > 0) {
+        for (const k of ownedKeys) {
+          if (stillHeld.has(k)) continue;
+          try {
+            if (inst.rawMoveEnabled) {
+              inst.setRawControl?.({ [k]: false });
+            } else {
+              inst.bot?.setControlState?.(k, false);
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      if (!inst._manualControlActive && inst.rawMoveEnabled) {
+        try {
+          inst.stopRawMove?.();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    socketControlBots.clear();
+  });
+
   socket.on(
     ClientCommands.MODULE_TOGGLE,
     (
@@ -190,10 +233,18 @@ export function registerModuleHandlers(_io: IOServer, socket: Socket): void {
         }
         return;
       }
+      if (module === "script") {
+        try {
+          ack?.(handleScriptAction(id, action, args));
+        } catch (e: any) {
+          ack?.(fail(String(e?.message ?? e)));
+        }
+        return;
+      }
       const inst = botManager.getInstance(id);
       if (!inst) return ack?.(fail("机器人不存在"));
       try {
-        ack?.(await dispatchAction(inst, id, module, action, args));
+        ack?.(await dispatchAction(inst, id, module, action, args, socketId, socketControlBots));
       } catch (e: any) {
         ack?.(fail(String(e?.message ?? e)));
       }
@@ -207,6 +258,8 @@ function dispatchAction(
   module: string,
   action: string,
   args: any,
+  socketId = "default",
+  socketControlBots?: Set<string>,
 ): CommandAck | Promise<CommandAck> {
   switch (`${module}:${action}`) {
     // ===== 一键停止所有主动行为（脚本 + 模块 + 移动），保留定时脚本 =====
@@ -238,9 +291,12 @@ function dispatchAction(
         .catch((e: any) => fail(String(e?.message ?? e)));
     case "window:close":
       inst.recorder?.note?.("window_close", {});
-      return ok({ closed: inst.closeGui?.() ?? false });
+      return ok({
+        closed: inst.closeGui?.(args.windowId === undefined ? undefined : Number(args.windowId)) ?? false,
+      });
     case "window:openAt":
       if (typeof inst.openContainerAt !== "function") return fail("机器人离线或当前模式不支持容器操作");
+      inst.markManualGuiIntent?.();
       return inst
         .openContainerAt(Number(args.x), Number(args.y), Number(args.z))
         .then((w: any) => ok(w))
@@ -358,24 +414,42 @@ function dispatchAction(
       persistSettings(id, s => { (s as any).dragonCore = profile; });
       return ok(require('../modules/dragoncore/runtime').getDragonCore(inst).inspect());
     }
-    case "dragoncore:key":
-      return ok(require('../modules/mod_menu_key').pressDragonKey(inst, args.key));
+    case "dragoncore:key": {
+      const res = require('../modules/mod_menu_key').pressDragonKey(inst, args.key);
+      inst.recorder?.note?.("dragoncore_key", { key: String(args.key || "") });
+      return ok(res);
+    }
     case "dragoncore:waitGui":
       return require('../modules/dragoncore/runtime').getDragonCore(inst).waitForGui({
         name: args.name, afterRevision: args.afterRevision, timeoutMs: args.timeoutMs,
       }).then(ok);
     case "dragoncore:open":
-      return require('../modules/mod_menu_key').pressMenuKey(inst, 'dragoncore', args.key).then(ok);
+      return require('../modules/mod_menu_key').pressMenuKey(inst, 'dragoncore', args.key).then((r: any) => {
+        inst.recorder?.note?.("mod_key", { provider: "dragoncore", key: String(args.key || "T") });
+        return ok(r);
+      });
     case "dragoncore:click":
       return require('../modules/mod_menu_key').pressMenuKey(inst, 'dragoncore', 'T', {
         token: args.token, buttonId: args.buttonId, slotKey: args.slotKey, mouse: args.mouse,
-      }).then(ok);
+      }).then((r: any) => {
+        inst.recorder?.note?.("mod_click", { label: r?.clicked || "", slotKey: args.slotKey, mouse: args.mouse });
+        return ok(r);
+      });
     case "dragoncore:refresh":
       return require('../modules/mod_menu_key').pressMenuKey(inst, 'dragoncore', 'T', { token: args.token, refresh: true }).then(ok);
     case "modkey:press":
-      return require('../modules/mod_menu_key').pressMenuKey(inst, args.provider || 'vexview', args.key || 'G').then(ok);
+      return require('../modules/mod_menu_key').pressMenuKey(inst, args.provider || 'vexview', args.key || 'G').then((r: any) => {
+        inst.recorder?.note?.("mod_key", {
+          provider: String(r?.provider || args.provider || "vexview"),
+          key: String(r?.key || args.key || "G"),
+        });
+        return ok(r);
+      });
     case "modkey:click":
-      return require('../modules/mod_menu_key').pressMenuKey(inst, 'dragoncore', 'T', { token: args.token, buttonId: args.buttonId, slotKey: args.slotKey, mouse: args.mouse }).then(ok);
+      return require('../modules/mod_menu_key').pressMenuKey(inst, 'dragoncore', 'T', { token: args.token, buttonId: args.buttonId, slotKey: args.slotKey, mouse: args.mouse }).then((r: any) => {
+        inst.recorder?.note?.("mod_click", { label: r?.clicked || "", slotKey: args.slotKey, mouse: args.mouse });
+        return ok(r);
+      });
     case "modkey:refresh":
       return require('../modules/mod_menu_key').pressMenuKey(inst, 'dragoncore', 'T', { token: args.token, refresh: true }).then(ok);
     case "fishing:stats":
@@ -481,8 +555,12 @@ function dispatchAction(
       return ok(inst.scanNearbyNPCs?.() ?? []);
     case "npc:interact":
       if (typeof inst.interactWithNPC !== "function") return fail("机器人离线或交互模块未就绪");
+      inst.markManualGuiIntent?.();
       return Promise.resolve(inst.interactWithNPC(String(args.id ?? args.name ?? "")))
-        .then((res: any) => ok(res))
+        .then((res: any) => {
+          inst.recorder?.note?.("interact", { target: res?.label || String(args.name ?? args.id ?? "") });
+          return ok(res);
+        })
         .catch((e: any) => fail(String(e?.message ?? e)));
     case "entity:attack":
       if (typeof inst.attackEntityById !== "function") return fail("机器人离线或攻击模块未就绪");
@@ -493,6 +571,7 @@ function dispatchAction(
       const bx = Number(args.x), by = Number(args.y), bz = Number(args.z);
       if (![bx, by, bz].every(Number.isFinite)) return fail("方块坐标无效");
       if (typeof inst.interactWithBlock !== "function") return fail("机器人离线或交互模块未就绪");
+      inst.markManualGuiIntent?.();
       return Promise.resolve(inst.interactWithBlock(Math.floor(bx), Math.floor(by), Math.floor(bz)))
         .then((res: any) => ok(res))
         .catch((e: any) => fail(String(e?.message ?? e)));
@@ -508,6 +587,8 @@ function dispatchAction(
     }
     case "move:stop":
       try {
+        inst._manualControlStates?.clear();
+        inst._manualControlActive = false;
         inst.clearPathfinderGoal?.();
         inst.bot?.clearControlStates?.();
         inst.stopRawMove?.(); // 直接移动模式：停掉坐标包循环、恢复物理
@@ -525,6 +606,28 @@ function dispatchAction(
       } catch {
         /* ignore */
       }
+      if (!inst._manualControlStates) inst._manualControlStates = new Map();
+      let held = inst._manualControlStates.get(socketId);
+      if (!held) {
+        held = new Set();
+        inst._manualControlStates.set(socketId, held);
+      }
+      for (const s of ["forward", "back", "left", "right", "jump", "sprint", "sneak"]) {
+        if (s in args) {
+          if (args[s]) held.add(s);
+          else held.delete(s);
+        }
+      }
+      let anyHeld = false;
+      for (const set of inst._manualControlStates.values()) {
+        if (set.size > 0) {
+          anyHeld = true;
+          break;
+        }
+      }
+      inst._manualControlActive = anyHeld;
+      socketControlBots?.add(id);
+
       // 模组服：物理算不动 → 走「直接坐标包移动」（同一套 UI 控制，引擎侧透明切换）
       if (inst.rawMoveEnabled) {
         try {
@@ -548,14 +651,26 @@ function dispatchAction(
     case "move:turn": {
       const b = inst.bot;
       if (!b?.entity) return fail("机器人离线");
-      // args.yaw 给定 = 绝对朝向（camera-relative 操控，让史蒂夫面朝相机方向，pitch 不变）；
-      // 否则 dyaw/dpitch = 相对转身（拖拽转视线）
-      const yaw =
-        typeof args.yaw === "number" ? args.yaw : b.entity.yaw + (Number(args.dyaw) || 0);
-      const pitch =
-        typeof args.yaw === "number"
-          ? b.entity.pitch
-          : Math.max(-Math.PI / 2, Math.min(Math.PI / 2, b.entity.pitch + (Number(args.dpitch) || 0)));
+      const baseYaw = Number.isFinite(b.entity.yaw) ? Number(b.entity.yaw) : 0;
+      const basePitch = Number.isFinite(b.entity.pitch) ? Number(b.entity.pitch) : 0;
+      let rawYaw: number;
+      let rawPitch: number;
+      if (args.yaw !== undefined) {
+        const absYaw = Number(args.yaw);
+        if (!Number.isFinite(absYaw)) return fail("转向角度无效");
+        rawYaw = absYaw;
+        rawPitch = basePitch;
+      } else {
+        const dyaw = args.dyaw === undefined ? 0 : Number(args.dyaw);
+        const dpitch = args.dpitch === undefined ? 0 : Number(args.dpitch);
+        if (!Number.isFinite(dyaw) || !Number.isFinite(dpitch)) return fail("转向增量无效");
+        const clampedDyaw = Math.max(-Math.PI * 2, Math.min(Math.PI * 2, dyaw));
+        const clampedDpitch = Math.max(-Math.PI, Math.min(Math.PI, dpitch));
+        rawYaw = baseYaw + clampedDyaw;
+        rawPitch = basePitch + clampedDpitch;
+      }
+      const yaw = Math.atan2(Math.sin(rawYaw), Math.cos(rawYaw));
+      const pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, rawPitch));
       try {
         b.look(yaw, pitch, false);
       } catch {
@@ -575,6 +690,7 @@ function dispatchAction(
           if (target) b.attack(target); // swingArm 只有动画，攻击还需要 use_entity 包
           else b.swingArm?.("right");
         } else if (act === "use") {
+          inst.markManualGuiIntent?.();
           const target = b.entityAtCursor?.(3);
           if (target) {
             return Promise.resolve(b.activateEntity(target))
@@ -912,5 +1028,53 @@ async function handleRulePackAction(id: string, action: string, args: any): Prom
     }
     default:
       return fail(`未知规则包操作: ${action}`);
+  }
+}
+
+function handleScriptAction(id: string, action: string, args: any): CommandAck {
+  switch (action) {
+    case "toggle": {
+      const name = typeof args?.name === "string" ? args.name.trim() : "";
+      if (!name || FORBIDDEN_KEYS.has(name)) return fail("脚本名非法");
+      const lib = botManager.loadScripts();
+      if (!Object.hasOwn(lib, name)) return fail(`脚本不存在: ${name}`);
+      const enabled = args?.enabled !== false;
+      lib[name] = { ...lib[name], enabled };
+      botManager.saveScripts(lib);
+      botManager.eachInstance((inst) => inst.preloadScripts?.(lib));
+      return ok({ name, enabled });
+    }
+    case "validate": {
+      const lib = botManager.loadScripts();
+      const knownScripts = Object.keys(lib);
+      const inst = id ? botManager.getInstance(id) : undefined;
+      const cfg = id ? botManager.getConfig(id) : undefined;
+      const rawLocs = inst?.savedLocations || cfg?.settings?.savedLocations || [];
+      const knownLocations = Array.isArray(rawLocs)
+        ? rawLocs.map((l: any) => String(l?.name || "")).filter(Boolean)
+        : [];
+      return ok(validateBotScript(args?.script, { knownLocations, knownScripts }));
+    }
+    case "testRun": {
+      const inst = botManager.getInstance(id);
+      if (!inst?.runSteps || !inst.bot?.entity) return fail("机器人需在线才能试跑脚本");
+      const steps = args?.steps;
+      if (!Array.isArray(steps) || steps.length === 0 || steps.length > 2000) {
+        return fail("试跑步骤数量无效（需 1-2000 步）");
+      }
+      if (!steps.every((s: any) => s && typeof s === "object" && typeof s.do === "string")) {
+        return fail("试跑步骤格式无效（每步需含 do 字段）");
+      }
+      const label = String(args?.name || "试跑草稿").trim().slice(0, 80) || "试跑草稿";
+      const res = inst.runSteps(steps, label, { draft: true });
+      return res?.success ? ok({ started: true }) : fail(res?.error || "试跑启动失败");
+    }
+    case "trace": {
+      const inst = botManager.getInstance(id);
+      if (!inst) return fail("机器人不存在");
+      return ok(inst.getScriptRuntimeSnapshot?.() ?? null);
+    }
+    default:
+      return fail(`未知脚本操作: ${action}`);
   }
 }

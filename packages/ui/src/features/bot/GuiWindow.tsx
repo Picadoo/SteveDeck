@@ -37,21 +37,22 @@ export default function GuiWindow({ bot }: { bot: BotSummary }) {
     setManualMinimized(false);
   }, [bot.id, hasWin]);
 
-  // 刷新/切换账号后自动恢复：若服务端此刻有打开的窗口，拉回来更新前端状态
-  // （预览是静态构建包，刷新会丢失前端窗口状态；服务端的窗口仍在）
+  // 离线清空旧窗口状态；上线/切换号后主动拉取最新快照，避免重连后跳过同步或关闭旧界面
   useEffect(() => {
-    if (!bot.online) return;
+    if (!bot.online) {
+      useStore.getState().setWindow(bot.id, null);
+      if (bot.username) useStore.getState().setWindow(bot.username, null);
+      return;
+    }
     let cancelled = false;
     (async () => {
-      if (useStore.getState().windows[bot.id]) return; // 已有则不覆盖
       const r = await cmd.window.get(bot.id);
-      if (!cancelled && r.ok && r.data) useStore.getState().setWindow(bot.id, r.data);
+      if (!cancelled && r.ok) useStore.getState().setWindow(bot.id, r.data ?? null);
     })();
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bot.id, bot.online]);
+  }, [bot.id, bot.username, bot.online]);
 
   // UIFEAT-6：hover 每像素 setState（+ItemTip 重算布局）→ rAF 合并到每帧最多一次。
   const hoverRafRef = useRef<number | null>(null);
@@ -99,7 +100,7 @@ export default function GuiWindow({ bot }: { bot: BotSummary }) {
   const setWin = useStore.getState().setWindow;
   const closeGameWindow = () => {
     doClose();
-    cmd.window.close(bot.id);
+    cmd.window.close(bot.id, win?.id);
     setWin(bot.id, null);
   };
   const confirmCloseAuto = useConfirmClick(closeGameWindow, 2500, `${bot.id}:${win?.id ?? ""}`);

@@ -10,16 +10,26 @@ export default function ViewerModal({
   open,
   onClose,
   onOpenNearby,
+  onWalkChange,
 }: {
   bot: BotSummary;
   open: boolean;
   onClose: () => void;
   onOpenNearby?: (tab: NearbyTab) => void;
+  onWalkChange?: (walking: boolean) => void;
 }) {
   if (!open) return null;
   return (
     <Modal open={open} onClose={onClose} title={`${bot.username} · 实时视角`} size="full">
-      <Viewer bot={bot} popout autoStart paused={false} onOpenNearby={onOpenNearby} frameClass="h-[clamp(300px,62vh,820px)]" />
+      <Viewer
+        bot={bot}
+        popout
+        autoStart
+        paused={false}
+        onOpenNearby={onOpenNearby}
+        onWalkChange={onWalkChange}
+        frameClass="h-[clamp(300px,62vh,820px)]"
+      />
       {/* 放大时底部快捷指令条被遮住，这里补一份——边看边一键发常用命令 */}
       <div className="mt-2">
         <QuickCommands bot={bot} />

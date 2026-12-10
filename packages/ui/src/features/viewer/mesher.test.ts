@@ -1,7 +1,14 @@
 import zlib from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { inflateRaw } from "./inflate";
-import { decodeChunkPacket, decodePalette, SHAPE_CUBE, SHAPE_LIQUID, VoxelWorldStore } from "./mesher";
+import {
+  decodeChunkPacket,
+  decodePalette,
+  SHAPE_CUBE,
+  SHAPE_CUTOUT,
+  SHAPE_LIQUID,
+  VoxelWorldStore,
+} from "./mesher";
 
 describe("viewer inflateRaw", () => {
   it("准确解压 stored / fixed / dynamic deflateRaw 数据", () => {
@@ -128,5 +135,45 @@ describe("viewer mesher", () => {
     // c00 sy=16 的 (15,0,5) 与 -Y 相邻 → 剔除 1 个面，剩 5 面 = 30 索引
     const m00Top = store.buildSectionMesh(0, 16, 0);
     expect(m00Top!.opaqueIndices.length).toBe(30);
+  });
+
+  it("高密度 Cutout section 超过 16 位顶点上限时分批输出而不丢面或溢出 Uint16（P2-32）", () => {
+    const store = new VoxelWorldStore();
+    const buf = new Uint8Array(24);
+    const dv = new DataView(buf.buffer);
+    dv.setUint16(12, 10, true);
+    dv.setUint16(14, 10, true);
+    dv.setUint16(16, 10, true);
+    buf[18] = SHAPE_CUTOUT;
+    buf[20] = 255;
+    buf[21] = 255;
+    buf[22] = 255;
+    store.setPalette(decodePalette(buf));
+
+    // 16x16x16 全填树叶（SHAPE_CUTOUT）：相邻互不剔除，共 4096 * 6 * 4 = 98304 顶点（超 65535）
+    const dense = new Uint16Array(4096);
+    dense.fill(1);
+    store.setChunk({ cx: 0, cz: 0, minY: 0, sections: new Map([[0, dense]]) });
+
+    const m = store.buildSectionMesh(0, 0, 0);
+    expect(m).not.toBeNull();
+    expect(m!.extraOpaqueBatches).toBeDefined();
+    expect(m!.extraOpaqueBatches!.length).toBeGreaterThanOrEqual(1);
+
+    const batches = [
+      { verts: m!.opaqueVerts, indices: m!.opaqueIndices },
+      ...m!.extraOpaqueBatches!,
+    ];
+    let totalIndices = 0;
+    for (const b of batches) {
+      const vertCount = b.verts.length / 8;
+      expect(vertCount).toBeLessThanOrEqual(65535);
+      for (let i = 0; i < b.indices.length; i++) {
+        expect(b.indices[i]).toBeLessThan(vertCount);
+      }
+      totalIndices += b.indices.length;
+    }
+    // 4096 方块 * 6 面 * 6 索引 = 147456 索引（零丢面）
+    expect(totalIndices).toBe(4096 * 6 * 6);
   });
 });

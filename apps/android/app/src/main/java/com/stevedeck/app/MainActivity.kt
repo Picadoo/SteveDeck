@@ -21,8 +21,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.webkit.ConsoleMessage
@@ -41,11 +43,16 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
+
+    private enum class LocalProbeResult { VERIFIED, UNREACHABLE, PORT_OCCUPIED_UNKNOWN }
 
     companion object {
         private const val REQ_FILE_CHOOSER = 2001
@@ -82,27 +89,35 @@ class MainActivity : Activity() {
     private var forceEngineStart = false
     private var batteryDialogShownThisSession = false
     @Volatile
-    private var allowedWebHost: String? = null
+    private var allowedWebOrigin: String? = null
+    @Volatile
+    private var allowedLocalOrigin: String? = null
+    @Volatile
+    private var allowedLocalhostOrigin: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         requestNotificationPermissionIfNeeded()
         setContentView(buildRootView())
-        applyIncomingLinkIfAny(intent)
+        val pendingLink = extractIncomingTarget(intent)
 
         // 待首帧窗口附着后再按当前模式启动（本机引擎或远程查看器），避免部分 Android 12+ 机型在 onCreate 竞态拦截 FGS
         window.decorView.post {
             if (!isFinishing && !isDestroyed) {
                 bootByCurrentMode()
+                if (pendingLink != null) {
+                    confirmIncomingLink(pendingLink)
+                }
             }
         }
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        if (intent != null && applyIncomingLinkIfAny(intent)) {
-            bootByCurrentMode()
+        val linkTarget = extractIncomingTarget(intent)
+        if (linkTarget != null) {
+            confirmIncomingLink(linkTarget)
         }
     }
 
@@ -117,14 +132,14 @@ class MainActivity : Activity() {
                 if (cfg.mode == AppConfig.MODE_LOCAL) {
                     val genAtCheck = bootGeneration.get()
                     Thread({
-                        val alive = probeHealth(URL("http://127.0.0.1:${cfg.port}/health"), timeoutMs = 800)
+                        val probe = probeLocalEngine(cfg.port, timeoutMs = 800)
                         mainHandler.post {
                             if (isFinishing || isDestroyed || bootGeneration.get() != genAtCheck) return@post
-                            if (alive) {
+                            if (probe == LocalProbeResult.VERIFIED) {
                                 dispatchResumeToUi()
                             } else {
-                                // 本机引擎被系统回收或从通知栏点击「停止引擎」：重回前台时自动重新拉起
-                                AppConfig.appendLog(this, "MainActivity", "回到前台检测到本地引擎未运行，自动重新拉起")
+                                // 本机引擎被系统回收、停止或端口异常：重新验证并拉起
+                                AppConfig.appendLog(this, "MainActivity", "回到前台检测到本地引擎未运行 ($probe)，重新检测拉起")
                                 startAndConnectEngine()
                             }
                         }
@@ -230,21 +245,28 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 处理外部通过 mcbot:// 或 mcbot+https:// 唤起本 App 的深度链接。 */
-    private fun applyIncomingLinkIfAny(intent: Intent?): Boolean {
+    /** 解析外部通过 mcbot:// 或 mcbot+https:// 唤起本 App 的深度链接，仅提取目标不直接修改本地模式(P2-39)。 */
+    private fun extractIncomingTarget(intent: Intent?): ParsedRemoteTarget? {
         val dataStr = intent?.dataString?.trim().orEmpty()
-        if (dataStr.isEmpty()) return false
-        val parsed = AppConfig.parseRemoteInput(dataStr) ?: return false
-        val cfg = AppConfig.load(this)
-        AppConfig.save(
-            this,
-            cfg.copy(
-                mode = AppConfig.MODE_REMOTE,
-                remoteUrl = parsed.baseUrl,
-                remoteToken = parsed.token,
-            ),
-        )
-        return true
+        if (dataStr.isEmpty()) return null
+        return AppConfig.parseRemoteInput(dataStr)
+    }
+
+    private fun confirmIncomingLink(target: ParsedRemoteTarget) {
+        val cur = AppConfig.load(this)
+        val extraHint = if (cur.mode == AppConfig.MODE_LOCAL) {
+            "\n\n将先探测该远程地址可用性；确认连通后才会切换模式并停止本机挂机引擎。"
+        } else {
+            "\n\n将先探测该远程地址可用性后再切换页面。"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("切换到外部传入的远程引擎？")
+            .setMessage("目标地址：\n${target.baseUrl}$extraHint")
+            .setPositiveButton("验证并切换") { _, _ ->
+                saveAndConnectRemote(target)
+            }
+            .setNegativeButton("忽略", null)
+            .show()
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -353,33 +375,34 @@ class MainActivity : Activity() {
                 setSupportZoom(false)
             }
             webViewClient = object : WebViewClient() {
+                private fun isAllowedAppOrigin(urlStr: String?): Boolean {
+                    val reqOrigin = urlStr?.let { AppConfig.normalizeOrigin(it) } ?: return false
+                    if (reqOrigin == allowedLocalOrigin || reqOrigin == allowedLocalhostOrigin) return true
+                    return allowedWebOrigin != null && reqOrigin == allowedWebOrigin
+                }
+
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                    val uri = request?.url ?: return false
-                    val host = uri.host ?: ""
-                    // 本机引擎与当前已连接的远程引擎留在 WebView 内；外部文档/验证链接交给系统浏览器
-                    if (host == "127.0.0.1" || host == "localhost" || (allowedWebHost != null && host.equals(allowedWebHost, ignoreCase = true))) {
+                    val uri = request?.url ?: return true
+                    val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+                    // P2-39：严格放行 http/https 且完整匹配已授权 Origin（含 scheme+host+port）；其余协议一律拦截
+                    if (scheme != "http" && scheme != "https") {
+                        return true
+                    }
+                    if (isAllowedAppOrigin(uri.toString())) {
                         return false
                     }
-                    if (uri.scheme == "http" || uri.scheme == "https") {
-                        try {
-                            startActivity(Intent(Intent.ACTION_VIEW, uri))
-                            return true
-                        } catch (_: Throwable) {
-                        }
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                    } catch (_: Throwable) {
                     }
-                    return false
+                    return true
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (url.isNullOrBlank() || url == "about:blank") return
-                    val host = try {
-                        Uri.parse(url).host
-                    } catch (_: Throwable) {
-                        null
-                    }
                     // 页面（React UI）加载完成：后续回到前台时才能安全注入 stevedeck:resume 自愈事件
-                    if (host == "127.0.0.1" || host == "localhost" || (allowedWebHost != null && host.equals(allowedWebHost, ignoreCase = true))) {
+                    if (isAllowedAppOrigin(url)) {
                         pageReady = true
                     }
                 }
@@ -582,39 +605,73 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 远程查看器模式：不启动本机 Node 引擎，直接连接 Docker / 云服务器 / 其他手机上的 SteveDeck 引擎。 */
-    private fun connectRemoteViewer(cfg: AndroidEngineConfig) {
+    /** 远程查看器模式：先校验目标远程引擎可用，再切模式、停本机服务并加载 WebView（P2-39）。 */
+    private fun connectRemoteViewer(cfg: AndroidEngineConfig, targetOverride: ParsedRemoteTarget? = null, forceSwitch: Boolean = false) {
         val gen = bootGeneration.incrementAndGet()
-        uiLoaded = false
-        pageReady = false
-        // 切到远程模式时停掉本机后台挂机服务，节省手机内存与电量
-        EngineService.stop(this)
-
-        val remoteUri = Uri.parse(cfg.remoteUrl)
+        val target = targetOverride ?: ParsedRemoteTarget(cfg.remoteUrl, cfg.remoteToken)
+        val wasLocalMode = cfg.mode == AppConfig.MODE_LOCAL
+        val targetOrigin = AppConfig.normalizeOrigin(target.baseUrl)
+        val remoteUri = Uri.parse(target.baseUrl)
         val hostLabel = buildString {
-            append(remoteUri.host ?: cfg.remoteUrl)
+            append(remoteUri.host ?: target.baseUrl)
             if (remoteUri.port > 0) append(":${remoteUri.port}")
         }
-        allowedWebHost = remoteUri.host
 
-        statusDot.background = circleDrawable("#58A6FF")
-        statusLabel.text = "连接远程 · $hostLabel"
-        loadingTitle.text = "正在连接远程引擎…"
-        loadingDetail.text = cfg.remoteUrl
-        rebuildLoadingActions(isRemote = true)
-        loadingActionRow.visibility = View.GONE
-        loadingOverlay.visibility = View.VISIBLE
+        if (targetOverride == null || forceSwitch) {
+            uiLoaded = false
+            pageReady = false
+            allowedWebOrigin = targetOrigin
+            allowedLocalOrigin = null
+            allowedLocalhostOrigin = null
+            EngineService.stop(this)
 
-        val targetUrl = AppConfig.buildViewerUrl(cfg.remoteUrl, cfg.remoteToken)
+            statusDot.background = circleDrawable("#58A6FF")
+            statusLabel.text = "连接远程 · $hostLabel"
+            loadingTitle.text = "正在连接远程引擎…"
+            loadingDetail.text = target.baseUrl
+            rebuildLoadingActions(isRemote = true)
+            loadingActionRow.visibility = View.GONE
+            loadingOverlay.visibility = View.VISIBLE
+        } else {
+            Toast.makeText(this, "正在验证远程引擎 $hostLabel…", Toast.LENGTH_SHORT).show()
+        }
+
+        val targetUrl = AppConfig.buildViewerUrl(target.baseUrl, target.token)
         Thread({
             val ok = try {
-                probeHealth(URL("${cfg.remoteUrl.trimEnd('/')}/health"), timeoutMs = 2500)
+                probeRemoteHealth(URL("${target.baseUrl.trimEnd('/')}/health"), timeoutMs = 2500)
             } catch (_: Throwable) {
                 false
             }
             mainHandler.post {
                 if (bootGeneration.get() != gen) return@post
+                if (targetOverride != null && !forceSwitch) {
+                    if (!ok) {
+                        AlertDialog.Builder(this)
+                            .setTitle("远程引擎未响应")
+                            .setMessage("无法验证目标地址：\n${target.baseUrl}\n\n" +
+                                if (wasLocalMode) "已保留当前本机挂机服务继续运行。" else "当前远程页面保持不变。")
+                            .setPositiveButton("仍强制切换") { _, _ ->
+                                val nextCfg = AppConfig.withRemoteTarget(AppConfig.load(this), target)
+                                AppConfig.save(this, nextCfg)
+                                refreshTopBarByConfig(nextCfg)
+                                connectRemoteViewer(nextCfg, targetOverride = null, forceSwitch = true)
+                            }
+                            .setNegativeButton("取消", null)
+                            .show()
+                        return@post
+                    }
+                    val nextCfg = AppConfig.withRemoteTarget(AppConfig.load(this), target)
+                    AppConfig.save(this, nextCfg)
+                    refreshTopBarByConfig(nextCfg)
+                    EngineService.stop(this)
+                    allowedWebOrigin = targetOrigin
+                    allowedLocalOrigin = null
+                    allowedLocalhostOrigin = null
+                }
+
                 uiLoaded = true
+                pageReady = false
                 statusDot.background = circleDrawable(if (ok) "#3FB950" else "#E3B341")
                 statusLabel.text = "远程 · $hostLabel"
                 loadingOverlay.visibility = View.GONE
@@ -627,6 +684,10 @@ class MainActivity : Activity() {
 
     private fun applyLocalConnectedUi(cfg: AndroidEngineConfig, targetUrl: String) {
         uiLoaded = true
+        pageReady = false
+        allowedWebOrigin = null
+        allowedLocalOrigin = "http://127.0.0.1:${cfg.port}"
+        allowedLocalhostOrigin = "http://localhost:${cfg.port}"
         statusDot.background = circleDrawable("#3FB950")
         val modeTag = if (cfg.fullMode) "全量" else "省电"
         statusLabel.text = if (cfg.lanEnabled) {
@@ -639,7 +700,17 @@ class MainActivity : Activity() {
         maybePromptBatteryOptimization()
     }
 
-    /** 本机挂机模式：先探测引擎是否已在运行，未运行时才拉起独立 :engine 前台服务，避免界面重建误显示重启。 */
+    private fun showPortOccupiedError(port: Int) {
+        statusDot.background = circleDrawable("#F85149")
+        statusLabel.text = "端口被占用"
+        loadingTitle.text = "本地端口 $port 已被其他服务占用"
+        loadingDetail.text = "检测到 127.0.0.1:$port 上存在非 SteveDeck 服务（安全校验未通过），已阻止向其传递本机凭据。\n\n请关闭占用端口的应用或切换远程引擎。"
+        rebuildLoadingActions(isRemote = false)
+        loadingActionRow.visibility = View.VISIBLE
+        loadingOverlay.visibility = View.VISIBLE
+    }
+
+    /** 本机挂机模式：先以挑战签名核验本地引擎身份，防止端口抢占泄密（P0-05）；确认未运行时再拉起 :engine 服务。 */
     private fun startAndConnectEngine() {
         val gen = bootGeneration.incrementAndGet()
         val startAt = System.currentTimeMillis()
@@ -647,7 +718,9 @@ class MainActivity : Activity() {
         forceEngineStart = false
         uiLoaded = false
         pageReady = false
-        allowedWebHost = null
+        allowedWebOrigin = null
+        allowedLocalOrigin = null
+        allowedLocalhostOrigin = null
         val cfg = AppConfig.load(this)
         refreshTopBarByConfig(cfg)
 
@@ -660,16 +733,29 @@ class MainActivity : Activity() {
         loadingOverlay.visibility = View.VISIBLE
 
         Thread({
-            val healthUrl = URL("http://127.0.0.1:${cfg.port}/health")
             val targetUrl = AppConfig.buildViewerUrl("http://127.0.0.1:${cfg.port}", cfg.token, localEmbedded = true)
 
-            val alreadyRunning = !forceStart && probeHealth(healthUrl)
-            if (alreadyRunning) {
-                mainHandler.post {
-                    if (bootGeneration.get() != gen) return@post
-                    applyLocalConnectedUi(cfg, targetUrl)
+            if (!forceStart) {
+                when (probeLocalEngine(cfg.port)) {
+                    LocalProbeResult.VERIFIED -> {
+                        mainHandler.post {
+                            if (bootGeneration.get() != gen) return@post
+                            applyLocalConnectedUi(cfg, targetUrl)
+                        }
+                        return@Thread
+                    }
+                    LocalProbeResult.PORT_OCCUPIED_UNKNOWN -> {
+                        AppConfig.appendLog(this, "MainActivity", "本地端口 ${cfg.port} 身份挑战校验未通过（疑似端口被未知服务占用）")
+                        mainHandler.post {
+                            if (bootGeneration.get() != gen) return@post
+                            showPortOccupiedError(cfg.port)
+                        }
+                        return@Thread
+                    }
+                    LocalProbeResult.UNREACHABLE -> {
+                        /* 继续启动内置引擎 */
+                    }
                 }
-                return@Thread
             }
 
             if (forceStart) {
@@ -677,7 +763,7 @@ class MainActivity : Activity() {
                 val waitStopEnd = System.currentTimeMillis() + 3000L
                 while (bootGeneration.get() == gen &&
                     System.currentTimeMillis() < waitStopEnd &&
-                    probeHealth(healthUrl, timeoutMs = 300)
+                    probeLocalEngine(cfg.port, timeoutMs = 300) != LocalProbeResult.UNREACHABLE
                 ) {
                     try {
                         Thread.sleep(150)
@@ -738,12 +824,25 @@ class MainActivity : Activity() {
                     loadingDetail.text = state.message
                 }
 
-                if (probeHealth(healthUrl)) {
-                    mainHandler.post {
-                        if (bootGeneration.get() != gen) return@post
-                        applyLocalConnectedUi(cfg, targetUrl)
+                when (probeLocalEngine(cfg.port)) {
+                    LocalProbeResult.VERIFIED -> {
+                        mainHandler.post {
+                            if (bootGeneration.get() != gen) return@post
+                            applyLocalConnectedUi(cfg, targetUrl)
+                        }
+                        return@Thread
                     }
-                    return@Thread
+                    LocalProbeResult.PORT_OCCUPIED_UNKNOWN -> {
+                        AppConfig.appendLog(this, "MainActivity", "等待引擎启动期间检测到端口 ${cfg.port} 返回无效身份应答")
+                        mainHandler.post {
+                            if (bootGeneration.get() != gen) return@post
+                            showPortOccupiedError(cfg.port)
+                        }
+                        return@Thread
+                    }
+                    LocalProbeResult.UNREACHABLE -> {
+                        /* 继续等待 */
+                    }
                 }
 
                 try {
@@ -765,16 +864,60 @@ class MainActivity : Activity() {
         }, "stevedeck-health-poll").start()
     }
 
-    private fun probeHealth(url: URL, timeoutMs: Int = 600): Boolean {
+    private fun probeLocalEngine(port: Int, timeoutMs: Int = 600): LocalProbeResult {
+        val url = URL("http://127.0.0.1:$port/health")
+        val challenge = AppConfig.randomChallenge()
+        return try {
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                requestMethod = "GET"
+                setRequestProperty("X-SteveDeck-Challenge", challenge)
+            }
+            val code = conn.responseCode
+            val body = if (code == 200) {
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } else {
+                ""
+            }
+            conn.disconnect()
+            if (code != 200) return LocalProbeResult.PORT_OCCUPIED_UNKNOWN
+            val json = try { JSONObject(body) } catch (_: Throwable) { null }
+                ?: return LocalProbeResult.PORT_OCCUPIED_UNKNOWN
+            if (json.optString("status", "") != "ok") return LocalProbeResult.PORT_OCCUPIED_UNKNOWN
+            if (json.optInt("protocolVersion", 0) < 1) return LocalProbeResult.PORT_OCCUPIED_UNKNOWN
+            if (json.optJSONObject("bots") == null) return LocalProbeResult.PORT_OCCUPIED_UNKNOWN
+            val nonce = AppConfig.readLocalNonce(this) ?: return LocalProbeResult.PORT_OCCUPIED_UNKNOWN
+            val proof = json.optString("instanceProof", "").trim().lowercase(Locale.US)
+            val expectedProof = AppConfig.hmacSha256Hex(nonce, challenge)
+            if (proof.length != expectedProof.length ||
+                !MessageDigest.isEqual(proof.toByteArray(Charsets.UTF_8), expectedProof.toByteArray(Charsets.UTF_8))
+            ) {
+                return LocalProbeResult.PORT_OCCUPIED_UNKNOWN
+            }
+            LocalProbeResult.VERIFIED
+        } catch (_: Throwable) {
+            LocalProbeResult.UNREACHABLE
+        }
+    }
+
+    private fun probeRemoteHealth(url: URL, timeoutMs: Int = 2500): Boolean {
         return try {
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 requestMethod = "GET"
             }
-            val ok = conn.responseCode == 200
+            val code = conn.responseCode
+            val body = if (code == 200) {
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } else {
+                ""
+            }
             conn.disconnect()
-            ok
+            if (code != 200) return false
+            val json = try { JSONObject(body) } catch (_: Throwable) { null } ?: return false
+            json.optString("status", "") == "ok" && json.optJSONObject("bots") != null
         } catch (_: Throwable) {
             false
         }
@@ -992,6 +1135,11 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#8B949E"))
             setPadding(0, 0, 0, dp(10))
         }
+        val initialOrigin = AppConfig.normalizeOrigin(cfg.remoteUrl)
+        var lastDialogOrigin = initialOrigin
+        var autoFilledOrigin: String? = initialOrigin
+        var suppressTokenWatch = false
+
         val urlInput = EditText(this).apply {
             hint = "地址或连接串（如 192.168.1.10:8723 或 mcbot://...）"
             setText(cfg.remoteUrl)
@@ -1000,10 +1148,36 @@ class MainActivity : Activity() {
         }
         val tokenInput = EditText(this).apply {
             hint = "访问令牌（粘贴连接串或扫码时可留空）"
-            setText(cfg.remoteToken)
+            setText(initialOrigin?.let { AppConfig.tokenForOrigin(cfg, it) } ?: cfg.remoteToken)
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
         }
+        tokenInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (!suppressTokenWatch) {
+                    // 用户主动手动输入新令牌，绑定到最终提交的目标地址
+                    autoFilledOrigin = null
+                }
+            }
+        })
+        urlInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                val nextOrigin = AppConfig.normalizeOrigin(s?.toString().orEmpty())
+                if (nextOrigin != lastDialogOrigin) {
+                    lastDialogOrigin = nextOrigin
+                    // P0-04：切换目标地址时清空旧服务器预填令牌（仅回填目标 Origin 自己保存过的令牌）
+                    val originToken = nextOrigin?.let { AppConfig.tokenForOrigin(cfg, it) }.orEmpty()
+                    suppressTokenWatch = true
+                    tokenInput.setText(originToken)
+                    suppressTokenWatch = false
+                    autoFilledOrigin = nextOrigin
+                }
+            }
+        })
         container.addView(desc)
         container.addView(urlInput)
         container.addView(tokenInput)
@@ -1015,6 +1189,7 @@ class MainActivity : Activity() {
                 val parsed = AppConfig.parseRemoteInput(
                     urlInput.text.toString(),
                     tokenInput.text.toString(),
+                    fallbackOrigin = autoFilledOrigin,
                 )
                 if (parsed == null) {
                     Toast.makeText(this, "请输入有效的引擎地址或 mcbot:// 连接串", Toast.LENGTH_LONG).show()
@@ -1031,14 +1206,7 @@ class MainActivity : Activity() {
 
     private fun saveAndConnectRemote(target: ParsedRemoteTarget) {
         val cfg = AppConfig.load(this)
-        val updated = cfg.copy(
-            mode = AppConfig.MODE_REMOTE,
-            remoteUrl = target.baseUrl,
-            remoteToken = target.token,
-        )
-        AppConfig.save(this, updated)
-        refreshTopBarByConfig(updated)
-        connectRemoteViewer(updated)
+        connectRemoteViewer(cfg, targetOverride = target)
     }
 
     private fun switchToLocalMode() {

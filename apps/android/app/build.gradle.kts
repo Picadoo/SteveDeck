@@ -1,3 +1,6 @@
+import groovy.json.JsonSlurper
+import java.util.zip.ZipFile
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -94,4 +97,59 @@ android {
 dependencies {
     // 仅引入纯 Java 二维码解码核心（~500KB，无 GMS 依赖，国产机/云手机离线扫码均可用）；其余全用 Android 原生 API
     implementation("com.google.zxing:core:3.5.3")
+}
+
+// 只读构建门禁(P1-27)：拦截「壳 versionName 已升级但内置 engine-bundle.zip/meta 仍是旧版或缺失核心模块」的 Release 误打包
+val verifyEngineBundleVersion by tasks.registering {
+    group = "verification"
+    description = "Verify Android engine-bundle.meta.json and engine-bundle.zip match shell versionName and required modules."
+    doLast {
+        val shellVersion = android.defaultConfig.versionName
+            ?: throw GradleException("android.defaultConfig.versionName is null")
+        val metaFile = file("src/main/assets/engine-bundle.meta.json")
+        val zipFile = file("src/main/assets/engine-bundle.zip")
+        if (!metaFile.exists()) {
+            throw GradleException("Missing ${metaFile.path}; run `node apps/android/scripts/prepare-bundle.mjs` first.")
+        }
+        if (!zipFile.exists()) {
+            throw GradleException("Missing ${zipFile.path}; run `node apps/android/scripts/prepare-bundle.mjs` first.")
+        }
+        @Suppress("UNCHECKED_CAST")
+        val metaJson = JsonSlurper().parse(metaFile) as Map<String, Any?>
+        val metaVersion = metaJson["version"]?.toString()?.trim() ?: ""
+        if (metaVersion != shellVersion) {
+            throw GradleException(
+                "Engine bundle metadata version mismatch: meta=$metaVersion vs shell=$shellVersion. " +
+                    "Run `node apps/android/scripts/prepare-bundle.mjs` before assembling release APK."
+            )
+        }
+        ZipFile(zipFile).use { zf ->
+            val pkgEntry = zf.getEntry("package.json")
+                ?: throw GradleException("engine-bundle.zip missing package.json")
+            @Suppress("UNCHECKED_CAST")
+            val pkgJson = zf.getInputStream(pkgEntry).use { JsonSlurper().parse(it) as Map<String, Any?> }
+            val zipVersion = pkgJson["version"]?.toString()?.trim() ?: ""
+            if (zipVersion != shellVersion) {
+                throw GradleException(
+                    "engine-bundle.zip package.json version mismatch: zip=$zipVersion vs shell=$shellVersion. " +
+                        "Run `node apps/android/scripts/prepare-bundle.mjs` before assembling release APK."
+                )
+            }
+            for (requiredEntry in listOf("dist/utils/lightWalk.js", "dist/utils/sessionLog.js")) {
+                if (zf.getEntry(requiredEntry) == null) {
+                    throw GradleException(
+                        "engine-bundle.zip missing required module $requiredEntry (zip=$zipVersion). " +
+                            "Run `node apps/android/scripts/prepare-bundle.mjs`."
+                    )
+                }
+            }
+        }
+        logger.lifecycle("Verified engine bundle version matches shell versionName ($shellVersion).")
+    }
+}
+
+if (!project.hasProperty("skipBundleVersionCheck")) {
+    tasks.matching { it.name == "mergeReleaseAssets" }.configureEach {
+        dependsOn(verifyEngineBundleVersion)
+    }
 }

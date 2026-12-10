@@ -112,6 +112,26 @@ class Recorder {
       }
       case 'window_close':
         return { do: 'close_gui' };
+      case 'interact': {
+        const target = stripColor(args.target);
+        return target ? { do: 'interact', target } : null;
+      }
+      case 'mod_key': {
+        const key = String(args.key || 'T').trim().toUpperCase() || 'T';
+        const provider = args.provider === 'vexview' ? 'vexview' : 'dragoncore';
+        return { do: 'mod_key', key, provider };
+      }
+      case 'mod_click': {
+        if (args.slotKey !== undefined && String(args.slotKey).trim() !== '') {
+          return { do: 'mod_click', slotKey: String(args.slotKey).trim(), mouse: Number(args.mouse) || 0 };
+        }
+        const label = stripColor(args.label);
+        return label ? { do: 'mod_click', label } : null;
+      }
+      case 'dragoncore_key': {
+        const key = String(args.key || '').trim().toUpperCase();
+        return key ? { do: 'dragoncore_key', key } : null;
+      }
       default:
         return null;
     }

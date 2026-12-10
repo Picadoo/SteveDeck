@@ -17,6 +17,7 @@ export interface LightViewerCanvasProps {
   connUrl: string;
   token: string;
   botId: string;
+  connEpoch?: number;
   firstPerson: boolean;
   viewDist: number;
   flatColor: boolean;
@@ -44,6 +45,7 @@ export default function LightViewerCanvas({
   connUrl,
   token,
   botId,
+  connEpoch = 0,
   firstPerson,
   viewDist,
   flatColor,
@@ -65,6 +67,8 @@ export default function LightViewerCanvas({
   const socketRef = useRef<Socket | null>(null);
   const workerRef = useRef<Worker | null>(null);
   const fallbackStoreRef = useRef<VoxelWorldStore | null>(null);
+  const viewerEndedRef = useRef(false);
+  const prevConnEpochRef = useRef(connEpoch);
   const pickAtRef = useRef<((clientX: number, clientY: number, mode: "select" | "quickUse", center?: boolean) => void) | null>(
     null,
   );
@@ -72,6 +76,7 @@ export default function LightViewerCanvas({
   const [status, setStatus] = useState<"connecting" | "ready" | "error">("connecting");
   const [errMsg, setErrMsg] = useState("");
   const [internalReload, setInternalReload] = useState(0);
+  const worldEpochRef = useRef(0);
 
   const onPickRef = useRef(onPick);
   onPickRef.current = onPick;
@@ -174,13 +179,23 @@ export default function LightViewerCanvas({
     r.setFlatColorMode(flatColor);
     const keys = r.getLoadedSectionKeys();
     if (workerRef.current) {
-      workerRef.current.postMessage({ type: "flatMode", value: flatColor, keys });
+      workerRef.current.postMessage({ type: "flatMode", epoch: worldEpochRef.current, value: flatColor, keys });
     } else if (fallbackStoreRef.current) {
       const store = fallbackStoreRef.current;
       for (const k of keys) {
         const [cx, sy, cz] = k.split(",").map(Number);
         const m = store.buildSectionMesh(cx, sy, cz, flatColor);
-        if (m) r.uploadSection(k, m.opaqueVerts, m.opaqueIndices, m.transVerts, m.transIndices);
+        if (m) {
+          r.uploadSection(
+            k,
+            m.opaqueVerts,
+            m.opaqueIndices,
+            m.transVerts,
+            m.transIndices,
+            m.extraOpaqueBatches,
+            m.extraTransBatches,
+          );
+        }
       }
     }
   }, [flatColor]);
@@ -258,12 +273,38 @@ export default function LightViewerCanvas({
     const rebuildFallbackSection = (store: VoxelWorldStore, cx: number, sy: number, cz: number) => {
       const k = `${cx},${sy},${cz}`;
       const m = store.buildSectionMesh(cx, sy, cz, flatColorRef.current);
-      if (m) renderer.uploadSection(k, m.opaqueVerts, m.opaqueIndices, m.transVerts, m.transIndices);
-      else renderer.removeSection(k);
+      if (m) {
+        renderer.uploadSection(
+          k,
+          m.opaqueVerts,
+          m.opaqueIndices,
+          m.transVerts,
+          m.transIndices,
+          m.extraOpaqueBatches,
+          m.extraTransBatches,
+        );
+      } else {
+        renderer.removeSection(k);
+      }
+    };
+
+    const rebuildFallbackNeighbors = (store: VoxelWorldStore, cx: number, sy: number, cz: number) => {
+      const neighbors: Array<[number, number]> = [
+        [cx - 1, cz],
+        [cx + 1, cz],
+        [cx, cz - 1],
+        [cx, cz + 1],
+      ];
+      for (const [nx, nz] of neighbors) {
+        if (store.getChunkSections(nx, nz)?.has(sy)) {
+          rebuildFallbackSection(store, nx, sy, nz);
+        }
+      }
     };
 
     const switchToFallback = () => {
       clearRayCallbacks();
+      const wasConfirmed = workerConfirmed;
       if (worker) {
         try {
           worker.terminate();
@@ -283,6 +324,29 @@ export default function LightViewerCanvas({
           /* ignore */
         }
       }
+      if (wasConfirmed) {
+        // Worker 确认后已清空初期区块缓存，运行期崩溃需重新 join 拉取完整世界进入主线程 fallbackStore（P1-13）
+        recentChunks.clear();
+        earlyUnloads.clear();
+        renderer.clearWorld();
+        const s = socketRef.current;
+        if (s?.connected && !disposed) {
+          setStatus("connecting");
+          s.emit("viewer:leave");
+          s.emit(
+            "viewer:join",
+            { botId, viewDistance: viewDistRef.current },
+            (res?: { ok: boolean; error?: string }) => {
+              if (disposed) return;
+              if (!res?.ok) {
+                setStatus("error");
+                setErrMsg(res?.error || "视角恢复失败");
+              }
+            },
+          );
+        }
+        return;
+      }
       for (const bytes of recentChunks.values()) {
         try {
           const decoded = decodeChunkPacket(bytes);
@@ -290,6 +354,7 @@ export default function LightViewerCanvas({
           fallbackStore.setChunk(decoded);
           for (const sy of decoded.sections.keys()) {
             rebuildFallbackSection(fallbackStore, decoded.cx, sy, decoded.cz);
+            rebuildFallbackNeighbors(fallbackStore, decoded.cx, sy, decoded.cz);
           }
         } catch {
           /* ignore */
@@ -305,6 +370,8 @@ export default function LightViewerCanvas({
       worker.onmessage = (ev: MessageEvent) => {
         const msg = ev.data;
         if (!msg) return;
+        // P1-12：隔离旧世界世代在重连清理前投递的 Worker 滞留消息
+        if (typeof msg.epoch === "number" && msg.epoch !== worldEpochRef.current) return;
         if (msg.type === "raycastResult") {
           const cb = rayCallbacks.get(msg.reqId);
           if (cb) {
@@ -319,7 +386,15 @@ export default function LightViewerCanvas({
           earlyUnloads.clear();
         }
         if (msg.type === "mesh") {
-          renderer.uploadSection(msg.key, msg.opaqueVerts, msg.opaqueIndices, msg.transVerts, msg.transIndices);
+          renderer.uploadSection(
+            msg.key,
+            msg.opaqueVerts,
+            msg.opaqueIndices,
+            msg.transVerts,
+            msg.transIndices,
+            msg.extraOpaqueBatches,
+            msg.extraTransBatches,
+          );
         } else if (msg.type === "meshEmpty") {
           renderer.removeSection(msg.key);
         }
@@ -351,7 +426,7 @@ export default function LightViewerCanvas({
             clearTimeout(timer);
             resolve(hit);
           });
-          worker?.postMessage({ type: "raycast", reqId, ...ray, maxDist: 24 });
+          worker?.postMessage({ type: "raycast", epoch: worldEpochRef.current, reqId, ...ray, maxDist: 24 });
         });
       }
       if (fallbackStore) {
@@ -412,6 +487,7 @@ export default function LightViewerCanvas({
     // 流量统计（用于界面极简提示）
     let rxBytes = 0;
     let lastReportAt = 0;
+    let lastSelSyncAt = 0;
     const addBytes = (n: number) => {
       rxBytes += n;
       const now = performance.now();
@@ -421,8 +497,11 @@ export default function LightViewerCanvas({
       }
     };
 
+    let skinSig = "";
     const skinUrlFor = (uname: string) =>
-      `${base}/api/viewer/skin/${encodeURIComponent(botId)}/${encodeURIComponent(uname)}`;
+      `${base}/api/viewer/skin/${encodeURIComponent(botId)}/${encodeURIComponent(uname)}${
+        skinSig ? `?sig=${encodeURIComponent(skinSig)}` : ""
+      }`;
 
     const socket = io(`${base}/viewer`, {
       auth: { token },
@@ -518,6 +597,7 @@ export default function LightViewerCanvas({
     });
 
     socket.on("viewer:ended", () => {
+      viewerEndedRef.current = true;
       setStatus("error");
       setErrMsg("机器人已离线");
     });
@@ -526,9 +606,15 @@ export default function LightViewerCanvas({
       "viewer:init",
       (data: {
         palette?: unknown;
+        skinSig?: string;
         self?: { username: string; hasSkin: boolean; x: number; y: number; z: number; yaw: number; pitch: number };
       }) => {
         everReady = true;
+        viewerEndedRef.current = false;
+        worldEpochRef.current += 1;
+        const epoch = worldEpochRef.current;
+        clearRayCallbacks();
+        if (typeof data?.skinSig === "string") skinSig = data.skinSig;
         recentChunks.clear();
         earlyUnloads.clear();
         renderer.clearWorld();
@@ -537,10 +623,10 @@ export default function LightViewerCanvas({
           lastPaletteBytes = new Uint8Array(palBytes);
           addBytes(palBytes.byteLength);
           if (worker) {
-            worker.postMessage({ type: "reset" });
+            worker.postMessage({ type: "reset", epoch });
             const copy = new Uint8Array(palBytes);
-            worker.postMessage({ type: "palette", bytes: copy.buffer }, [copy.buffer]);
-            if (flatColorRef.current) worker.postMessage({ type: "flatMode", value: true, keys: [] });
+            worker.postMessage({ type: "palette", epoch, bytes: copy.buffer }, [copy.buffer]);
+            if (flatColorRef.current) worker.postMessage({ type: "flatMode", epoch, value: true, keys: [] });
           } else if (fallbackStore) {
             fallbackStore.clear();
             fallbackStore.setPalette(decodePalette(palBytes));
@@ -575,13 +661,27 @@ export default function LightViewerCanvas({
           recentChunks.set(String(chunkSeq++), new Uint8Array(bytes));
         }
         const copy = new Uint8Array(bytes);
-        worker.postMessage({ type: "chunk", bytes: copy.buffer }, [copy.buffer]);
+        worker.postMessage({ type: "chunk", epoch: worldEpochRef.current, bytes: copy.buffer }, [copy.buffer]);
       } else if (fallbackStore) {
         try {
           const decoded = decodeChunkPacket(bytes);
+          const oldSections = fallbackStore.getChunkSections(decoded.cx, decoded.cz);
+          const oldKeys = oldSections ? new Set(oldSections.keys()) : null;
           fallbackStore.setChunk(decoded);
+          // P2-33：主线程降级时删除已变空的旧 section 并重建邻近边界 section
+          if (oldKeys) {
+            for (const oldSy of oldKeys) {
+              if (!decoded.sections.has(oldSy)) {
+                renderer.removeSection(`${decoded.cx},${oldSy},${decoded.cz}`);
+                if (decoded.sections.has(oldSy - 16)) rebuildFallbackSection(fallbackStore, decoded.cx, oldSy - 16, decoded.cz);
+                if (decoded.sections.has(oldSy + 16)) rebuildFallbackSection(fallbackStore, decoded.cx, oldSy + 16, decoded.cz);
+                rebuildFallbackNeighbors(fallbackStore, decoded.cx, oldSy, decoded.cz);
+              }
+            }
+          }
           for (const sy of decoded.sections.keys()) {
             rebuildFallbackSection(fallbackStore, decoded.cx, sy, decoded.cz);
+            rebuildFallbackNeighbors(fallbackStore, decoded.cx, sy, decoded.cz);
           }
         } catch {
           /* ignore */
@@ -598,14 +698,34 @@ export default function LightViewerCanvas({
             earlyUnloads.add(`${cx},${cz}`);
           }
         }
-        worker.postMessage({ type: "unload", chunks });
+        worker.postMessage({ type: "unload", epoch: worldEpochRef.current, chunks });
       } else if (fallbackStore) {
+        const unloaded = new Set<string>();
+        const removedSecs: Array<[number, number, number]> = [];
         for (const [cx, cz] of chunks) {
+          unloaded.add(`${cx},${cz}`);
           const secs = fallbackStore.getChunkSections(cx, cz);
           if (secs) {
-            for (const sy of secs.keys()) renderer.removeSection(`${cx},${sy},${cz}`);
+            for (const sy of secs.keys()) {
+              renderer.removeSection(`${cx},${sy},${cz}`);
+              removedSecs.push([cx, sy, cz]);
+            }
           }
           fallbackStore.removeChunk(cx, cz);
+        }
+        for (const [cx, sy, cz] of removedSecs) {
+          const neighbors: Array<[number, number]> = [
+            [cx - 1, cz],
+            [cx + 1, cz],
+            [cx, cz - 1],
+            [cx, cz + 1],
+          ];
+          for (const [nx, nz] of neighbors) {
+            if (unloaded.has(`${nx},${nz}`)) continue;
+            if (fallbackStore.getChunkSections(nx, nz)?.has(sy)) {
+              rebuildFallbackSection(fallbackStore, nx, sy, nz);
+            }
+          }
         }
       }
     });
@@ -616,15 +736,37 @@ export default function LightViewerCanvas({
       addBytes(bytes.byteLength);
       if (worker) {
         const copy = new Uint8Array(bytes);
-        worker.postMessage({ type: "blocks", bytes: copy.buffer }, [copy.buffer]);
+        worker.postMessage({ type: "blocks", epoch: worldEpochRef.current, bytes: copy.buffer }, [copy.buffer]);
       } else if (fallbackStore) {
         const arr = new Int32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
+        const touched = new Set<string>();
+        const markTouched = (tcx: number, tsy: number, tcz: number) => {
+          touched.add(`${tcx},${tsy},${tcz}`);
+        };
         for (let i = 0; i + 3 < arr.length; i += 4) {
           const wx = arr[i];
           const wy = arr[i + 1];
           const wz = arr[i + 2];
           if (fallbackStore.setBlock(wx, wy, wz, arr[i + 3])) {
-            rebuildFallbackSection(fallbackStore, wx >> 4, wy & ~15, wz >> 4);
+            const cx = wx >> 4;
+            const sy = wy & ~15;
+            const cz = wz >> 4;
+            markTouched(cx, sy, cz);
+            const lx = wx & 15;
+            const ly = wy & 15;
+            const lz = wz & 15;
+            if (lx === 0) markTouched(cx - 1, sy, cz);
+            else if (lx === 15) markTouched(cx + 1, sy, cz);
+            if (ly === 0) markTouched(cx, sy - 16, cz);
+            else if (ly === 15) markTouched(cx, sy + 16, cz);
+            if (lz === 0) markTouched(cx, sy, cz - 1);
+            else if (lz === 15) markTouched(cx, sy, cz + 1);
+          }
+        }
+        for (const k of touched) {
+          const [tcx, tsy, tcz] = k.split(",").map(Number);
+          if (fallbackStore.getChunkSections(tcx, tcz)?.has(tsy)) {
+            rebuildFallbackSection(fallbackStore, tcx, tsy, tcz);
           }
         }
       }
@@ -650,8 +792,11 @@ export default function LightViewerCanvas({
           const [x, y, z, yaw, pitch] = frame.s;
           renderer.updateSelf(x, y, z, yaw, pitch);
         }
+        const curSel = selectedTargetRef.current;
+        const selEntId = curSel?.type === "entity" ? curSel.id : null;
+        let syncedSel = false;
+        let selMoved = false;
         if (frame.a) {
-          const curSel = selectedTargetRef.current;
           for (const [id, kind, x, y, z, yaw, w, h, name, hasSkin, skinName] of frame.a) {
             const skinKey = skinName || name;
             renderer.upsertEntity(
@@ -666,9 +811,11 @@ export default function LightViewerCanvas({
               name,
               hasSkin && skinKey ? skinUrlFor(skinKey) : undefined,
             );
-            if (curSel?.type === "entity" && curSel.id === id) {
+            if (selEntId === id) {
+              syncedSel = true;
               const sp = renderer.getSelfPos();
               const dist = Math.round(Math.hypot(x - sp.x, y - sp.y, z - sp.z) * 10) / 10;
+              lastSelSyncAt = performance.now();
               onSelectedEntitySyncRef.current?.({ type: "updated", id, name, kind, x, y, z, dist });
             }
           }
@@ -676,14 +823,26 @@ export default function LightViewerCanvas({
         if (frame.m) {
           for (const [id, x, y, z, yaw] of frame.m) {
             renderer.moveEntity(id, x, y, z, yaw);
+            if (selEntId === id) selMoved = true;
           }
         }
         if (frame.d) {
-          const curSel = selectedTargetRef.current;
           for (const id of frame.d) {
             renderer.removeEntity(id);
-            if (curSel?.type === "entity" && curSel.id === id) {
+            if (selEntId === id) {
+              syncedSel = true;
               onSelectedEntitySyncRef.current?.({ type: "removed", id });
+            }
+          }
+        }
+        // P2-34：选中实体位移动作或机器人自身移动时，按节点刷新选中信息条位置与距离
+        if (selEntId !== null && !syncedSel && (selMoved || frame.s)) {
+          const now = performance.now();
+          if (selMoved || now - lastSelSyncAt >= 200) {
+            const snap = renderer.getEntitySnapshot(selEntId);
+            if (snap) {
+              lastSelSyncAt = now;
+              onSelectedEntitySyncRef.current?.({ type: "updated", ...snap });
             }
           }
         }
@@ -722,8 +881,31 @@ export default function LightViewerCanvas({
       earlyUnloads.clear();
       renderer.dispose();
       rendererRef.current = null;
+      viewerEndedRef.current = false;
     };
   }, [connUrl, token, botId, reloadKey, internalReload]);
+
+  // 断线快速重连恢复（P1-09）：connEpoch 变化后，若此前收到过 viewer:ended，自动重新 join 恢复 3D 流
+  useEffect(() => {
+    const prev = prevConnEpochRef.current;
+    prevConnEpochRef.current = connEpoch;
+    if (connEpoch === prev || !viewerEndedRef.current) return;
+    const s = socketRef.current;
+    if (!s?.connected) return;
+    setStatus("connecting");
+    setErrMsg("");
+    s.emit("viewer:join", { botId, viewDistance: viewDistRef.current }, (res?: { ok: boolean; error?: string }) => {
+      if (!res?.ok) {
+        setStatus("error");
+        setErrMsg(res?.error || "视角启动失败");
+        return;
+      }
+      viewerEndedRef.current = false;
+      if ((pausedRef.current || (typeof document !== "undefined" && document.hidden)) && s.connected) {
+        s.emit("viewer:pause");
+      }
+    });
+  }, [connEpoch, botId]);
 
   // ===== 第三人称指针交互（拖拽转视角 / 短按点选 NPC·方块 / 鼠标右键直接交互 / 双指缩放） =====
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {

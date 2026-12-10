@@ -92,10 +92,46 @@ module.exports = (botInstance) => {
     let lostSince = 0;
     let lastLostLogAt = 0;
     let lightFollower = null;
+    let followModeUsed = null; // 'light' | 'pf' | null
+    let activePfGoal = null;
     const stopFollower = () => {
         if (lightFollower) {
             try { lightFollower.stop(); } catch (_e) { /* ignore */ }
             lightFollower = null;
+        }
+        followModeUsed = null;
+        activePfGoal = null;
+    };
+    const startFollowingTarget = (fresh) => {
+        const dist = Math.max(1, Number(task.config.distance) || 3);
+        stopFollower();
+        const useLight =
+            !botInstance.config?.settings?.allowDig &&
+            !botInstance.config?.settings?.useLegacyPathfinder &&
+            process.env.MCBOT_DISABLE_LIGHT_WALK !== '1' &&
+            typeof bot.blockAt === 'function' &&
+            typeof bot.setControlState === 'function' &&
+            typeof bot.look === 'function';
+        if (useLight) {
+            botInstance.clearPathfinderGoal?.();
+            followModeUsed = 'light';
+            lightFollower = createLightFollower(bot, botInstance, fresh, dist, {
+                onFallback: () => {
+                    lightFollower = null;
+                    if (task.active && task.targetId === fresh.id) {
+                        const pfGoal = new goals.GoalFollow(fresh, dist);
+                        activePfGoal = pfGoal;
+                        followModeUsed = 'pf';
+                        bot.pathfinder.setGoal(pfGoal, true);
+                    }
+                },
+            });
+        } else {
+            botInstance.stopLightWalk?.();
+            const pfGoal = new goals.GoalFollow(fresh, dist);
+            activePfGoal = pfGoal;
+            followModeUsed = 'pf';
+            bot.pathfinder.setGoal(pfGoal, true);
         }
     };
     const tick = () => {
@@ -108,30 +144,20 @@ module.exports = (botInstance) => {
                 if (fresh.id !== task.targetId) {
                     task.targetId = fresh.id;
                     task.targetName = fresh.username || displayNameOf(fresh) || String(fresh.id);
-                    const dist = Math.max(1, Number(task.config.distance) || 3);
-                    stopFollower();
-                    const useLight =
-                        !botInstance.config?.settings?.allowDig &&
-                        !botInstance.config?.settings?.useLegacyPathfinder &&
-                        process.env.MCBOT_DISABLE_LIGHT_WALK !== '1' &&
-                        typeof bot.blockAt === 'function' &&
-                        typeof bot.setControlState === 'function' &&
-                        typeof bot.look === 'function';
-                    if (useLight) {
-                        botInstance.clearPathfinderGoal?.();
-                        lightFollower = createLightFollower(bot, botInstance, fresh, dist, {
-                            onFallback: () => {
-                                lightFollower = null;
-                                if (task.active && task.targetId === fresh.id) {
-                                    bot.pathfinder.setGoal(new goals.GoalFollow(fresh, dist), true);
-                                }
-                            },
-                        });
-                    } else {
-                        botInstance.stopLightWalk?.();
-                        bot.pathfinder.setGoal(new goals.GoalFollow(fresh, dist), true);
-                    }
+                    startFollowingTarget(fresh);
                     emitLog(`跟随目标: ${task.targetName}`);
+                } else if (!botInstance._manualControlActive && !botInstance._runningScript) {
+                    // 目标未换但执行器被其它模块/瞬时移动打断：恢复跟随，防止“已开启但不动”
+                    const followerDead = followModeUsed === 'light'
+                        ? !(lightFollower?.isActive?.())
+                        : followModeUsed === 'pf'
+                            ? bot.pathfinder?.goal !== activePfGoal
+                            : true;
+                    const distToTarget = bot.entity.position.distanceTo(fresh.position);
+                    const desiredRange = Math.max(1, Number(task.config.distance) || 3);
+                    if (followerDead && distToTarget > desiredRange + 0.6) {
+                        startFollowingTarget(fresh);
+                    }
                 }
             } else {
                 if (task.targetId != null) {

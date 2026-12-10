@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { getOpenModalCount } from "@/components/ui/Modal";
 import { cmd } from "./engine";
 
 const MOVE_KEYS: Record<string, "forward" | "back" | "left" | "right"> = {
@@ -40,7 +41,7 @@ export function useKeyboardControl(botId: string, enabled: boolean): void {
       void cmd.control.set(botId, { [state]: false });
     };
     const down = (e: KeyboardEvent) => {
-      if (isTyping() || e.repeat) return;
+      if (getOpenModalCount() > 0 || isTyping() || e.repeat) return;
       const move = MOVE_KEYS[e.code];
       if (move) return hold(move, e);
       if (e.code === "Space") return hold("jump", e);
@@ -63,10 +64,12 @@ export function useKeyboardControl(botId: string, enabled: boolean): void {
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
     window.addEventListener("blur", releaseAll);
+    window.addEventListener("stevedeck:modal-open", releaseAll);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
       window.removeEventListener("blur", releaseAll);
+      window.removeEventListener("stevedeck:modal-open", releaseAll);
       releaseAll();
     };
   }, [botId, enabled]);

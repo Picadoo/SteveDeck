@@ -50,13 +50,20 @@ interface Ray3 {
   dz: number;
 }
 
+export interface MeshBatchInput {
+  verts: Float32Array;
+  indices: Uint16Array;
+}
+
+interface GpuBatch {
+  vbo: WebGLBuffer;
+  ibo: WebGLBuffer;
+  count: number;
+}
+
 interface GpuSection {
-  oVbo: WebGLBuffer | null;
-  oIbo: WebGLBuffer | null;
-  oCount: number;
-  tVbo: WebGLBuffer | null;
-  tIbo: WebGLBuffer | null;
-  tCount: number;
+  oBatches: GpuBatch[];
+  tBatches: GpuBatch[];
   minX: number;
   minY: number;
   minZ: number;
@@ -64,6 +71,9 @@ interface GpuSection {
   maxY: number;
   maxZ: number;
 }
+
+const MAX_SKIN_TEXTURES = 64;
+const SKIN_FAIL_COOLDOWN_MS = 60_000;
 
 // ===== 轻量 4x4 列主序矩阵工具 =====
 function mat4Perspective(out: Float32Array, fovy: number, aspect: number, near: number, far: number): void {
@@ -466,9 +476,11 @@ export class LightWebGLRenderer {
   private atlasLoaded = false;
   private flatColorMode = false;
 
-  // 皮肤纹理缓存（url -> WebGLTexture）
+  // 皮肤纹理 LRU 缓存（url -> WebGLTexture）及失败退避记录（P1-14）
   private skinTextures = new Map<string, WebGLTexture>();
   private skinLoading = new Set<string>();
+  private skinFailedUntil = new Map<string, number>();
+  private worldGen = 0;
 
   // 区块 GPU 缓冲
   private sections = new Map<string, GpuSection>();
@@ -652,15 +664,50 @@ export class LightWebGLRenderer {
     loadImg(url, true);
   }
 
+  private evictSkinsIfNeeded(): void {
+    if (this.skinTextures.size < MAX_SKIN_TEXTURES) return;
+    const gl = this.gl;
+    const inUse = new Set<string>();
+    for (const e of this.entities.values()) {
+      if (e.skinUrl) inUse.add(e.skinUrl);
+    }
+    for (const [k, tex] of Array.from(this.skinTextures.entries())) {
+      if (this.skinTextures.size < MAX_SKIN_TEXTURES) break;
+      if (inUse.has(k)) continue;
+      this.skinTextures.delete(k);
+      gl.deleteTexture(tex);
+    }
+    // 极端场景（并发 >128 名不同皮肤玩家同屏）仍强制封顶淘汰最久未用纹理，防止 GPU 内存无限涨
+    while (this.skinTextures.size >= MAX_SKIN_TEXTURES * 2) {
+      const oldest = this.skinTextures.entries().next().value as [string, WebGLTexture] | undefined;
+      if (!oldest) break;
+      this.skinTextures.delete(oldest[0]);
+      gl.deleteTexture(oldest[1]);
+    }
+  }
+
   private ensureSkin(url: string): WebGLTexture | null {
     const hit = this.skinTextures.get(url);
-    if (hit) return hit;
+    if (hit) {
+      // LRU：命中时刷新到末尾
+      this.skinTextures.delete(url);
+      this.skinTextures.set(url, hit);
+      return hit;
+    }
+    const failUntil = this.skinFailedUntil.get(url);
+    if (failUntil !== undefined) {
+      if (Date.now() < failUntil) return null;
+      this.skinFailedUntil.delete(url);
+    }
     if (this.skinLoading.has(url)) return null;
     this.skinLoading.add(url);
+    const gen = this.worldGen;
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = () => {
-      if (this.destroyed) return;
+      this.skinLoading.delete(url);
+      if (this.destroyed || gen !== this.worldGen) return;
+      this.evictSkinsIfNeeded();
       const gl = this.gl;
       const tex = gl.createTexture()!;
       gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -671,11 +718,13 @@ export class LightWebGLRenderer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       this.skinTextures.set(url, tex);
-      this.skinLoading.delete(url);
       this.markActive();
     };
     img.onerror = () => {
       this.skinLoading.delete(url);
+      if (!this.destroyed && gen === this.worldGen) {
+        this.skinFailedUntil.set(url, Date.now() + SKIN_FAIL_COOLDOWN_MS);
+      }
     };
     img.src = url;
     return null;
@@ -745,6 +794,8 @@ export class LightWebGLRenderer {
     opaqueIndices: Uint16Array,
     transVerts: Float32Array,
     transIndices: Uint16Array,
+    extraOpaqueBatches?: MeshBatchInput[],
+    extraTransBatches?: MeshBatchInput[],
   ): void {
     if (this.destroyed) return;
     this.removeSection(key);
@@ -757,13 +808,20 @@ export class LightWebGLRenderer {
     const minX = hasBounds ? cx * 16 : -1e6;
     const minY = hasBounds ? sy : -1e6;
     const minZ = hasBounds ? cz * 16 : -1e6;
+    const pushBatch = (target: GpuBatch[], verts: Float32Array, indices: Uint16Array) => {
+      if (indices.length <= 0 || verts.length <= 0) return;
+      const vbo = gl.createBuffer();
+      const ibo = gl.createBuffer();
+      if (!vbo || !ibo) return;
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+      target.push({ vbo, ibo, count: indices.length });
+    };
     const rec: GpuSection = {
-      oVbo: null,
-      oIbo: null,
-      oCount: opaqueIndices.length,
-      tVbo: null,
-      tIbo: null,
-      tCount: transIndices.length,
+      oBatches: [],
+      tBatches: [],
       minX,
       minY,
       minZ,
@@ -771,21 +829,13 @@ export class LightWebGLRenderer {
       maxY: hasBounds ? minY + 16 : 1e6,
       maxZ: hasBounds ? minZ + 16 : 1e6,
     };
-    if (opaqueIndices.length > 0) {
-      rec.oVbo = gl.createBuffer();
-      rec.oIbo = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, rec.oVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, opaqueVerts, gl.STATIC_DRAW);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, rec.oIbo);
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, opaqueIndices, gl.STATIC_DRAW);
+    pushBatch(rec.oBatches, opaqueVerts, opaqueIndices);
+    if (extraOpaqueBatches) {
+      for (const b of extraOpaqueBatches) pushBatch(rec.oBatches, b.verts, b.indices);
     }
-    if (transIndices.length > 0) {
-      rec.tVbo = gl.createBuffer();
-      rec.tIbo = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, rec.tVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, transVerts, gl.STATIC_DRAW);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, rec.tIbo);
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, transIndices, gl.STATIC_DRAW);
+    pushBatch(rec.tBatches, transVerts, transIndices);
+    if (extraTransBatches) {
+      for (const b of extraTransBatches) pushBatch(rec.tBatches, b.verts, b.indices);
     }
     this.sections.set(key, rec);
     this.markActive();
@@ -795,10 +845,14 @@ export class LightWebGLRenderer {
     const old = this.sections.get(key);
     if (!old) return;
     const gl = this.gl;
-    if (old.oVbo) gl.deleteBuffer(old.oVbo);
-    if (old.oIbo) gl.deleteBuffer(old.oIbo);
-    if (old.tVbo) gl.deleteBuffer(old.tVbo);
-    if (old.tIbo) gl.deleteBuffer(old.tIbo);
+    for (const b of old.oBatches) {
+      gl.deleteBuffer(b.vbo);
+      gl.deleteBuffer(b.ibo);
+    }
+    for (const b of old.tBatches) {
+      gl.deleteBuffer(b.vbo);
+      gl.deleteBuffer(b.ibo);
+    }
     this.sections.delete(key);
     this.markActive();
   }
@@ -808,8 +862,14 @@ export class LightWebGLRenderer {
   }
 
   clearWorld(): void {
+    this.worldGen += 1;
     for (const k of Array.from(this.sections.keys())) this.removeSection(k);
     this.entities.clear();
+    const gl = this.gl;
+    for (const tex of this.skinTextures.values()) gl.deleteTexture(tex);
+    this.skinTextures.clear();
+    this.skinLoading.clear();
+    this.skinFailedUntil.clear();
     this.nameplateRects = [];
     this.hasInitPos = false;
     this.markActive();
@@ -1041,6 +1101,25 @@ export class LightWebGLRenderer {
     e.tz = z;
     e.tyaw = yaw;
     this.markActive();
+  }
+
+  getEntitySnapshot(id: number): {
+    id: number;
+    kind: number;
+    name: string;
+    x: number;
+    y: number;
+    z: number;
+    dist: number;
+  } | null {
+    const e = this.entities.get(id);
+    if (!e || typeof e.id !== "number") return null;
+    const sp = this.getSelfPos();
+    const x = e.tx;
+    const y = e.ty;
+    const z = e.tz;
+    const dist = Math.round(Math.hypot(x - sp.x, y - sp.y, z - sp.z) * 10) / 10;
+    return { id, kind: e.kind, name: e.name, x, y, z, dist };
   }
 
   removeEntity(id: number): void {
@@ -1335,12 +1414,14 @@ export class LightWebGLRenderer {
     gl.uniform1f(this.uGlobalAlpha, 1.0);
 
     for (const sec of this.sections.values()) {
-      if (sec.oCount <= 0 || !sec.oVbo || !sec.oIbo) continue;
+      if (sec.oBatches.length === 0) continue;
       if (!this.isSectionVisible(sec, camX, camY, camZ, maxRangeSq)) continue;
-      gl.bindBuffer(gl.ARRAY_BUFFER, sec.oVbo);
-      bindAttribs();
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sec.oIbo);
-      gl.drawElements(gl.TRIANGLES, sec.oCount, gl.UNSIGNED_SHORT, 0);
+      for (const b of sec.oBatches) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, b.vbo);
+        bindAttribs();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b.ibo);
+        gl.drawElements(gl.TRIANGLES, b.count, gl.UNSIGNED_SHORT, 0);
+      }
     }
 
     // 2. 实体 Pass（像素人偶 + 真实玩家皮肤）
@@ -1358,12 +1439,14 @@ export class LightWebGLRenderer {
     gl.uniform1f(this.uGlobalAlpha, 0.78);
 
     for (const sec of this.sections.values()) {
-      if (sec.tCount <= 0 || !sec.tVbo || !sec.tIbo) continue;
+      if (sec.tBatches.length === 0) continue;
       if (!this.isSectionVisible(sec, camX, camY, camZ, maxRangeSq)) continue;
-      gl.bindBuffer(gl.ARRAY_BUFFER, sec.tVbo);
-      bindAttribs();
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sec.tIbo);
-      gl.drawElements(gl.TRIANGLES, sec.tCount, gl.UNSIGNED_SHORT, 0);
+      for (const b of sec.tBatches) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, b.vbo);
+        bindAttribs();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b.ibo);
+        gl.drawElements(gl.TRIANGLES, b.count, gl.UNSIGNED_SHORT, 0);
+      }
     }
     gl.depthMask(true);
     gl.disable(gl.BLEND);

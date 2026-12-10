@@ -8,8 +8,6 @@ import {
   Pencil,
   History,
   SlidersHorizontal,
-  Search,
-  Boxes,
   ChevronUp,
   ChevronDown,
 } from "lucide-react";
@@ -240,28 +238,6 @@ export default function BotPanel() {
             <Button size="sm" variant="ghost" onClick={() => setConfirmDel(true)} title="删除">
               <Trash2 className="h-3.5 w-3.5 text-danger" />
             </Button>
-            {bot.online && (
-              <>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => openNearby("npc")}
-                  title="扫描附近 NPC / 生物（不关闭当前视角）"
-                >
-                  <Search className="h-3.5 w-3.5 text-emerald-500" />
-                  <span>NPC</span>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => openNearby("container")}
-                  title="扫描附近容器 / 箱子（不关闭当前视角）"
-                >
-                  <Boxes className="h-3.5 w-3.5 text-amber-500" />
-                  <span>箱子</span>
-                </Button>
-              </>
-            )}
             {bot.online && (
               <Button
                 size="sm"

@@ -89,6 +89,14 @@ export default function BatchAddDialog({ open, onClose }: { open: boolean; onClo
     if (!host.trim()) return pushToast("请填服务器地址", "error");
     if (!list.length) return pushToast("名单为空或全部不合法（3-16 位字母/数字/下划线）", "error");
     if (pwdMode === "shared" && !sharedPwd.trim()) return pushToast("请填共用密码", "error");
+    if (pwdMode !== "none") {
+      if (loginCmd.trim() && !loginCmd.trim().startsWith("/")) {
+        return pushToast("登录指令必须以 / 开头（防止把密码发送到公共聊天）", "error");
+      }
+      if (registerCmd.trim() && !registerCmd.trim().startsWith("/")) {
+        return pushToast("注册指令必须以 / 开头（防止把密码发送到公共聊天）", "error");
+      }
+    }
 
     cancelRef.current = false;
 

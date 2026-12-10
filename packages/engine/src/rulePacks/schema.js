@@ -5,7 +5,17 @@ const { validatePattern } = require("../utils/safePattern");
 const { isChatBlocked } = require("../utils/chatSafety");
 
 const MAX_RULE_PACK_BYTES = 512 * 1024;
-const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const FORBIDDEN_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+]);
 const VALID_AGGS = new Set(["sum", "count", "last", "max", "rate"]);
 const VALID_MODULES = new Set([
   "combat",
@@ -78,6 +88,33 @@ function validateSafeCommand(raw, fieldName) {
   return { ok: true, command: cmd };
 }
 
+/** 线性时间 `*` 通配符匹配（合并连续 `*`，双指针回溯无正则指数开销）。 */
+function globMatch(pattern, text) {
+  let pi = 0;
+  let ti = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (ti < text.length) {
+    if (pi < pattern.length && pattern[pi] === "*") {
+      while (pi < pattern.length && pattern[pi] === "*") pi++;
+      if (pi === pattern.length) return true;
+      starIdx = pi;
+      matchIdx = ti;
+    } else if (pi < pattern.length && pattern[pi] === text[ti]) {
+      pi++;
+      ti++;
+    } else if (starIdx !== -1) {
+      pi = starIdx;
+      matchIdx++;
+      ti = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === "*") pi++;
+  return pi === pattern.length;
+}
+
 /**
  * 匹配机器人目标服务器地址（支持 * 通配符，大小写不敏感）。
  * 同时匹配 host 与 `${host}:${port}`；未传 port 时默认 25565。
@@ -92,9 +129,7 @@ function matchRulePackHost(patterns, host, port = 25565) {
     if (typeof raw !== "string") continue;
     const pat = raw.trim().toLowerCase();
     if (!pat) continue;
-    const escaped = pat.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-    const re = new RegExp(`^${escaped}$`, "i");
-    if (re.test(h) || re.test(hp)) return true;
+    if (globMatch(pat, h) || globMatch(pat, hp)) return true;
   }
   return false;
 }
@@ -120,7 +155,7 @@ function validateRulePack(raw) {
   }
 
   const id = typeof raw.id === "string" ? raw.id.trim() : "";
-  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || FORBIDDEN_KEYS.has(id)) {
     return { ok: false, error: "规则包 id 需为 1-64 位字母/数字/下划线/短横线" };
   }
   const name = typeof raw.name === "string" ? raw.name.trim() : "";
@@ -165,7 +200,7 @@ function validateRulePack(raw) {
       const r = raw.monitorRules[i];
       if (!isPlainObject(r)) return { ok: false, error: `monitorRules[${i}] 无效` };
       const rid = typeof r.id === "string" ? r.id.trim() : "";
-      if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(rid)) {
+      if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(rid) || FORBIDDEN_KEYS.has(rid)) {
         return { ok: false, error: `monitorRules[${i}].id 无效` };
       }
       const label = typeof r.label === "string" ? r.label.trim() : "";
@@ -207,16 +242,19 @@ function validateRulePack(raw) {
       const c = rawList[i];
       if (!isPlainObject(c)) return { ok: false, error: `classify[${i}] 无效` };
       const ruleId = typeof c.ruleId === "string" ? c.ruleId.trim() : "";
-      if (!ruleId || ruleId.length > 64) return { ok: false, error: `classify[${i}].ruleId 必填` };
+      if (!ruleId || ruleId.length > 64 || FORBIDDEN_KEYS.has(ruleId)) {
+        return { ok: false, error: `classify[${i}].ruleId 无效` };
+      }
       if (!Array.isArray(c.buckets) || c.buckets.length === 0 || c.buckets.length > 16) {
         return { ok: false, error: `classify[${i}].buckets 需包含 1-16 个分桶` };
       }
+      const defBucket =
+        typeof c.defaultBucket === "string" && /^[a-zA-Z0-9_-]{1,32}$/.test(c.defaultBucket.trim()) && !FORBIDDEN_KEYS.has(c.defaultBucket.trim())
+          ? c.defaultBucket.trim()
+          : "other";
       const out = {
         ruleId,
-        defaultBucket:
-          typeof c.defaultBucket === "string" && /^[a-zA-Z0-9_-]{1,32}$/.test(c.defaultBucket.trim())
-            ? c.defaultBucket.trim()
-            : "other",
+        defaultBucket: defBucket,
         defaultLabel:
           typeof c.defaultLabel === "string" && c.defaultLabel.trim()
             ? c.defaultLabel.trim().slice(0, 32)
@@ -233,7 +271,7 @@ function validateRulePack(raw) {
         if (!isPlainObject(b)) return { ok: false, error: `classify[${i}].buckets[${j}] 无效` };
         const key = typeof b.key === "string" ? b.key.trim() : "";
         const label = typeof b.label === "string" ? b.label.trim() : "";
-        if (!/^[a-zA-Z0-9_-]{1,32}$/.test(key) || !label || label.length > 32) {
+        if (!/^[a-zA-Z0-9_-]{1,32}$/.test(key) || FORBIDDEN_KEYS.has(key) || !label || label.length > 32) {
           return { ok: false, error: `classify[${i}].buckets[${j}] key/label 无效` };
         }
         const bOut = { key, label };
@@ -318,7 +356,7 @@ function validateRulePack(raw) {
       if (!isPlainObject(lv)) return { ok: false, error: `logViews[${i}] 无效` };
       const vid = typeof lv.id === "string" ? lv.id.trim() : "";
       const vlabel = typeof lv.label === "string" ? lv.label.trim() : "";
-      if (!/^[a-zA-Z0-9_-]{1,32}$/.test(vid) || !vlabel || vlabel.length > 32) {
+      if (!/^[a-zA-Z0-9_-]{1,32}$/.test(vid) || FORBIDDEN_KEYS.has(vid) || !vlabel || vlabel.length > 32) {
         return { ok: false, error: `logViews[${i}] id/label 无效` };
       }
       const vOut = {
@@ -373,7 +411,7 @@ function validateRulePack(raw) {
       const rx = raw.reactions[i];
       if (!isPlainObject(rx)) return { ok: false, error: `reactions[${i}] 无效` };
       const rid = typeof rx.id === "string" ? rx.id.trim() : "";
-      if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(rid)) {
+      if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(rid) || FORBIDDEN_KEYS.has(rid)) {
         return { ok: false, error: `reactions[${i}].id 无效` };
       }
       const label = typeof rx.label === "string" && rx.label.trim() ? rx.label.trim().slice(0, 60) : rid;
@@ -385,18 +423,24 @@ function validateRulePack(raw) {
         trigger = { type: "chat_regex", pattern: rc.pattern };
       } else if (rx.trigger.type === "rule_hit") {
         const ruleId = typeof rx.trigger.ruleId === "string" ? rx.trigger.ruleId.trim() : "";
-        if (!ruleId || ruleId.length > 64) return { ok: false, error: `reactions[${i}].trigger.ruleId 必填` };
+        if (!ruleId || ruleId.length > 64 || FORBIDDEN_KEYS.has(ruleId)) {
+          return { ok: false, error: `reactions[${i}].trigger.ruleId 无效` };
+        }
         trigger = {
           type: "rule_hit",
           ruleId,
           everyCount: Math.floor(clampNum(rx.trigger.everyCount, 1, 100000, 1)),
         };
         if (typeof rx.trigger.bucketKey === "string" && rx.trigger.bucketKey.trim()) {
-          trigger.bucketKey = rx.trigger.bucketKey.trim().slice(0, 32);
+          const bk = rx.trigger.bucketKey.trim().slice(0, 32);
+          if (FORBIDDEN_KEYS.has(bk)) return { ok: false, error: `reactions[${i}].trigger.bucketKey 无效` };
+          trigger.bucketKey = bk;
         }
       } else if (rx.trigger.type === "idle_zero") {
         const ruleId = typeof rx.trigger.ruleId === "string" ? rx.trigger.ruleId.trim() : "";
-        if (!ruleId || ruleId.length > 64) return { ok: false, error: `reactions[${i}].trigger.ruleId 必填` };
+        if (!ruleId || ruleId.length > 64 || FORBIDDEN_KEYS.has(ruleId)) {
+          return { ok: false, error: `reactions[${i}].trigger.ruleId 无效` };
+        }
         trigger = {
           type: "idle_zero",
           ruleId,
@@ -492,7 +536,7 @@ function validateRulePack(raw) {
       if (!isPlainObject(q)) return { ok: false, error: `quickActions[${i}] 无效` };
       const qid = typeof q.id === "string" ? q.id.trim() : "";
       const qlabel = typeof q.label === "string" ? q.label.trim() : "";
-      if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(qid) || !qlabel || qlabel.length > 32) {
+      if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(qid) || FORBIDDEN_KEYS.has(qid) || !qlabel || qlabel.length > 32) {
         return { ok: false, error: `quickActions[${i}] id/label 无效` };
       }
       if (q.kind === "cmd") {
@@ -582,6 +626,7 @@ function validateRulePack(raw) {
 
 module.exports = {
   MAX_RULE_PACK_BYTES,
+  FORBIDDEN_KEYS,
   matchRulePackHost,
   validateRulePack,
 };

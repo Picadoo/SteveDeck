@@ -41,11 +41,18 @@ export interface DecodedChunk {
   sections: Map<number, Uint16Array>;
 }
 
+export interface MeshBatch {
+  verts: Float32Array;
+  indices: Uint16Array;
+}
+
 export interface SectionMeshBuffers {
   opaqueVerts: Float32Array;
   opaqueIndices: Uint16Array;
   transVerts: Float32Array;
   transIndices: Uint16Array;
+  extraOpaqueBatches?: MeshBatch[];
+  extraTransBatches?: MeshBatch[];
 }
 
 export interface VoxelHit {
@@ -424,10 +431,27 @@ export class VoxelWorldStore {
       }
     }
 
-    const oVerts: number[] = [];
-    const oIdx: number[] = [];
-    const tVerts: number[] = [];
-    const tIdx: number[] = [];
+    let oVerts: number[] = [];
+    let oIdx: number[] = [];
+    let tVerts: number[] = [];
+    let tIdx: number[] = [];
+    const oExtra: MeshBatch[] = [];
+    const tExtra: MeshBatch[] = [];
+
+    const flushOpaqueBatch = () => {
+      if (oIdx.length > 0) {
+        oExtra.push({ verts: new Float32Array(oVerts), indices: new Uint16Array(oIdx) });
+      }
+      oVerts = [];
+      oIdx = [];
+    };
+    const flushTransBatch = () => {
+      if (tIdx.length > 0) {
+        tExtra.push({ verts: new Float32Array(tVerts), indices: new Uint16Array(tIdx) });
+      }
+      tVerts = [];
+      tIdx = [];
+    };
 
     const wx0 = cx << 4;
     const wz0 = cz << 4;
@@ -439,9 +463,7 @@ export class VoxelWorldStore {
       return p && p.shape === SHAPE_CUBE ? 1 : 0;
     };
 
-    const pushQuad = (
-      verts: number[],
-      indices: number[],
+    const pushOpaqueQuad = (
       x0: number,
       y0: number,
       z0: number,
@@ -464,15 +486,15 @@ export class VoxelWorldStore {
       ao3: number,
       vScale = 1,
     ) => {
-      const baseV = verts.length >> 3;
-      if (baseV + 4 > MAX_VERTS_PER_PASS) return;
+      if ((oVerts.length >> 3) + 4 > MAX_VERTS_PER_PASS) flushOpaqueBatch();
+      const baseV = oVerts.length >> 3;
 
       const u0 = flatColorMode ? UV_PAD : (tileIdx & 31) * TILE_STEP + UV_PAD;
       const v0 = flatColorMode ? UV_PAD : (tileIdx >> 5) * TILE_STEP + UV_PAD;
       const u1 = u0 + TILE_STEP - UV_PAD * 2;
       const v1 = v0 + (TILE_STEP - UV_PAD * 2) * vScale;
 
-      verts.push(
+      oVerts.push(
         x0, y0, z0, u0, v1, r * ao0, g * ao0, b * ao0,
         x1, y1, z1, u1, v1, r * ao1, g * ao1, b * ao1,
         x2, y2, z2, u1, v0, r * ao2, g * ao2, b * ao2,
@@ -480,9 +502,9 @@ export class VoxelWorldStore {
       );
 
       if (ao0 + ao2 >= ao1 + ao3) {
-        indices.push(baseV, baseV + 1, baseV + 2, baseV, baseV + 2, baseV + 3);
+        oIdx.push(baseV, baseV + 1, baseV + 2, baseV, baseV + 2, baseV + 3);
       } else {
-        indices.push(baseV + 1, baseV + 2, baseV + 3, baseV + 1, baseV + 3, baseV);
+        oIdx.push(baseV + 1, baseV + 2, baseV + 3, baseV + 1, baseV + 3, baseV);
       }
     };
 
@@ -511,16 +533,14 @@ export class VoxelWorldStore {
             const tb = p.tintMask ? p.b : 1;
             const tile = p.side;
             // 对角面 A（双面）
-            pushQuad(
-              oVerts, oIdx,
+            pushOpaqueQuad(
               wx + 0.15, wy, wz + 0.15,
               wx + 0.85, wy, wz + 0.85,
               wx + 0.85, wy + 0.92, wz + 0.85,
               wx + 0.15, wy + 0.92, wz + 0.15,
               tile, tr * 0.9, tg * 0.9, tb * 0.9, 1, 1, 1, 1,
             );
-            pushQuad(
-              oVerts, oIdx,
+            pushOpaqueQuad(
               wx + 0.85, wy, wz + 0.85,
               wx + 0.15, wy, wz + 0.15,
               wx + 0.15, wy + 0.92, wz + 0.15,
@@ -528,16 +548,14 @@ export class VoxelWorldStore {
               tile, tr * 0.9, tg * 0.9, tb * 0.9, 1, 1, 1, 1,
             );
             // 对角面 B（双面）
-            pushQuad(
-              oVerts, oIdx,
+            pushOpaqueQuad(
               wx + 0.85, wy, wz + 0.15,
               wx + 0.15, wy, wz + 0.85,
               wx + 0.15, wy + 0.92, wz + 0.85,
               wx + 0.85, wy + 0.92, wz + 0.15,
               tile, tr * 0.85, tg * 0.85, tb * 0.85, 1, 1, 1, 1,
             );
-            pushQuad(
-              oVerts, oIdx,
+            pushOpaqueQuad(
               wx + 0.15, wy, wz + 0.85,
               wx + 0.85, wy, wz + 0.15,
               wx + 0.85, wy + 0.92, wz + 0.15,
@@ -548,8 +566,6 @@ export class VoxelWorldStore {
           }
 
           const isTransPass = shape === SHAPE_TRANSLUCENT || shape === SHAPE_LIQUID;
-          const verts = isTransPass ? tVerts : oVerts;
-          const indices = isTransPass ? tIdx : oIdx;
           const height =
             shape === SHAPE_FLAT ? 0.12 : shape === SHAPE_SLAB ? 0.5 : shape === SHAPE_LIQUID ? 0.88 : 1.0;
           const doAo = shape === SHAPE_CUBE;
@@ -625,8 +641,15 @@ export class VoxelWorldStore {
             const y2 = wy + c[2][1] * height;
             const y3 = wy + c[3][1] * height;
 
+            // 单批顶点数达到 16 位索引安全上限前分拆新批（P2-32：高密度树叶/非完整方块不丢面不回绕）
+            if (isTransPass) {
+              if ((tVerts.length >> 3) + 4 > MAX_VERTS_PER_PASS) flushTransBatch();
+            } else {
+              if ((oVerts.length >> 3) + 4 > MAX_VERTS_PER_PASS) flushOpaqueBatch();
+            }
+            const verts = isTransPass ? tVerts : oVerts;
+            const indices = isTransPass ? tIdx : oIdx;
             const baseV = verts.length >> 3;
-            if (baseV + 4 > MAX_VERTS_PER_PASS) continue;
 
             const uBase = flatColorMode ? UV_PAD : (tileIdx & 31) * TILE_STEP + UV_PAD;
             const vBase = flatColorMode ? UV_PAD : (tileIdx >> 5) * TILE_STEP + UV_PAD;
@@ -650,12 +673,22 @@ export class VoxelWorldStore {
       }
     }
 
-    if (oIdx.length === 0 && tIdx.length === 0) return null;
+    if (oIdx.length === 0 && oExtra.length === 0 && tIdx.length === 0 && tExtra.length === 0) return null;
+    const allOpaque: MeshBatch[] = oIdx.length > 0
+      ? [...oExtra, { verts: new Float32Array(oVerts), indices: new Uint16Array(oIdx) }]
+      : oExtra;
+    const allTrans: MeshBatch[] = tIdx.length > 0
+      ? [...tExtra, { verts: new Float32Array(tVerts), indices: new Uint16Array(tIdx) }]
+      : tExtra;
+    const primaryOpaque = allOpaque[0] ?? { verts: new Float32Array(0), indices: new Uint16Array(0) };
+    const primaryTrans = allTrans[0] ?? { verts: new Float32Array(0), indices: new Uint16Array(0) };
     return {
-      opaqueVerts: new Float32Array(oVerts),
-      opaqueIndices: new Uint16Array(oIdx),
-      transVerts: new Float32Array(tVerts),
-      transIndices: new Uint16Array(tIdx),
+      opaqueVerts: primaryOpaque.verts,
+      opaqueIndices: primaryOpaque.indices,
+      transVerts: primaryTrans.verts,
+      transIndices: primaryTrans.indices,
+      ...(allOpaque.length > 1 ? { extraOpaqueBatches: allOpaque.slice(1) } : {}),
+      ...(allTrans.length > 1 ? { extraTransBatches: allTrans.slice(1) } : {}),
     };
   }
 }

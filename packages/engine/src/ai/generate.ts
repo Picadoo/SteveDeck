@@ -6,7 +6,7 @@ import * as fs from "fs";
 import { dataPath } from "../config/paths";
 import { buildObservation } from "./observe";
 import { botManager } from "../botManager";
-import { SCRIPT_SPEC, SCRIPT_DO_TYPES, compactObservation } from "@mcbot/protocol";
+import { SCRIPT_SPEC, SCRIPT_TRIGGER_TYPES, compactObservation, validateBotScript } from "@mcbot/protocol";
 
 export interface AiConfig {
   baseUrl: string;
@@ -128,34 +128,19 @@ function parseScript(content: string): any {
   return script;
 }
 
-const KNOWN_DOS = new Set<string>(SCRIPT_DO_TYPES);
 const CONTAINER_KEYS = ["steps", "then", "else"] as const;
 
-/** 递归收集脚本里所有不在白名单内的 do 类型（模型幻觉的重灾区）。 */
-function collectUnknownDos(steps: any[], bad = new Set<string>()): Set<string> {
-  if (!Array.isArray(steps)) return bad;
-  for (const st of steps) {
-    if (!st || typeof st !== "object") continue;
-    if (typeof st.do === "string" && st.do && !KNOWN_DOS.has(st.do)) bad.add(st.do);
-    for (const k of CONTAINER_KEYS) if (Array.isArray(st[k])) collectUnknownDos(st[k], bad);
-  }
-  return bad;
-}
-
 /** 把非法 do 的步骤标记 disabled（引擎跳过禁用步骤），保留给用户看而不是悄悄删掉。 */
-function disableUnknownSteps(steps: any[]): void {
-  if (!Array.isArray(steps)) return;
+function disableUnknownSteps(steps: any[], unknownSet: Set<string>): void {
+  if (!Array.isArray(steps) || unknownSet.size === 0) return;
   for (const st of steps) {
     if (!st || typeof st !== "object") continue;
-    if (typeof st.do === "string" && st.do && !KNOWN_DOS.has(st.do)) st.disabled = true;
-    for (const k of CONTAINER_KEYS) if (Array.isArray(st[k])) disableUnknownSteps(st[k]);
+    if (typeof st.do === "string" && unknownSet.has(st.do)) st.disabled = true;
+    for (const k of CONTAINER_KEYS) if (Array.isArray(st[k])) disableUnknownSteps(st[k], unknownSet);
   }
 }
 
-const KNOWN_TRIGGERS = new Set([
-  "manual", "interval", "schedule", "chat_match", "health_below", "food_below",
-  "mob_nearby", "damage", "respawn", "player_nearby", "inventory_full",
-]);
+const KNOWN_TRIGGERS = new Set<string>(SCRIPT_TRIGGER_TYPES);
 
 export interface GenerateResult {
   script: any;
@@ -198,8 +183,8 @@ export async function generateScript(botId: string, goal: string): Promise<Gener
   let content = await callModel(cfg, messages);
   let script = parseScript(content);
 
-  // 步骤白名单校验：模型编出不存在的 do → 带着错误清单重试一轮；仍不合规则禁用问题步骤并告警
-  let unknown = collectUnknownDos(script.steps);
+  // 步骤白名单校验（复用 @mcbot/protocol 统一静态校验器）：模型编出不存在的 do → 带着错误清单重试一轮；仍不合规则禁用问题步骤并告警
+  let unknown = new Set(validateBotScript(script).unknownDos);
   if (unknown.size > 0) {
     const retryMsg =
       `你的脚本用了不存在的动作类型：${[...unknown].join("、")}。` +
@@ -211,7 +196,7 @@ export async function generateScript(botId: string, goal: string): Promise<Gener
         { role: "user", content: retryMsg },
       ]);
       const retried = parseScript(content);
-      const stillBad = collectUnknownDos(retried.steps);
+      const stillBad = new Set(validateBotScript(retried).unknownDos);
       if (stillBad.size < unknown.size) {
         script = retried;
         unknown = stillBad;
@@ -222,12 +207,16 @@ export async function generateScript(botId: string, goal: string): Promise<Gener
   }
   const warnings: string[] = [];
   if (unknown.size > 0) {
-    disableUnknownSteps(script.steps);
+    disableUnknownSteps(script.steps, unknown);
     warnings.push(`含不存在的动作（已自动禁用）：${[...unknown].join("、")}`);
   }
   if (script.trigger?.type && !KNOWN_TRIGGERS.has(String(script.trigger.type))) {
     warnings.push(`触发器类型「${script.trigger.type}」不存在，已改为手动触发`);
     script.trigger = { type: "manual" };
+  }
+  const postCheck = validateBotScript(script);
+  for (const iss of postCheck.issues) {
+    if (iss.severity === "error") warnings.push(`[${iss.path}] ${iss.message}`);
   }
   return { script, warnings };
 }
@@ -322,9 +311,9 @@ export async function runAgent(
     // 解析为脚本
     try {
       currentScript = parseScript(content);
-      const unknown = collectUnknownDos(currentScript.steps);
+      const unknown = new Set(validateBotScript(currentScript).unknownDos);
       if (unknown.size > 0) {
-        disableUnknownSteps(currentScript.steps);
+        disableUnknownSteps(currentScript.steps, unknown);
         warnings.push(`第 ${round} 轮：含不存在的动作（已禁用）：${[...unknown].join("、")}`);
       }
     } catch (e: any) {
