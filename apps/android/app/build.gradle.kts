@@ -23,8 +23,8 @@ android {
         applicationId = "com.stevedeck.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 112
-        versionName = "0.1.12"
+        versionCode = 113
+        versionName = "0.1.13"
 
         ndk {
             abiFilters.clear()
