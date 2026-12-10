@@ -27,6 +27,8 @@ import {
   Tag,
   Compass,
   SlidersHorizontal,
+  Search,
+  Boxes,
   X,
 } from "lucide-react";
 import { Button, Input } from "@/components/ui/primitives";
@@ -49,6 +51,7 @@ import {
 import { cn } from "@/lib/cn";
 import type { BotSummary, ScriptSummary } from "@mcbot/protocol";
 import type { ViewerPickResult, ViewerSelectedEntitySync } from "@/features/viewer/LightViewerCanvas";
+import type { NearbyTab } from "./NearbyInteractModal";
 
 function entityKindLabel(kind: number): string {
   switch (kind) {
@@ -270,6 +273,8 @@ function ViewerOverlayConfigPanel({
   cfg: ViewerOverlayConfig;
   onChange: (patch: Partial<ViewerOverlayConfig> | ViewerOverlayConfig) => void;
 }) {
+  const closeOnSwitch = useStore((s) => s.viewerCloseOnTabSwitch);
+  const setCloseOnSwitch = useStore((s) => s.setViewerCloseOnTabSwitch);
   const activePreset = detectViewerOverlayPreset(cfg);
   return (
     <div className="space-y-2 rounded-lg border border-border bg-surface-2/40 p-2.5 text-xs">
@@ -302,6 +307,15 @@ function ViewerOverlayConfigPanel({
           className={chipCls(cfg.showTargetBar)}
         >
           点选浮窗
+        </button>
+        <span className="mx-0.5 h-3.5 w-px bg-border" />
+        <button
+          type="button"
+          onClick={() => setCloseOnSwitch(!closeOnSwitch)}
+          className={chipCls(closeOnSwitch)}
+          title="开启：切换其他标签页时彻底关闭 3D 视角释放资源；关闭（默认）：仅暂停画面与流，切回秒开"
+        >
+          切界面关闭 3D
         </button>
       </div>
 
@@ -389,7 +403,7 @@ function ViewerOverlayConfigPanel({
       )}
 
       <p className="text-[10px] leading-relaxed text-muted">
-        默认「精简」仅保留最近 2 条消息（4 秒淡出、占宽 60%、不显示高频动作栏），设置会自动保存在本地。
+        默认「精简」仅保留最近 2 条消息（4 秒淡出、占宽 60%、不显示高频动作栏）；「切界面关闭 3D」关闭时会保持热挂载并暂停流推送，切回秒开（设置均保存在本地）。
       </p>
     </div>
   );
@@ -399,14 +413,18 @@ export default function Viewer({
   bot,
   popout = false,
   autoStart = false,
+  paused = false,
   frameClass = "h-[clamp(260px,46vh,560px)]",
   onPopout,
+  onOpenNearby,
 }: {
   bot: BotSummary;
   popout?: boolean;
   autoStart?: boolean;
+  paused?: boolean;
   frameClass?: string;
   onPopout?: () => void;
+  onOpenNearby?: (tab: NearbyTab) => void;
 }) {
   const connUrl = useStore((s) => s.conn.url);
   const connToken = useStore((s) => s.conn.token);
@@ -510,7 +528,7 @@ export default function Viewer({
 
   // 桌面键盘操控：操控模式下 WASD=移动 / 空格=跳 / Shift=疾跑
   useEffect(() => {
-    if (!started || !walk) return;
+    if (!started || !walk || paused) return;
     const MAP: Record<string, string> = {
       w: "forward",
       s: "back",
@@ -552,7 +570,7 @@ export default function Viewer({
       window.removeEventListener("blur", releaseAll);
       releaseAll();
     };
-  }, [started, walk, bot.id]);
+  }, [started, walk, paused, bot.id]);
 
   // camera-relative 操控：第三人称相机水平朝向 → 操控模式下让机器人面朝相机方向
   const walkRef = useRef(walk);
@@ -800,6 +818,7 @@ export default function Viewer({
               viewDist={viewDist}
               flatColor={flatColor}
               showNameplates={showNames}
+              paused={paused}
               resetOrbitSeq={resetOrbitSeq}
               reloadKey={reloadKey}
               selectedTarget={
@@ -915,6 +934,26 @@ export default function Viewer({
                   </>
                 )}
               </button>
+            )}
+            {onOpenNearby && bot.online && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onOpenNearby("npc")}
+                  title="扫描附近 NPC / 生物（不关闭 3D 视角）"
+                  className="pointer-events-auto rounded-md bg-black/55 px-1.5 py-0.5 text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1"
+                >
+                  <Search className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenNearby("container")}
+                  title="扫描附近容器 / 箱子（不关闭 3D 视角）"
+                  className="pointer-events-auto rounded-md bg-black/55 px-1.5 py-0.5 text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1"
+                >
+                  <Boxes className="h-3.5 w-3.5" />
+                </button>
+              </>
             )}
             {!popout && onPopout && (
               <button

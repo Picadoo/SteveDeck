@@ -66,6 +66,13 @@ export interface BotInstance {
   notifyEvent(kind: "death" | "kick" | "offline" | "online", message: string): void;
   hasWatchers(): boolean;
   pushOneShot(fn: () => void, delayMs: number): void;
+  onSessionEvent?: (ev: {
+    type: "online" | "offline";
+    at: number;
+    host?: string;
+    reason?: string;
+    detail?: string | null;
+  }) => void;
   saveConfig?: () => void;
   restoreModules(settings?: any): void;
   onNetworkChanged?(staggerMs?: number): boolean;

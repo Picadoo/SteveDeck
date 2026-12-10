@@ -2,6 +2,7 @@ import * as fs from "fs";
 import { dataPath } from "./config/paths";
 import type { BotConfig, LogLine } from "@mcbot/protocol";
 import type { DailyOnlineData } from "./utils/dailyOnline";
+import type { PersistedSessionLogs } from "./utils/sessionLog";
 
 /**
  * 读 JSON，区分「文件不存在」与「文件损坏」：
@@ -157,8 +158,7 @@ export function loadBotLogs(): PersistedBotLogs | null {
   return readJson<PersistedBotLogs | null>(botLogsFile(), null);
 }
 
-export function saveBotLogs(data: PersistedBotLogs): void {
-  const file = botLogsFile();
+function writeJsonCompact(file: string, data: unknown): void {
   const tmp = `${file}.tmp`;
   try {
     // 紧凑序列化且不复制 .bak，尽量减少手机闪存写入放大
@@ -186,6 +186,23 @@ export function saveBotLogs(data: PersistedBotLogs): void {
   }
 }
 
+export function saveBotLogs(data: PersistedBotLogs): void {
+  writeJsonCompact(botLogsFile(), data);
+}
+
+// ==================== 上下线会话历史（跨重连/重启持久化） ====================
+function sessionLogsFile(): string {
+  return dataPath("session_logs.json");
+}
+
+export function loadSessionLogs(): PersistedSessionLogs | null {
+  return readJson<PersistedSessionLogs | null>(sessionLogsFile(), null);
+}
+
+export function saveSessionLogs(data: PersistedSessionLogs): void {
+  writeJsonCompact(sessionLogsFile(), data);
+}
+
 // ==================== 规则包与持久化监听统计 ====================
 function rulePacksFile(): string {
   return dataPath("rule_packs.json");
@@ -209,29 +226,5 @@ export function loadRulePackStats(botId: string): Record<string, unknown> | null
 }
 
 export function saveRulePackStats(botId: string, data: Record<string, unknown>): void {
-  const file = rulePackStatsFile(botId);
-  const tmp = `${file}.tmp`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
-    const delays = [20, 50, 100];
-    for (let i = 0; ; i++) {
-      try {
-        fs.renameSync(tmp, file);
-        return;
-      } catch (e: any) {
-        const code = e?.code;
-        if ((code === "EPERM" || code === "EBUSY") && i < delays.length) {
-          sleepSyncMs(delays[i]);
-          continue;
-        }
-        throw e;
-      }
-    }
-  } catch {
-    try {
-      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-    } catch {
-      /* ignore */
-    }
-  }
+  writeJsonCompact(rulePackStatsFile(botId), data);
 }

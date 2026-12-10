@@ -145,6 +145,9 @@ module.exports.mixin = {
             }
             logger.error(`[${this.config.username}] 核心错误:`, msg);
             logger.flush();
+            if (!this._lastDisconnectReason && this._hasSpawned) {
+                this._lastDisconnectReason = { reason: 'error', detail: String(msg).slice(0, 160) };
+            }
             this.uiLog(`连接出错: ${msg}`, { level: 'error', important: true });
             // 若错误发生在进服（spawn）之前（如微软正版令牌网络刷新失败、握手中断且未触发 end），
             // 兜底调度一次重连；若紧接着收到 'end' 或成功 spawn，cleanup() 会清理此定时器避免重复重连。
@@ -171,6 +174,7 @@ module.exports.mixin = {
             const text = extractText(reason).replace(/§./gi, '').trim();
             logger.warn(`[${this.config.username}] 被踢出: ${text || '(无原因)'}`);
             logger.flush();
+            this._lastDisconnectReason = { reason: 'kick', detail: text || '被服务器踢出' };
             // kind 是结构化事件标记：UI 桌面通知按它识别（不再靠匹配中文文案——改文案曾会静默弄哑通知）
             this.io.to(this._room).to('admin').emit('log', {
                 user: this.config.username, ownerId: this.config.ownerId,

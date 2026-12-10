@@ -6,6 +6,7 @@ import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import McText from "@/components/McText";
 import MonitorPanel from "./MonitorPanel";
+import SessionLogPanel from "./SessionLogPanel";
 import { mcPlain } from "@/lib/format";
 import { applyRulePackLogView } from "@/lib/rulePackLogFilter";
 import { serverFishingLogs } from '@/adapters';
@@ -13,12 +14,19 @@ import type { LogLine, ChatSegment, RulePackLogView } from "@mcbot/protocol";
 
 // 模块级稳定空数组：避免 zustand v5 选择器返回新引用导致无限重渲染
 const EMPTY_LOGS: LogLine[] = [];
-type LogView = "all" | "chat" | "op" | "fishing" | `pack:${string}`;
+type LogView = "all" | "chat" | "op" | "fishing" | "sessions" | `pack:${string}`;
 
 function savedView(botId: string): LogView | undefined {
   try {
     const value = localStorage.getItem(`mcbot.logView.${botId}`);
-    if (value === "all" || value === "chat" || value === "op" || value === "fishing" || value?.startsWith("pack:")) {
+    if (
+      value === "all" ||
+      value === "chat" ||
+      value === "op" ||
+      value === "fishing" ||
+      value === "sessions" ||
+      value?.startsWith("pack:")
+    ) {
       return value as LogView;
     }
   } catch { /* 浏览器禁用存储时仍可筛选 */ }
@@ -119,7 +127,7 @@ function Console({ botId }: { botId: string }) {
       <MonitorPanel botId={botId} fishing={!!defaultFishing} />
       <div className="mb-2 flex shrink-0 flex-wrap items-center gap-2">
         <div className="flex shrink-0 overflow-hidden rounded-lg border border-border text-[11px]">
-          {(["all", "chat", "op", "fishing"] as const).map((v) => (
+          {(["all", "chat", "op", "fishing", "sessions"] as const).map((v) => (
             <button type="button"
               key={v}
               onClick={() => setLevel(v)}
@@ -129,7 +137,7 @@ function Console({ botId }: { botId: string }) {
                 level === v ? "bg-accent/15 text-accent" : "text-muted hover:text-fg",
               )}
             >
-              {v === "all" ? "全部" : v === "chat" ? "消息" : v === "fishing" ? "钓鱼" : "操作"}
+              {v === "all" ? "全部" : v === "chat" ? "消息" : v === "fishing" ? "钓鱼" : v === "sessions" ? "上下线" : "操作"}
             </button>
           ))}
           {packViews.map((pv) => (
@@ -156,9 +164,11 @@ function Console({ botId }: { botId: string }) {
           <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-1">
             {terms.length > 0 && (
               <>
-                <span className="font-mono text-[10px] text-muted">
-                  {shown.length}/{byLevel.length}
-                </span>
+                {level !== "sessions" && (
+                  <span className="font-mono text-[10px] text-muted">
+                    {shown.length}/{byLevel.length}
+                  </span>
+                )}
                 <button type="button"
                   onClick={() => setFilter("")}
                   className="rounded p-0.5 text-muted transition-colors hover:bg-surface-2 hover:text-fg"
@@ -170,22 +180,26 @@ function Console({ botId }: { botId: string }) {
             )}
           </div>
         </div>
-        <ToolBtn
-          active={clickableChat}
-          title={clickableChat ? "可点击聊天：开（点链接发指令/悬浮看物品）" : "可点击聊天：关（当普通文本，防误点）"}
-          onClick={() => setClickableChat(!clickableChat)}
-        >
-          <MousePointerClick className="h-3.5 w-3.5" />
-        </ToolBtn>
-        <ToolBtn active={autoScroll} title="自动滚动" onClick={() => setAutoScroll((a) => !a)}>
-          <ArrowDownToLine className="h-3.5 w-3.5" />
-        </ToolBtn>
-        <ToolBtn title="复制当前筛选结果" onClick={copy}>
-          <Copy className="h-3.5 w-3.5" />
-        </ToolBtn>
-        <ToolBtn title="清空" onClick={() => clearLog(botId)}>
-          <Trash2 className="h-3.5 w-3.5" />
-        </ToolBtn>
+        {level !== "sessions" && (
+          <>
+            <ToolBtn
+              active={clickableChat}
+              title={clickableChat ? "可点击聊天：开（点链接发指令/悬浮看物品）" : "可点击聊天：关（当普通文本，防误点）"}
+              onClick={() => setClickableChat(!clickableChat)}
+            >
+              <MousePointerClick className="h-3.5 w-3.5" />
+            </ToolBtn>
+            <ToolBtn active={autoScroll} title="自动滚动" onClick={() => setAutoScroll((a) => !a)}>
+              <ArrowDownToLine className="h-3.5 w-3.5" />
+            </ToolBtn>
+            <ToolBtn title="复制当前筛选结果" onClick={copy}>
+              <Copy className="h-3.5 w-3.5" />
+            </ToolBtn>
+            <ToolBtn title="清空" onClick={() => clearLog(botId)}>
+              <Trash2 className="h-3.5 w-3.5" />
+            </ToolBtn>
+          </>
+        )}
       </div>
       {level === "fishing" && (
         <div className="mb-2 flex items-center justify-between gap-2 text-[11px] text-muted">
@@ -196,28 +210,32 @@ function Console({ botId }: { botId: string }) {
           </label>
         </div>
       )}
-      <div
-        ref={ref}
-        className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-border bg-surface-2/40 p-3 font-mono text-xs leading-relaxed"
-      >
-        {shown.length === 0 ? (
-          <div className="flex h-full items-center justify-center text-muted">
-            {filter ? "无匹配日志" : "暂无日志"}
-          </div>
-        ) : (
-          shown.map((l, i) => (
-            // 首选 seq（appendLog 赋的单调序号）：滑动窗口/过滤/切级别下都稳定且唯一——
-            // 旧的「内容+下标」复合 key 在满 500 条滑窗后每条新日志都让全部 key 左移（500 行重建）。
-            // 旧日志（无 seq，热重载残留）退回复合 key。
-            <LogRow
-              key={l.seq ?? `${l.time}-${l.text.slice(0, 24)}-${i}`}
-              line={l}
-              botId={botId}
-              clickable={clickableChat}
-            />
-          ))
-        )}
-      </div>
+      {level === "sessions" ? (
+        <SessionLogPanel botId={botId} filterTerms={terms} logs={logs} />
+      ) : (
+        <div
+          ref={ref}
+          className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-border bg-surface-2/40 p-3 font-mono text-xs leading-relaxed"
+        >
+          {shown.length === 0 ? (
+            <div className="flex h-full items-center justify-center text-muted">
+              {filter ? "无匹配日志" : "暂无日志"}
+            </div>
+          ) : (
+            shown.map((l, i) => (
+              // 首选 seq（appendLog 赋的单调序号）：滑动窗口/过滤/切级别下都稳定且唯一——
+              // 旧的「内容+下标」复合 key 在满 500 条滑窗后每条新日志都让全部 key 左移（500 行重建）。
+              // 旧日志（无 seq，热重载残留）退回复合 key。
+              <LogRow
+                key={l.seq ?? `${l.time}-${l.text.slice(0, 24)}-${i}`}
+                line={l}
+                botId={botId}
+                clickable={clickableChat}
+              />
+            ))
+          )}
+        </div>
+      )}
     </div>
   );
 }

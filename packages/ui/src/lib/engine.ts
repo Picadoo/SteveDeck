@@ -18,6 +18,7 @@ import {
   type RulePack,
   type RulePackSummary,
   type DataBundle,
+  type BotSessionHistory,
 } from "@mcbot/protocol";
 import { useStore } from "@/store/useStore";
 import { decideHealAction } from "./connectHeal";
@@ -143,6 +144,15 @@ async function engineApi<T>(path: string, init?: RequestInit): Promise<T | null>
 /** 读通知配置；旧引擎（无此接口）返回 null，设置页据此提示升级引擎 */
 export function fetchNotifyConfig(): Promise<NotifyConfig | null> {
   return engineApi<NotifyConfig>("/api/notify/config");
+}
+export function fetchBotSessions(botId: string): Promise<BotSessionHistory | null> {
+  return engineApi<BotSessionHistory>(`/api/bots/${encodeURIComponent(botId)}/sessions`);
+}
+export async function clearBotSessions(botId: string): Promise<boolean> {
+  const res = await engineApi<{ ok?: boolean }>(`/api/bots/${encodeURIComponent(botId)}/sessions`, {
+    method: "DELETE",
+  });
+  return !!res?.ok;
 }
 export function saveNotifyConfig(cfg: Partial<NotifyConfig>): Promise<NotifyConfig | null> {
   return engineApi<NotifyConfig>("/api/notify/config", { method: "POST", body: JSON.stringify(cfg) });

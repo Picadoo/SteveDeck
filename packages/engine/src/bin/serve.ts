@@ -28,6 +28,11 @@ async function main(): Promise<void> {
     shuttingDown = true;
     console.error(`[引擎] ${reason}，正在优雅关停…`);
     try {
+      botManager.markShuttingDown("引擎重启/关闭");
+    } catch {
+      /* ignore */
+    }
+    try {
       botManager.flushDailyOnline();
     } catch {
       /* ignore */
@@ -45,6 +50,11 @@ async function main(): Promise<void> {
     }
     try {
       botManager.flushBotLogs();
+    } catch {
+      /* ignore */
+    }
+    try {
+      botManager.flushSessionLogs();
     } catch {
       /* ignore */
     }

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode, type KeyboardEvent } from "react";
 import {
   RotateCw,
   Square,
@@ -8,6 +8,8 @@ import {
   Pencil,
   History,
   SlidersHorizontal,
+  Search,
+  Boxes,
   ChevronUp,
   ChevronDown,
 } from "lucide-react";
@@ -29,6 +31,7 @@ import ScriptsTab from "./ScriptsTab";
 import InventoryTab from "./InventoryTab";
 import AiTab from "./AiTab";
 import QuickCommands from "./QuickCommands";
+import NearbyInteractModal, { type NearbyTab } from "./NearbyInteractModal";
 import ErrorBoundary from "@/components/ErrorBoundary";
 import { cn } from "@/lib/cn";
 
@@ -66,6 +69,15 @@ export default function BotPanel() {
   const [metricsCollapsed, setMetricsCollapsed] = useState<boolean>(loadMetricsCollapsed);
   const [sbLines, setSbLines] = useState<string[]>([]);
   const [busy, setBusy] = useState<null | "reconnect" | "stop">(null);
+  const viewerCloseOnTabSwitch = useStore((s) => s.viewerCloseOnTabSwitch);
+  const [liveMountedBotId, setLiveMountedBotId] = useState<string | null>(null);
+  const [nearbyModal, setNearbyModal] = useState<{ open: boolean; tab: NearbyTab }>({
+    open: false,
+    tab: "npc",
+  });
+  const openNearby = useCallback((targetTab: NearbyTab) => {
+    setNearbyModal({ open: true, tab: targetTab });
+  }, []);
 
   const toggleMetricsCollapsed = () => {
     setMetricsCollapsed((prev) => {
@@ -83,7 +95,21 @@ export default function BotPanel() {
   }, [host]);
   useEffect(() => {
     setSbLines([]);
+    setNearbyModal((prev) => (prev.open ? { ...prev, open: false } : prev));
   }, [botId]);
+  useEffect(() => {
+    if (!botId) {
+      setLiveMountedBotId(null);
+      return;
+    }
+    if (tab === "live") {
+      setLiveMountedBotId(botId);
+    } else if (viewerCloseOnTabSwitch) {
+      setLiveMountedBotId(null);
+    } else {
+      setLiveMountedBotId((prev) => (prev && prev !== botId ? null : prev));
+    }
+  }, [botId, tab, viewerCloseOnTabSwitch]);
   // 计分板轮询：钉了指标或正在配置时才拉；内容未变时复用旧数组引用，避免整棵 BotPanel 每 3s 空重渲染
   usePoll(
     async (alive) => {
@@ -199,7 +225,7 @@ export default function BotPanel() {
               <div className="text-xs text-muted">{bot.note || bot.host}</div>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="secondary" onClick={doReconnect} disabled={busy !== null}>
               <RotateCw className={cn("h-3.5 w-3.5", busy === "reconnect" && "animate-spin")} />
               {busy === "reconnect" ? "重连中…" : "重连"}
@@ -214,6 +240,26 @@ export default function BotPanel() {
             <Button size="sm" variant="ghost" onClick={() => setConfirmDel(true)} title="删除">
               <Trash2 className="h-3.5 w-3.5 text-danger" />
             </Button>
+            {bot.online && (
+              <>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => openNearby("npc")}
+                  title="扫描附近 NPC / 生物（不关闭当前视角）"
+                >
+                  <Search className="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => openNearby("container")}
+                  title="扫描附近容器 / 箱子（不关闭当前视角）"
+                >
+                  <Boxes className="h-3.5 w-3.5" />
+                </Button>
+              </>
+            )}
             {bot.online && (
               <Button
                 size="sm"
@@ -284,16 +330,24 @@ export default function BotPanel() {
           key 必须同时含 bot.id：只按 tab 的话切换机器人不重挂载，各 tab 的本地状态（AI 目标草稿、
           JS 编辑器内容、感知数据、模块配置）会跨 bot 串号——A 的草稿显示在 B 名下、保存进 B。 */}
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        <ErrorBoundary key={`${tab}:${bot.id}`} label="当前标签页">
-          {tab === "overview" && <OverviewTab bot={bot} />}
-          {tab === "live" && <LiveTab bot={bot} />}
-          {tab === "modules" && <ModulesTab bot={bot} />}
-          {tab === "scripts" && <ScriptsTab bot={bot} />}
-          {tab === "inventory" && <InventoryTab bot={bot} />}
-          {tab === "locations" && <LocationsTab bot={bot} />}
-          {tab === "ai" && <AiTab bot={bot} />}
-          {tab === "console" && <Console botId={bot.id} />}
-        </ErrorBoundary>
+        {(tab === "live" || (!viewerCloseOnTabSwitch && liveMountedBotId === bot.id)) && (
+          <div className={tab === "live" ? undefined : "hidden"}>
+            <ErrorBoundary key={`live:${bot.id}`} label="交互标签页">
+              <LiveTab bot={bot} paused={tab !== "live"} onOpenNearby={openNearby} />
+            </ErrorBoundary>
+          </div>
+        )}
+        {tab !== "live" && (
+          <ErrorBoundary key={`${tab}:${bot.id}`} label="当前标签页">
+            {tab === "overview" && <OverviewTab bot={bot} />}
+            {tab === "modules" && <ModulesTab bot={bot} />}
+            {tab === "scripts" && <ScriptsTab bot={bot} />}
+            {tab === "inventory" && <InventoryTab bot={bot} />}
+            {tab === "locations" && <LocationsTab bot={bot} />}
+            {tab === "ai" && <AiTab bot={bot} />}
+            {tab === "console" && <Console botId={bot.id} />}
+          </ErrorBoundary>
+        )}
       </div>
 
       {/* 快捷指令条（按键/点按钮发指令，按服务器各存各的） */}
@@ -380,6 +434,14 @@ export default function BotPanel() {
         cfg={metricsCfg}
         onChange={updateMetricsCfg}
         scoreboardLines={sbLines}
+      />
+
+      {/* 右上角 / 3D 视角快捷唤起的附近 NPC 与容器选择窗 */}
+      <NearbyInteractModal
+        bot={bot}
+        open={nearbyModal.open}
+        initialTab={nearbyModal.tab}
+        onClose={() => setNearbyModal((v) => ({ ...v, open: false }))}
       />
     </div>
   );

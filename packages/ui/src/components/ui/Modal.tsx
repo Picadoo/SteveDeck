@@ -12,6 +12,10 @@ const SIZES = {
   full: "max-w-[min(1200px,95vw)]",
 } as const;
 
+// 弹窗叠放栈：支持从全屏 3D 弹窗上再开交互选择窗/箱子菜单，Escape 仅关闭最顶层弹窗，body overflow 在全部关闭后才恢复。
+const openModalStack: symbol[] = [];
+let savedBodyOverflow: string | null = null;
+
 export default function Modal({
   open,
   onClose,
@@ -19,6 +23,7 @@ export default function Modal({
   children,
   footer,
   size = "md",
+  zIndexClass = "z-50",
 }: {
   open: boolean;
   onClose: () => void;
@@ -26,6 +31,7 @@ export default function Modal({
   children: ReactNode;
   footer?: ReactNode;
   size?: keyof typeof SIZES;
+  zIndexClass?: string;
 }) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -33,9 +39,16 @@ export default function Modal({
 
   useEffect(() => {
     if (!open) return;
+    const modalId = Symbol("modal");
+    openModalStack.push(modalId);
+    if (openModalStack.length === 1) {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+    }
     // 打开时记住触发焦点的元素，关闭后还焦——键盘/读屏用户不会被丢回页面顶部
     const prevFocused = document.activeElement as HTMLElement | null;
     const onKey = (e: KeyboardEvent) => {
+      if (openModalStack[openModalStack.length - 1] !== modalId) return;
       if (e.key === "Escape") {
         onCloseRef.current();
         return;
@@ -60,8 +73,6 @@ export default function Modal({
       }
     };
     document.addEventListener("keydown", onKey);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
     // 打开后把焦点移进弹窗（首个可聚焦元素，退回面板本身）
     const raf = requestAnimationFrame(() => {
       const panel = panelRef.current;
@@ -73,7 +84,12 @@ export default function Modal({
     });
     return () => {
       document.removeEventListener("keydown", onKey);
-      document.body.style.overflow = prevOverflow;
+      const idx = openModalStack.lastIndexOf(modalId);
+      if (idx >= 0) openModalStack.splice(idx, 1);
+      if (openModalStack.length === 0) {
+        document.body.style.overflow = savedBodyOverflow ?? "";
+        savedBodyOverflow = null;
+      }
       cancelAnimationFrame(raf);
       // 还焦（元素还在文档里才还，否则忽略）
       if (prevFocused && document.contains(prevFocused)) prevFocused.focus();
@@ -85,7 +101,7 @@ export default function Modal({
   // fixed 定位就会被锁进那个容器盒子里——从侧栏开的弹窗会被挤成侧栏宽的窄条。
   // 挂到 body 上彻底免疫，无论从哪个角落打开都是真·全屏居中。
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div className={cn("fixed inset-0 flex items-center justify-center p-4", zIndexClass)}>
       <div
         className="absolute inset-0 bg-black/50 backdrop-blur-sm animate-fade-in"
         onClick={onClose}

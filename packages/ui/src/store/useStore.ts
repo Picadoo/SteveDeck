@@ -44,6 +44,8 @@ interface AppState {
   invMode: "lite" | "full";
   /** 可点击聊天：开=渲染 clickEvent/hoverEvent 为可点按钮+悬浮；关=当普通文本（防误点跑指令） */
   clickableChat: boolean;
+  /** 切出交互标签页时自动关闭 3D 视角（默认关=暂停流并保持热挂载，切回秒开） */
+  viewerCloseOnTabSwitch: boolean;
   conn: ConnState;
   bots: BotSummary[];
   logs: Record<string, LogLine[]>;
@@ -65,6 +67,7 @@ interface AppState {
   setTheme: (t: "light" | "dark") => void;
   setInvMode: (m: "lite" | "full") => void;
   setClickableChat: (v: boolean) => void;
+  setViewerCloseOnTabSwitch: (v: boolean) => void;
   setModuleConfig: (botId: string, module: string, config: Record<string, unknown>) => void;
   setInventory: (user: string, items: InventoryItem[]) => void;
   setWindow: (user: string, win: WindowState | null) => void;
@@ -127,6 +130,14 @@ function initialClickableChat(): boolean {
   }
 }
 
+function initialViewerCloseOnTabSwitch(): boolean {
+  try {
+    return localStorage.getItem("mcbot.viewer.closeOnTabSwitch") === "1"; // 默认不关闭，只暂停省资源
+  } catch {
+    return false;
+  }
+}
+
 const CMD_KEY = "mcbot.cmdhistory";
 function loadCmdHistory(): string[] {
   try {
@@ -142,6 +153,7 @@ export const useStore = create<AppState>((set, get) => ({
   theme: initialTheme(),
   invMode: initialInvMode(),
   clickableChat: initialClickableChat(),
+  viewerCloseOnTabSwitch: initialViewerCloseOnTabSwitch(),
   conn: { status: "disconnected", url: "", token: "" },
   bots: [],
   logs: {},
@@ -243,6 +255,14 @@ export const useStore = create<AppState>((set, get) => ({
       /* ignore */
     }
     set({ clickableChat: v });
+  },
+  setViewerCloseOnTabSwitch: (v) => {
+    try {
+      localStorage.setItem("mcbot.viewer.closeOnTabSwitch", v ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+    set({ viewerCloseOnTabSwitch: v });
   },
   toggleTheme: () => {
     const next = get().theme === "dark" ? "light" : "dark";

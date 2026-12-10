@@ -91,6 +91,9 @@ class BotInstance {
         this._chunkRetentionShrunk = false;
         this._configuredViewDistance = undefined;
         this._appliedViewDistance = 4;
+        this.spawnedAt = 0;
+        this._lastDisconnectReason = null;
+        this.onSessionEvent = null;
 
         this.init();
     }
@@ -349,6 +352,8 @@ class BotInstance {
                     this._preSpawnErrTimer = null;
                 }
                 this.spawnedAt = Date.now(); // 本次在线起点（用于在线时长显示）
+                this._lastDisconnectReason = null;
+                this.onSessionEvent?.({ type: 'online', at: this.spawnedAt, host: this.config.host });
                 // 若服务器屏蔽了 SLP ping 但已成功进服，则缓存当前结果，避免后续断线重连再等 ping 超时
                 if (this._forgeProbe === undefined) {
                     this._forgeProbe = { isForge: !!this._usingForge, fmlVersion: 0, mods: this._forgeMods || [] };
@@ -511,6 +516,7 @@ class BotInstance {
                         logger.warn(`[${this.config.username}] 超过 60 秒未收到服务器数据包（疑似后台半开死连接），正在重建连接`);
                         logger.flush();
                         this.uiLog('⚠️ 超过 60 秒未收到服务器响应，正在重建连接…', { level: 'warn', important: true });
+                        this._lastDisconnectReason = { reason: 'timeout', detail: '超过 60 秒未收到服务器响应' };
                         this.cleanup();
                         this.handleReconnect();
                     }
@@ -909,6 +915,22 @@ class BotInstance {
     cleanup() {
         this._cleaningUp = true;
         try {
+        if (this._hasSpawned && this.spawnedAt) {
+            const endInfo = this._lastDisconnectReason;
+            this._lastDisconnectReason = null;
+            this.spawnedAt = 0;
+            try {
+                this.onSessionEvent?.({
+                    type: 'offline',
+                    at: Date.now(),
+                    reason: endInfo?.reason || 'disconnect',
+                    detail: endInfo?.detail || null,
+                });
+            } catch (_e) { /* ignore */ }
+        } else {
+            this._lastDisconnectReason = null;
+            this.spawnedAt = 0;
+        }
         this.stopLightWalk?.();
         // 1. 调用所有模块的清理钩子
         if (this.cleanupHooks && this.cleanupHooks.length > 0) {
@@ -1047,6 +1069,7 @@ class BotInstance {
         // 停止的 bot 若不归零，UI 会永远显示「重连中」（实际已不会再重连）
         this.reconnectAttempts = 0;
         this.reconnectBackoff = 1;
+        this._lastDisconnectReason = { reason: 'stop', detail: '手动停止机器人' };
         this.cleanup();
         logger.info(`[${this.config.username}] 已停止机器人`);
         logger.flush();
@@ -1073,6 +1096,7 @@ class BotInstance {
         this._versionErrorScheduled = false;
         this.reconnectAttempts = 0;
         this.reconnectBackoff = 1;
+        this._lastDisconnectReason = { reason: 'stop', detail: '手动触发重连' };
         this.cleanup();
         this.uiLog('🔄 手动触发重连…', { important: true });
         // 句柄入 this.reconnectTimer（cleanup 会清它）：随后的 stop()/delete 能取消，杜绝已停止的 bot 被复活(CORE-1)

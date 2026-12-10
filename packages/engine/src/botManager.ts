@@ -3,6 +3,8 @@ import type { Server as IOServer } from "socket.io";
 import {
   type BotConfig,
   type BotConfigInput,
+  type BotSessionEndReason,
+  type BotSessionHistory,
   type BotSummary,
   type DataBundle,
   type LogLine,
@@ -19,8 +21,11 @@ import {
   saveDailyOnline,
   loadBotLogs,
   saveBotLogs,
+  loadSessionLogs,
+  saveSessionLogs,
 } from "./storage";
 import { DailyOnlineTracker } from "./utils/dailyOnline";
+import { SessionLogTracker } from "./utils/sessionLog";
 import { maxHealthOf } from "./utils/botStats";
 
 import type { BotInstance, BotInstanceCtor } from "./types/botInstance";
@@ -173,6 +178,9 @@ class BotManager {
   private dailyOnline = new DailyOnlineTracker();
   private dailyOnlineTimer: ReturnType<typeof setInterval> | null = null;
   private lastDailySaveAt = 0;
+  private sessionLog = new SessionLogTracker();
+  private sessionSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private shuttingDownReason: string | null = null;
 
   private hasClients(): boolean {
     const count = this.io?.engine?.clientsCount;
@@ -335,7 +343,91 @@ class BotManager {
     if (this.dailyOnlineTimer) clearInterval(this.dailyOnlineTimer);
     this.dailyOnlineTimer = setInterval(() => this.tickDailyOnline(false), 30_000);
     this.dailyOnlineTimer.unref?.();
+    if (this.sessionSaveTimer) {
+      clearTimeout(this.sessionSaveTimer);
+      this.sessionSaveTimer = null;
+    }
+    this.shuttingDownReason = null;
+    this.sessionLog = new SessionLogTracker({ initial: loadSessionLogs() });
+    if (this.sessionLog.isDirty()) {
+      this.scheduleSessionLogSave(1000);
+    }
     logger.info(`[BotManager] 已加载 ${this.configs.length} 个机器人配置`);
+  }
+
+  private scheduleSessionLogSave(delayMs = 2000): void {
+    if (this.sessionSaveTimer !== null) return;
+    this.sessionSaveTimer = setTimeout(() => {
+      this.sessionSaveTimer = null;
+      this.flushSessionLogs();
+    }, delayMs);
+    this.sessionSaveTimer.unref?.();
+  }
+
+  markShuttingDown(reason = "引擎重启/关闭"): void {
+    this.shuttingDownReason = reason;
+  }
+
+  flushSessionLogs(): void {
+    if (this.sessionSaveTimer !== null) {
+      clearTimeout(this.sessionSaveTimer);
+      this.sessionSaveTimer = null;
+    }
+    if (this.shuttingDownReason) {
+      this.sessionLog.closeAllOpen(Date.now(), "restart", this.shuttingDownReason);
+    }
+    if (!this.sessionLog.isDirty()) return;
+    saveSessionLogs(this.sessionLog.snapshotForDisk());
+    this.sessionLog.markSaved();
+  }
+
+  private handleSessionEvent(
+    id: string,
+    ev: { type: "online" | "offline"; at: number; host?: string; reason?: string; detail?: string | null },
+  ): void {
+    if (ev.type === "online") {
+      this.sessionLog.recordOnline(id, ev.at, ev.host);
+      this.dailyOnline.syncOne(id, true, ev.at);
+      this.scheduleSessionLogSave(2000);
+      return;
+    }
+    const reason: BotSessionEndReason = this.shuttingDownReason
+      ? "restart"
+      : ev.reason === "kick" ||
+          ev.reason === "stop" ||
+          ev.reason === "timeout" ||
+          ev.reason === "restart" ||
+          ev.reason === "error"
+        ? ev.reason
+        : "disconnect";
+    const detail = this.shuttingDownReason || ev.detail || null;
+    this.sessionLog.recordOffline(id, ev.at, reason, detail);
+    this.dailyOnline.syncOne(id, false, ev.at);
+    this.scheduleSessionLogSave(2000);
+  }
+
+  getSessionHistory(id: string): BotSessionHistory | null {
+    const cfg = this.configById.get(id);
+    if (!cfg) return null;
+    const inst = this.bots.get(id);
+    const bot = inst?.bot;
+    // biome-ignore lint/complexity/useOptionalChain: 保留 inst 别名判断防止 TS 误报
+    const online = !!(inst && bot && bot.entity);
+    return {
+      botId: id,
+      online,
+      currentOnlineAt: this.sessionLog.getCurrentOnlineAt(id) ?? (online && inst.spawnedAt ? inst.spawnedAt : null),
+      todayOnlineSec: this.dailyOnline.getTodaySec(id, online),
+      sessions: this.sessionLog.getSessions(id),
+    };
+  }
+
+  clearSessionHistory(id: string): boolean {
+    if (!this.configById.has(id)) return false;
+    if (this.sessionLog.clearHistory(id)) {
+      this.flushSessionLogs();
+    }
+    return true;
   }
 
   private getOnlineIds(): string[] {
@@ -808,6 +900,9 @@ class BotManager {
       this.botLogsDirty = true;
       this.scheduleBotLogsSave(1000);
     }
+    if (this.sessionLog.removeBot(id)) {
+      this.scheduleSessionLogSave(1000);
+    }
     this.dailyOnline.remove(id);
     this.flushDailyOnline();
     const before = this.configs.length;
@@ -956,6 +1051,7 @@ class BotManager {
         () => this.persist(),
         () => this.loadScripts(), // 冷启动预载全局脚本库（修复重启后定时脚本/触发器不续跑）
       );
+      inst.onSessionEvent = (ev) => this.handleSessionEvent(cfg.id, ev);
       this.bots.set(cfg.id, inst);
       logger.info(`[BotManager] ${cfg.username}@${cfg.host} 已创建`);
     } catch (e: any) {

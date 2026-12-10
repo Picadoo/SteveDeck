@@ -1049,6 +1049,28 @@ export function compactObservation(obs: Observation): Record<string, unknown> {
   return out;
 }
 
+// ==================== 上下线会话记录 ====================
+
+export type BotSessionEndReason = "disconnect" | "kick" | "stop" | "timeout" | "restart" | "error";
+
+export interface BotSessionRecord {
+  id: string;
+  onlineAt: number;
+  offlineAt: number | null;
+  durationSec: number | null;
+  reason?: BotSessionEndReason | null;
+  detail?: string | null;
+  host?: string;
+}
+
+export interface BotSessionHistory {
+  botId: string;
+  online: boolean;
+  currentOnlineAt: number | null;
+  todayOnlineSec: number;
+  sessions: BotSessionRecord[];
+}
+
 // ==================== Socket.IO 握手鉴权 ====================
 
 export interface HandshakeAuth {

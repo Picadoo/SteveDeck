@@ -140,6 +140,23 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
     res.json({ bots: botManager.buildSnapshot() });
   });
 
+  app.get("/api/bots/:id/sessions", authGuard, (req: Request, res: Response): void => {
+    const history = botManager.getSessionHistory(String(req.params.id || ""));
+    if (!history) {
+      res.status(404).json({ error: "bot not found" });
+      return;
+    }
+    res.json(history);
+  });
+
+  app.delete("/api/bots/:id/sessions", authGuard, (req: Request, res: Response): void => {
+    if (!botManager.clearSessionHistory(String(req.params.id || ""))) {
+      res.status(404).json({ error: "bot not found" });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
   // 引擎自身资源占用（前端侧栏定时展示）。CPU% = 两次调用间 user+system 增量 / 墙钟（单核 100 制）；
   // 1s 结果缓存：避免多客户端（桌面+手机）交错轮询把采样窗口切碎导致 CPU% 剧烈跳变。
   let statsLastCpu = process.cpuUsage();

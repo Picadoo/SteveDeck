@@ -516,6 +516,7 @@ export class LightWebGLRenderer {
   // 帧循环、自动降质与静止降帧（挂机静止 1.5s 后自动降至 ~4fps，任意操作/实体包瞬回 60fps）
   private rafId = 0;
   private destroyed = false;
+  private _paused = false;
   private lastTime = 0;
   private lastActiveAt = performance.now();
   private lastRenderAt = 0;
@@ -687,8 +688,10 @@ export class LightWebGLRenderer {
 
   resize(): void {
     const rect = this.canvas.getBoundingClientRect();
-    const cssW = Math.max(1, Math.floor(rect.width));
-    const cssH = Math.max(1, Math.floor(rect.height));
+    // 切换标签页隐藏时容器宽高为 0，不能把画布压成 1x1 破坏现有帧缓冲
+    if (rect.width < 2 || rect.height < 2) return;
+    const cssW = Math.floor(rect.width);
+    const cssH = Math.floor(rect.height);
     const dpr = this.baseDpr * QUALITY_STEPS[this.qualityIdx];
     const w = Math.max(1, Math.floor(cssW * dpr));
     const h = Math.max(1, Math.floor(cssH * dpr));
@@ -1046,9 +1049,30 @@ export class LightWebGLRenderer {
     }
   }
 
+  setPaused(paused: boolean): void {
+    if (this._paused === paused) return;
+    this._paused = paused;
+    if (paused) {
+      if (this.rafId) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = 0;
+      }
+      return;
+    }
+    this.resize();
+    this.markActive();
+    this.lastTime = performance.now();
+    if (!this.destroyed && !this.rafId) {
+      this.rafId = requestAnimationFrame(this.loop);
+    }
+  }
+
   // ===== 主渲染循环 =====
   private loop = (now: number): void => {
-    if (this.destroyed) return;
+    if (this.destroyed || this._paused) {
+      this.rafId = 0;
+      return;
+    }
     this.rafId = requestAnimationFrame(this.loop);
 
     if (document.hidden) {

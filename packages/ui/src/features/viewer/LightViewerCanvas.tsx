@@ -21,6 +21,7 @@ export interface LightViewerCanvasProps {
   viewDist: number;
   flatColor: boolean;
   showNameplates?: boolean;
+  paused?: boolean;
   resetOrbitSeq?: number;
   reloadKey: number;
   selectedTarget?: SelectedTarget;
@@ -46,6 +47,7 @@ export default function LightViewerCanvas({
   viewDist,
   flatColor,
   showNameplates = true,
+  paused = false,
   resetOrbitSeq = 0,
   reloadKey,
   selectedTarget,
@@ -81,6 +83,8 @@ export default function LightViewerCanvas({
   flatColorRef.current = flatColor;
   const showNameplatesRef = useRef(showNameplates);
   showNameplatesRef.current = showNameplates;
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
   const firstPersonRef = useRef(firstPerson);
   firstPersonRef.current = firstPerson;
   const viewDistRef = useRef(viewDist);
@@ -97,6 +101,18 @@ export default function LightViewerCanvas({
   useEffect(() => {
     rendererRef.current?.setSelectedTarget(selectedTarget ?? null);
   }, [selectedTarget]);
+
+  // 后台切标签暂停/恢复渲染与区块流推送（保留连接与世界缓存，切回瞬开）
+  useEffect(() => {
+    rendererRef.current?.setPaused(paused);
+    const s = socketRef.current;
+    if (!s?.connected) return;
+    if (paused) {
+      s.emit("viewer:pause");
+    } else if (typeof document === "undefined" || !document.hidden) {
+      s.emit("viewer:resume");
+    }
+  }, [paused]);
 
   // 名牌显隐瞬切
   useEffect(() => {
@@ -185,6 +201,7 @@ export default function LightViewerCanvas({
     renderer.showNameplates = showNameplatesRef.current !== false;
     renderer.setFlatColorMode(flatColorRef.current);
     renderer.setSelectedTarget(selectedTargetRef.current);
+    if (pausedRef.current) renderer.setPaused(true);
     // 图集优先相对路径，失败回退到主引擎同源路径（仅 62.5KB，强缓存后 0 流量）
     renderer.loadAtlas("./viewer/atlas-1.12.2.png", `${base}/viewer/atlas-1.12.2.png`);
     rendererRef.current = renderer;
@@ -418,7 +435,7 @@ export default function LightViewerCanvas({
     };
 
     const kickViewerSocket = (fromAppResume: boolean) => {
-      if (disposed || authRejected) return;
+      if (disposed || authRejected || pausedRef.current) return;
       if (typeof document !== "undefined" && document.hidden) return;
       if (!socket.connected) {
         setStatus("connecting");
@@ -436,7 +453,7 @@ export default function LightViewerCanvas({
     const onVisibilityChange = () => {
       if (document.hidden) {
         if (socket.connected) socket.emit("viewer:pause");
-      } else {
+      } else if (!pausedRef.current) {
         kickViewerSocket(false);
       }
     };
@@ -458,7 +475,7 @@ export default function LightViewerCanvas({
           setErrMsg(res?.error || "视角启动失败");
           return;
         }
-        if (typeof document !== "undefined" && document.hidden && socket.connected) {
+        if ((pausedRef.current || (typeof document !== "undefined" && document.hidden)) && socket.connected) {
           socket.emit("viewer:pause");
         }
       });

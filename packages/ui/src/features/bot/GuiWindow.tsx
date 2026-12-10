@@ -198,6 +198,7 @@ export default function GuiWindow({ bot }: { bot: BotSummary }) {
       onClose={isAutomated ? collapseAuto : closeGameWindow}
       title={win.title}
       size="lg"
+      zIndexClass="z-[60]"
       footer={
         <>
           <Button type="button" variant="ghost" onClick={refresh}>
