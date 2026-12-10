@@ -29,6 +29,8 @@ import {
   SlidersHorizontal,
   Search,
   Boxes,
+  Lock,
+  Unlock,
   X,
 } from "lucide-react";
 import { Button, Input } from "@/components/ui/primitives";
@@ -66,6 +68,20 @@ function entityKindLabel(kind: number): string {
     default:
       return "实体";
   }
+}
+
+function scrollNearestAncestor(el: HTMLElement | null, deltaY: number): void {
+  let cur = el?.parentElement ?? null;
+  while (cur) {
+    const style = window.getComputedStyle(cur);
+    const oy = style.overflowY;
+    if ((oy === "auto" || oy === "scroll") && cur.scrollHeight > cur.clientHeight + 2) {
+      cur.scrollBy({ top: deltaY, behavior: "smooth" });
+      return;
+    }
+    cur = cur.parentElement;
+  }
+  window.scrollBy({ top: deltaY, behavior: "smooth" });
 }
 
 // 按需懒加载自研 WebGL1 轻量渲染器（零 Three.js、零 iframe；未开视角时主包 0 增量）
@@ -182,7 +198,7 @@ function ViewerHud({
       onClick={onToggle}
       title="点击收起坐标与状态"
       aria-expanded={true}
-      className="pointer-events-auto flex min-w-0 max-w-[48%] shrink-0 items-center gap-1.5 truncate rounded-md bg-black/55 px-1.5 py-0.5 font-mono text-[10px] text-white shadow transition-colors hover:bg-black/75 sm:max-w-[52%] sm:gap-2 sm:px-2 sm:py-1 sm:text-[11px]"
+      className="pointer-events-auto flex min-w-0 max-w-[44%] shrink-0 items-center gap-1.5 truncate rounded-md bg-black/55 px-1.5 py-0.5 font-mono text-[10px] text-white shadow transition-colors hover:bg-black/75 sm:max-w-[52%] sm:gap-2 sm:px-2 sm:py-1 sm:text-[11px]"
     >
       <span className="flex min-w-0 items-center gap-0.5 truncate sm:gap-1">
         <MapPin className="h-3 w-3 shrink-0 text-emerald-400" />
@@ -444,6 +460,7 @@ export default function Viewer({
   const liveScript = useStore((s) => s.bots.find((b) => b.id === bot.id)?.modules.script) ?? bot.modules.script;
 
   const [walk, setWalk] = useState(false); // 操控模式：显示摇杆
+  const [lockCamera, setLockCamera] = useState(false); // 锁定镜头旋转，方便手机竖向滑屏翻页
   const [showMods, setShowMods] = useState(false); // 模块快速开关折叠
   const [overlayCfg, setOverlayCfg] = useState<ViewerOverlayConfig>(loadViewerOverlayConfig);
   const [showOverlayCfg, setShowOverlayCfg] = useState(false);
@@ -506,12 +523,15 @@ export default function Viewer({
     turnAcc.current.dy = 0;
     cmd.control.turn(bot.id, dx * 0.012, dy * 0.012);
   };
-  const stopDrag = () => {
+  const stopDrag = useCallback(() => {
     dragRef.current = null;
     dragTapRef.current = null;
     if (turnAcc.current.raf) cancelAnimationFrame(turnAcc.current.raf);
     turnAcc.current = { dx: 0, dy: 0, raf: 0 };
-  };
+  }, []);
+  useEffect(() => {
+    if (lockCamera) stopDrag();
+  }, [lockCamera, stopDrag]);
   useEffect(
     () => () => {
       if (turnAcc.current.raf) cancelAnimationFrame(turnAcc.current.raf);
@@ -800,380 +820,384 @@ export default function Viewer({
 
   return (
     <div className="space-y-2">
-      <div className={cn("relative w-full overflow-hidden rounded-lg border border-border bg-[#94c7f5]", frameClass)}>
-        {bot.online ? (
-          <Suspense
-            fallback={
-              <div className="flex h-full items-center justify-center gap-2 bg-surface-2/80 text-sm text-muted">
-                <RefreshCw className="h-4 w-4 animate-spin" />
-                加载 3D 渲染器…
-              </div>
-            }
-          >
-            <LightViewerCanvas
-              connUrl={connUrl}
-              token={connToken}
-              botId={bot.id}
-              firstPerson={firstPerson}
-              viewDist={viewDist}
-              flatColor={flatColor}
-              showNameplates={showNames}
-              paused={paused}
-              resetOrbitSeq={resetOrbitSeq}
-              reloadKey={reloadKey}
-              selectedTarget={
-                selectedTarget
-                  ? selectedTarget.type === "entity"
-                    ? { type: "entity", id: selectedTarget.id }
-                    : { type: "block", x: selectedTarget.x, y: selectedTarget.y, z: selectedTarget.z }
-                  : null
-              }
-              pickCenterReq={pickCenterReq}
-              onPick={handlePick}
-              onSelectedEntitySync={handleSelectedEntitySync}
-              onCamYaw={handleCamYaw}
-              onTrafficKb={setTrafficKb}
-            />
-          </Suspense>
-        ) : (
-          <div className="flex h-full items-center justify-center bg-black/75 text-sm text-muted">机器人当前离线</div>
-        )}
-
-        {/* 悬浮字幕（开启走动摇杆时上移避让） */}
-        <ChatOverlay
-          botId={bot.id}
-          className={walk ? "bottom-[8.8rem]" : undefined}
-          enabled={overlayCfg.chatEnabled}
-          maxLines={overlayCfg.chatMaxLines}
-          showMs={overlayCfg.chatDurationSec * 1000}
-          maxWidthPct={overlayCfg.chatMaxWidthPct}
-          size={overlayCfg.chatSize}
-          channels={overlayCfg.chatChannels}
-        />
-
-        {/* 顶部浮层：左上可折叠坐标状态 HUD + 右上紧凑工具条（自动换行防重叠） */}
-        <div className="pointer-events-none absolute inset-x-1.5 top-1.5 z-20 flex items-start justify-between gap-1.5 sm:inset-x-2 sm:top-2">
-          {overlayCfg.showHud ? (
-            <ViewerHud
-              botId={bot.id}
-              fallbackBot={bot}
-              trafficKb={trafficKb}
-              collapsed={hudCollapsed}
-              onToggle={toggleHudCollapsed}
-            />
-          ) : (
-            <span />
+      <div className="flex items-stretch gap-1.5">
+        <div
+          className={cn(
+            "relative min-w-0 flex-1 overflow-hidden rounded-lg border border-border bg-[#94c7f5]",
+            frameClass,
           )}
-          <div className="pointer-events-none flex min-w-0 flex-1 flex-wrap items-center justify-end gap-1">
-            <button
-              type="button"
-              onClick={toggleShowNames}
-              title={showNames ? "点击隐藏实体名牌（选中目标仍保留名牌）" : "点击显示实体名牌"}
-              className={cn(
-                "pointer-events-auto flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] transition-colors sm:px-2 sm:py-1 sm:text-[11px]",
-                showNames
-                  ? "bg-black/55 text-white hover:bg-black/75"
-                  : "bg-black/40 text-white/60 hover:bg-black/65 hover:text-white",
+        >
+          {bot.online ? (
+            <Suspense
+              fallback={
+                <div className="flex h-full items-center justify-center gap-2 bg-surface-2/80 text-sm text-muted">
+                  <RefreshCw className="h-4 w-4 animate-spin" />
+                  加载 3D 渲染器…
+                </div>
+              }
+            >
+              <LightViewerCanvas
+                connUrl={connUrl}
+                token={connToken}
+                botId={bot.id}
+                firstPerson={firstPerson}
+                viewDist={viewDist}
+                flatColor={flatColor}
+                showNameplates={showNames}
+                paused={paused}
+                lockCamera={lockCamera}
+                resetOrbitSeq={resetOrbitSeq}
+                reloadKey={reloadKey}
+                selectedTarget={
+                  selectedTarget
+                    ? selectedTarget.type === "entity"
+                      ? { type: "entity", id: selectedTarget.id }
+                      : { type: "block", x: selectedTarget.x, y: selectedTarget.y, z: selectedTarget.z }
+                    : null
+                }
+                pickCenterReq={pickCenterReq}
+                onPick={handlePick}
+                onSelectedEntitySync={handleSelectedEntitySync}
+                onCamYaw={handleCamYaw}
+                onTrafficKb={setTrafficKb}
+              />
+            </Suspense>
+          ) : (
+            <div className="flex h-full items-center justify-center bg-black/75 text-sm text-muted">机器人当前离线</div>
+          )}
+
+          {/* 悬浮字幕（开启走动摇杆时上移避让） */}
+          <ChatOverlay
+            botId={bot.id}
+            className={walk ? "bottom-[8.8rem]" : undefined}
+            enabled={overlayCfg.chatEnabled}
+            maxLines={overlayCfg.chatMaxLines}
+            showMs={overlayCfg.chatDurationSec * 1000}
+            maxWidthPct={overlayCfg.chatMaxWidthPct}
+            size={overlayCfg.chatSize}
+            channels={overlayCfg.chatChannels}
+          />
+
+          {/* 顶部浮层：左上可折叠坐标状态 HUD + 右上精简高频按钮（NPC/箱子/人称/放大） */}
+          <div className="pointer-events-none absolute inset-x-1.5 top-1.5 z-20 flex items-start justify-between gap-1.5 sm:inset-x-2 sm:top-2">
+            {overlayCfg.showHud ? (
+              <ViewerHud
+                botId={bot.id}
+                fallbackBot={bot}
+                trafficKb={trafficKb}
+                collapsed={hudCollapsed}
+                onToggle={toggleHudCollapsed}
+              />
+            ) : (
+              <span />
+            )}
+            <div className="pointer-events-none flex min-w-0 flex-1 flex-wrap items-center justify-end gap-1">
+              {onOpenNearby && bot.online && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onOpenNearby("npc")}
+                    title="扫描附近 NPC / 生物（不关闭 3D 视角）"
+                    className="pointer-events-auto flex items-center gap-1 rounded-md bg-black/60 px-1.5 py-1 text-[10px] font-medium text-white shadow transition-colors hover:bg-black/80 sm:px-2 sm:text-[11px]"
+                  >
+                    <Search className="h-3 w-3 text-emerald-300" /> NPC
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenNearby("container")}
+                    title="扫描附近容器 / 箱子（不关闭 3D 视角）"
+                    className="pointer-events-auto flex items-center gap-1 rounded-md bg-black/60 px-1.5 py-1 text-[10px] font-medium text-white shadow transition-colors hover:bg-black/80 sm:px-2 sm:text-[11px]"
+                  >
+                    <Boxes className="h-3 w-3 text-amber-300" /> 箱子
+                  </button>
+                </>
               )}
-            >
-              <Tag className="h-3 w-3" /> 名牌
-            </button>
-            <button
-              type="button"
-              onClick={toggleFlatColor}
-              title={flatColor ? "当前极速纯色（点击切回 1.12 像素贴图）" : "当前 1.12 像素贴图（点击切极速纯色更省 GPU）"}
-              className="pointer-events-auto flex items-center gap-1 rounded-md bg-black/55 px-1.5 py-0.5 text-[10px] text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
-            >
-              <Sparkles className="h-3 w-3" /> {flatColor ? "纯色" : "材质"}
-            </button>
-            <select
-              value={viewDist}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                setViewDist(v);
+              {!walk && (
+                <button
+                  type="button"
+                  onClick={() => setFirstPerson((v) => !v)}
+                  title={firstPerson ? "切第三人称（自由转镜头，0 流量瞬切）" : "切第一人称（机器人视线，0 流量瞬切）"}
+                  className="pointer-events-auto flex items-center gap-1 rounded-md bg-black/60 px-1.5 py-1 text-[10px] text-white shadow transition-colors hover:bg-black/80 sm:px-2 sm:text-[11px]"
+                >
+                  {firstPerson ? (
+                    <>
+                      <Users className="h-3 w-3" />
+                      <span className="sm:hidden">3P</span>
+                      <span className="hidden sm:inline">三人称</span>
+                    </>
+                  ) : (
+                    <>
+                      <User className="h-3 w-3" />
+                      <span className="sm:hidden">1P</span>
+                      <span className="hidden sm:inline">一人称</span>
+                    </>
+                  )}
+                </button>
+              )}
+              {!popout && onPopout && (
+                <button
+                  type="button"
+                  onClick={onPopout}
+                  title="放大"
+                  className="pointer-events-auto rounded-md bg-black/60 px-1.5 py-1 text-white shadow transition-colors hover:bg-black/80 sm:px-2"
+                >
+                  <Maximize2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* 第一人称：全屏拖动 = 转机器人视线（yaw + pitch）；锁视角时让位给原生竖向滚动；短按准心点选 / 右键直接交互 */}
+          {dragTurn && (
+            <div
+              role="application"
+              aria-label="第一人称视角操控区"
+              className={cn(
+                "absolute inset-0 z-[5] select-none",
+                lockCamera ? "cursor-default touch-pan-y" : "cursor-grab touch-none active:cursor-grabbing",
+              )}
+              onPointerDown={(e) => {
+                if (e.pointerType === "mouse" && e.button !== 0) return;
+                if (lockCamera) {
+                  dragTapRef.current = { x: e.clientX, y: e.clientY, at: Date.now(), moved: false };
+                  return;
+                }
+                dragRef.current = { x: e.clientX, y: e.clientY };
+                dragTapRef.current = { x: e.clientX, y: e.clientY, at: Date.now(), moved: false };
                 try {
-                  localStorage.setItem(DIST_KEY, String(v));
+                  e.currentTarget.setPointerCapture(e.pointerId);
                 } catch {
                   /* ignore */
                 }
               }}
-              title="视距（区块数）：实时增量调整，不重连"
-              className="pointer-events-auto cursor-pointer appearance-none rounded-md border-0 bg-black/55 px-1.5 py-0.5 text-[10px] text-white outline-none transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
-            >
-              {DIST_OPTIONS.map((o) => (
-                <option key={o.v} value={o.v} className="bg-neutral-900 text-white">
-                  视距·{o.label}
-                </option>
-              ))}
-            </select>
-            {!firstPerson && (
-              <button
-                type="button"
-                onClick={() => setResetOrbitSeq((k) => k + 1)}
-                title="复位第三人称镜头（不重连视角流）"
-                className="pointer-events-auto flex items-center gap-1 rounded-md bg-black/55 px-1.5 py-0.5 text-[10px] text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
-              >
-                <Compass className="h-3 w-3" />
-                <span className="hidden sm:inline">复位</span>
-              </button>
-            )}
-            {!walk && (
-              <button
-                type="button"
-                onClick={() => setFirstPerson((v) => !v)}
-                title={firstPerson ? "切第三人称（自由转镜头，0 流量瞬切）" : "切第一人称（机器人视线，0 流量瞬切）"}
-                className="pointer-events-auto flex items-center gap-1 rounded-md bg-black/55 px-1.5 py-0.5 text-[10px] text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1 sm:text-[11px]"
-              >
-                {firstPerson ? (
-                  <>
-                    <Users className="h-3 w-3" /> 三人称
-                  </>
-                ) : (
-                  <>
-                    <User className="h-3 w-3" /> 一人称
-                  </>
-                )}
-              </button>
-            )}
-            {onOpenNearby && bot.online && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onOpenNearby("npc")}
-                  title="扫描附近 NPC / 生物（不关闭 3D 视角）"
-                  className="pointer-events-auto rounded-md bg-black/55 px-1.5 py-0.5 text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1"
-                >
-                  <Search className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onOpenNearby("container")}
-                  title="扫描附近容器 / 箱子（不关闭 3D 视角）"
-                  className="pointer-events-auto rounded-md bg-black/55 px-1.5 py-0.5 text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1"
-                >
-                  <Boxes className="h-3.5 w-3.5" />
-                </button>
-              </>
-            )}
-            {!popout && onPopout && (
-              <button
-                type="button"
-                onClick={onPopout}
-                title="放大"
-                className="pointer-events-auto rounded-md bg-black/55 px-1.5 py-0.5 text-white transition-colors hover:bg-black/75 sm:px-2 sm:py-1"
-              >
-                <Maximize2 className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-        </div>
+              onPointerMove={(e) => {
+                if (
+                  dragTapRef.current &&
+                  !dragTapRef.current.moved &&
+                  Math.hypot(e.clientX - dragTapRef.current.x, e.clientY - dragTapRef.current.y) > 8
+                ) {
+                  dragTapRef.current.moved = true;
+                }
+                if (lockCamera || !dragRef.current) return;
+                const dx = e.clientX - dragRef.current.x;
+                const dy = e.clientY - dragRef.current.y;
+                if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+                dragRef.current = { x: e.clientX, y: e.clientY };
+                turnAcc.current.dx += dx;
+                turnAcc.current.dy += dy;
+                if (!turnAcc.current.raf) turnAcc.current.raf = requestAnimationFrame(flushTurn);
+              }}
+              onPointerUp={(e) => {
+                const tap = dragTapRef.current;
+                const wasTap =
+                  e.type === "pointerup" &&
+                  tap &&
+                  !tap.moved &&
+                  (e.pointerType !== "mouse" || e.button === 0) &&
+                  Date.now() - tap.at < 350;
+                stopDrag();
+                if (wasTap) {
+                  setPickCenterReq({ seq: ++pickSeqRef.current, mode: "select" });
+                }
+              }}
+              onPointerCancel={stopDrag}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setPickCenterReq({ seq: ++pickSeqRef.current, mode: "quickUse" });
+              }}
+            />
+          )}
 
-        {/* 第一人称：全屏拖动 = 转机器人视线（yaw + pitch）；短按准心点选 / 右键直接交互 */}
-        {dragTurn && (
-          <div
-            role="application"
-            aria-label="第一人称视角操控区"
-            className="absolute inset-0 z-[5] cursor-grab touch-none select-none active:cursor-grabbing"
-            onPointerDown={(e) => {
-              if (e.pointerType === "mouse" && e.button !== 0) return;
-              dragRef.current = { x: e.clientX, y: e.clientY };
-              dragTapRef.current = { x: e.clientX, y: e.clientY, at: Date.now(), moved: false };
-              try {
-                e.currentTarget.setPointerCapture(e.pointerId);
-              } catch {
-                /* ignore */
-              }
-            }}
-            onPointerMove={(e) => {
-              if (!dragRef.current) return;
-              if (
-                dragTapRef.current &&
-                !dragTapRef.current.moved &&
-                Math.hypot(e.clientX - dragTapRef.current.x, e.clientY - dragTapRef.current.y) > 8
-              ) {
-                dragTapRef.current.moved = true;
-              }
-              const dx = e.clientX - dragRef.current.x;
-              const dy = e.clientY - dragRef.current.y;
-              if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
-              dragRef.current = { x: e.clientX, y: e.clientY };
-              turnAcc.current.dx += dx;
-              turnAcc.current.dy += dy;
-              if (!turnAcc.current.raf) turnAcc.current.raf = requestAnimationFrame(flushTurn);
-            }}
-            onPointerUp={(e) => {
-              const tap = dragTapRef.current;
-              const wasTap =
-                e.type === "pointerup" &&
-                tap &&
-                !tap.moved &&
-                (e.pointerType !== "mouse" || e.button === 0) &&
-                Date.now() - tap.at < 350;
-              stopDrag();
-              if (wasTap) {
-                setPickCenterReq({ seq: ++pickSeqRef.current, mode: "select" });
-              }
-            }}
-            onPointerCancel={stopDrag}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              setPickCenterReq({ seq: ++pickSeqRef.current, mode: "quickUse" });
-            }}
-          />
-        )}
-
-        {/* 第一人称中心准心 + 快捷右键/攻击浮钮 */}
-        {firstPerson && bot.online && (
-          <>
-            <div className="pointer-events-none absolute inset-0 z-[6] flex items-center justify-center">
-              <div className="relative h-4 w-4 opacity-80">
-                <span className="absolute left-1/2 top-0 h-full w-0.5 -translate-x-1/2 bg-white shadow" />
-                <span className="absolute left-0 top-1/2 h-0.5 w-full -translate-y-1/2 bg-white shadow" />
+          {/* 第一人称中心准心 + 快捷右键/攻击浮钮 */}
+          {firstPerson && bot.online && (
+            <>
+              <div className="pointer-events-none absolute inset-0 z-[6] flex items-center justify-center">
+                <div className="relative h-4 w-4 opacity-80">
+                  <span className="absolute left-1/2 top-0 h-full w-0.5 -translate-x-1/2 bg-white shadow" />
+                  <span className="absolute left-0 top-1/2 h-0.5 w-full -translate-y-1/2 bg-white shadow" />
+                </div>
               </div>
-            </div>
+              <div
+                className={cn(
+                  "absolute right-2 z-20 flex items-center gap-1.5",
+                  walk ? "bottom-[8.8rem]" : "bottom-2",
+                )}
+              >
+                <button
+                  type="button"
+                  onClick={() => setPickCenterReq({ seq: ++pickSeqRef.current, mode: "quickUse" })}
+                  className="flex items-center gap-1 rounded-md border border-emerald-400/40 bg-emerald-600/85 px-2.5 py-1.5 text-xs font-medium text-white shadow backdrop-blur-sm active:scale-95"
+                >
+                  <Hand className="h-3.5 w-3.5" /> 右键交互
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void cmd.control.tap(bot.id, "attack")}
+                  className="flex items-center gap-1 rounded-md border border-rose-400/40 bg-rose-600/80 px-2.5 py-1.5 text-xs font-medium text-white shadow backdrop-blur-sm active:scale-95"
+                >
+                  <Swords className="h-3.5 w-3.5" /> 攻击
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* 3D 点选目标浮窗动作条（触屏点选或桌面左键选中 NPC/方块后弹出，支持一键右键/走近/攻击/踩点） */}
+          {overlayCfg.showTargetBar && selectedTarget && bot.online && (
             <div
               className={cn(
-                "absolute right-2 z-20 flex items-center gap-1.5",
-                walk ? "bottom-[8.8rem]" : "bottom-2",
+                "absolute left-1/2 z-20 flex max-w-[calc(100%-0.75rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-1 rounded-lg border border-emerald-400/40 bg-black/75 px-2 py-1 text-[10px] text-white shadow-lg backdrop-blur-sm sm:gap-1.5 sm:px-2.5 sm:py-1.5 sm:text-[11px]",
+                walk ? "top-11" : firstPerson ? "bottom-12" : "bottom-2",
               )}
             >
+              {selectedTarget.type === "entity" ? (
+                <>
+                  <span className="max-w-[11rem] truncate font-medium text-emerald-300">
+                    {selectedTarget.name || entityKindLabel(selectedTarget.kind)}
+                  </span>
+                  <span className="font-mono text-[10px] text-white/70">{selectedTarget.dist}m</span>
+                  <button
+                    type="button"
+                    disabled={interacting}
+                    onClick={() => void interactEntityTarget(selectedTarget)}
+                    className="flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-500 active:scale-95 disabled:opacity-50"
+                  >
+                    <Hand className="h-3 w-3" /> 右键交互
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void gotoCoord(selectedTarget.x, selectedTarget.y, selectedTarget.z)}
+                    className="flex items-center gap-1 rounded bg-white/15 px-2 py-0.5 text-[11px] text-white hover:bg-white/25 active:scale-95"
+                  >
+                    <Navigation className="h-3 w-3" /> 靠近
+                  </button>
+                  <button
+                    type="button"
+                    disabled={interacting}
+                    onClick={() => void attackEntityTarget(selectedTarget)}
+                    className="flex items-center gap-1 rounded bg-rose-600/80 px-2 py-0.5 text-[11px] text-white hover:bg-rose-500 active:scale-95 disabled:opacity-50"
+                  >
+                    <Swords className="h-3 w-3" /> 攻击
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="font-mono text-emerald-300">
+                    方块 {selectedTarget.x},{selectedTarget.y},{selectedTarget.z}
+                  </span>
+                  <span className="font-mono text-[10px] text-white/70">{selectedTarget.dist}m</span>
+                  <button
+                    type="button"
+                    disabled={interacting}
+                    onClick={() => void interactBlockTarget(selectedTarget)}
+                    className="flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-500 active:scale-95 disabled:opacity-50"
+                  >
+                    <Hand className="h-3 w-3" /> 右键方块
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void gotoCoord(selectedTarget.x, selectedTarget.y + 1, selectedTarget.z)}
+                    className="flex items-center gap-1 rounded bg-white/15 px-2 py-0.5 text-[11px] text-white hover:bg-white/25 active:scale-95"
+                  >
+                    <Navigation className="h-3 w-3" /> 走过去
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => addMarkPoint(selectedTarget.x, selectedTarget.y + 1, selectedTarget.z)}
+                    className="flex items-center gap-1 rounded bg-white/15 px-2 py-0.5 text-[11px] text-white hover:bg-white/25 active:scale-95"
+                  >
+                    <MapPin className="h-3 w-3 text-emerald-400" /> 踩点
+                  </button>
+                </>
+              )}
               <button
                 type="button"
-                onClick={() => setPickCenterReq({ seq: ++pickSeqRef.current, mode: "quickUse" })}
-                className="flex items-center gap-1 rounded-md border border-emerald-400/40 bg-emerald-600/85 px-2.5 py-1.5 text-xs font-medium text-white shadow backdrop-blur-sm active:scale-95"
+                title="取消选中"
+                onClick={() => setSelectedTarget(null)}
+                className="rounded p-0.5 text-white/60 hover:bg-white/15 hover:text-white"
               >
-                <Hand className="h-3.5 w-3.5" /> 右键交互
-              </button>
-              <button
-                type="button"
-                onClick={() => void cmd.control.tap(bot.id, "attack")}
-                className="flex items-center gap-1 rounded-md border border-rose-400/40 bg-rose-600/80 px-2.5 py-1.5 text-xs font-medium text-white shadow backdrop-blur-sm active:scale-95"
-              >
-                <Swords className="h-3.5 w-3.5" /> 攻击
+                <X className="h-3.5 w-3.5" />
               </button>
             </div>
-          </>
-        )}
+          )}
 
-        {/* 3D 点选目标浮窗动作条（触屏点选或桌面左键选中 NPC/方块后弹出，支持一键右键/走近/攻击/踩点） */}
-        {overlayCfg.showTargetBar && selectedTarget && bot.online && (
-          <div
-            className={cn(
-              "absolute left-1/2 z-20 flex max-w-[calc(100%-0.75rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-1 rounded-lg border border-emerald-400/40 bg-black/75 px-2 py-1 text-[10px] text-white shadow-lg backdrop-blur-sm sm:gap-1.5 sm:px-2.5 sm:py-1.5 sm:text-[11px]",
-              walk ? "bottom-[4.8rem]" : firstPerson ? "bottom-12" : "bottom-2",
-            )}
-          >
-            {selectedTarget.type === "entity" ? (
-              <>
-                <span className="max-w-[11rem] truncate font-medium text-emerald-300">
-                  {selectedTarget.name || entityKindLabel(selectedTarget.kind)}
-                </span>
-                <span className="font-mono text-[10px] text-white/70">{selectedTarget.dist}m</span>
-                <button
-                  type="button"
-                  disabled={interacting}
-                  onClick={() => void interactEntityTarget(selectedTarget)}
-                  className="flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-500 active:scale-95 disabled:opacity-50"
-                >
-                  <Hand className="h-3 w-3" /> 右键交互
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void gotoCoord(selectedTarget.x, selectedTarget.y, selectedTarget.z)}
-                  className="flex items-center gap-1 rounded bg-white/15 px-2 py-0.5 text-[11px] text-white hover:bg-white/25 active:scale-95"
-                >
-                  <Navigation className="h-3 w-3" /> 靠近
-                </button>
-                <button
-                  type="button"
-                  disabled={interacting}
-                  onClick={() => void attackEntityTarget(selectedTarget)}
-                  className="flex items-center gap-1 rounded bg-rose-600/80 px-2 py-0.5 text-[11px] text-white hover:bg-rose-500 active:scale-95 disabled:opacity-50"
-                >
-                  <Swords className="h-3 w-3" /> 攻击
-                </button>
-              </>
-            ) : (
-              <>
-                <span className="font-mono text-emerald-300">
-                  方块 {selectedTarget.x},{selectedTarget.y},{selectedTarget.z}
-                </span>
-                <span className="font-mono text-[10px] text-white/70">{selectedTarget.dist}m</span>
-                <button
-                  type="button"
-                  disabled={interacting}
-                  onClick={() => void interactBlockTarget(selectedTarget)}
-                  className="flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-500 active:scale-95 disabled:opacity-50"
-                >
-                  <Hand className="h-3 w-3" /> 右键方块
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void gotoCoord(selectedTarget.x, selectedTarget.y + 1, selectedTarget.z)}
-                  className="flex items-center gap-1 rounded bg-white/15 px-2 py-0.5 text-[11px] text-white hover:bg-white/25 active:scale-95"
-                >
-                  <Navigation className="h-3 w-3" /> 走过去
-                </button>
-                <button
-                  type="button"
-                  onClick={() => addMarkPoint(selectedTarget.x, selectedTarget.y + 1, selectedTarget.z)}
-                  className="flex items-center gap-1 rounded bg-white/15 px-2 py-0.5 text-[11px] text-white hover:bg-white/25 active:scale-95"
-                >
-                  <MapPin className="h-3 w-3 text-emerald-400" /> 踩点
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              title="取消选中"
-              onClick={() => setSelectedTarget(null)}
-              className="rounded p-0.5 text-white/60 hover:bg-white/15 hover:text-white"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-
-        {/* 走动摇杆 */}
-        {walk && (
-          <div className="pointer-events-none absolute inset-0 z-10">
-            <div className="absolute bottom-3 left-3">
-              <Joystick onVector={onVector} />
-            </div>
-            <div className="absolute bottom-3 right-3 flex flex-col items-center gap-2">
-              <HoldButton
-                title="跳"
-                className="h-12 w-12 rounded-full border border-white/20 bg-black/35 text-white backdrop-blur-sm active:bg-white/30"
-                onPress={() => cmd.control.set(bot.id, { jump: true })}
-                onRelease={() => cmd.control.set(bot.id, { jump: false })}
-              >
-                <ChevronUp className="h-6 w-6" />
-              </HoldButton>
-              <div className="flex gap-2">
+          {/* 走动摇杆 */}
+          {walk && (
+            <div className="pointer-events-none absolute inset-0 z-10">
+              <div className="absolute bottom-3 left-3">
+                <Joystick onVector={onVector} />
+              </div>
+              <div className="absolute bottom-3 right-3 flex flex-col items-center gap-2">
                 <HoldButton
-                  title="左转"
-                  className="h-11 w-11 rounded-full border border-white/20 bg-black/35 text-white backdrop-blur-sm active:bg-white/30"
-                  onTick={() => cmd.control.turn(bot.id, -0.32)}
+                  title="跳"
+                  className="h-12 w-12 rounded-full border border-white/20 bg-black/35 text-white backdrop-blur-sm active:bg-white/30"
+                  onPress={() => cmd.control.set(bot.id, { jump: true })}
+                  onRelease={() => cmd.control.set(bot.id, { jump: false })}
                 >
-                  <RotateCcw className="h-5 w-5" />
+                  <ChevronUp className="h-6 w-6" />
                 </HoldButton>
-                <HoldButton
-                  title="右转"
-                  className="h-11 w-11 rounded-full border border-white/20 bg-black/35 text-white backdrop-blur-sm active:bg-white/30"
-                  onTick={() => cmd.control.turn(bot.id, 0.32)}
-                >
-                  <RotateCw className="h-5 w-5" />
-                </HoldButton>
+                <div className="flex gap-2">
+                  <HoldButton
+                    title="左转"
+                    className="h-11 w-11 rounded-full border border-white/20 bg-black/35 text-white backdrop-blur-sm active:bg-white/30"
+                    onTick={() => cmd.control.turn(bot.id, -0.32)}
+                  >
+                    <RotateCcw className="h-5 w-5" />
+                  </HoldButton>
+                  <HoldButton
+                    title="右转"
+                    className="h-11 w-11 rounded-full border border-white/20 bg-black/35 text-white backdrop-blur-sm active:bg-white/30"
+                    onTick={() => cmd.control.turn(bot.id, 0.32)}
+                  >
+                    <RotateCw className="h-5 w-5" />
+                  </HoldButton>
+                </div>
               </div>
             </div>
+          )}
+        </div>
+
+        {/* 触屏/手机端右侧独立上下滑屏条：紧贴系统滚动条，原生 touch-pan-y 绝不误转 3D 视角 */}
+        <div
+          title="在此条上下滑动可滚动页面，不会误转 3D 视角"
+          className="viewer-scroll-rail w-8 shrink-0 touch-pan-y select-none flex-col items-center justify-between rounded-lg border border-border/70 bg-surface-2/60 py-1.5 text-muted"
+        >
+          <button
+            type="button"
+            aria-label="向上滚动页面"
+            onClick={(e) => scrollNearestAncestor(e.currentTarget, -220)}
+            className="flex h-7 w-full touch-pan-y items-center justify-center rounded text-muted/80 active:bg-surface-2 active:text-fg"
+          >
+            <ChevronUp className="h-4 w-4" />
+          </button>
+          <div className="flex flex-1 flex-col items-center justify-center gap-1 py-1">
+            <span className="h-10 w-1.5 rounded-full bg-muted/40" />
+            <span className="text-[9px] leading-none text-muted/75 [writing-mode:vertical-rl]">滑屏</span>
           </div>
-        )}
+          <button
+            type="button"
+            aria-label="向下滚动页面"
+            onClick={(e) => scrollNearestAncestor(e.currentTarget, 220)}
+            className="flex h-7 w-full touch-pan-y items-center justify-center rounded text-muted/80 active:bg-surface-2 active:text-fg"
+          >
+            <ChevronDown className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
-      {/* 控制条 */}
+      {/* 控制区：第一排操控与高频操作 + 第二排画面设置（把次高频按键从 3D 画布请出来，不遮挡画面） */}
       <div className="flex flex-wrap items-center gap-1.5">
         <Button size="sm" variant={walk ? "primary" : "ghost"} onClick={toggleWalk} disabled={!bot.online}>
           <Gamepad2 className="h-3.5 w-3.5" /> {walk ? "停操控" : "操控"}
+        </Button>
+        <Button
+          size="sm"
+          variant={lockCamera ? "secondary" : "ghost"}
+          onClick={() => setLockCamera((v) => !v)}
+          className={lockCamera ? "border border-warning/40 bg-warning/15 text-warning" : undefined}
+          title="锁定 3D 镜头旋转，方便在画面上直接上下滑动滚动页面（仍可点选 NPC/方块）"
+        >
+          {lockCamera ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
+          {lockCamera ? "已锁视角" : "锁视角"}
         </Button>
         <Button
           size="sm"
@@ -1192,6 +1216,73 @@ export default function Viewer({
         <Button size="sm" variant={showScripts ? "secondary" : "ghost"} onClick={() => setShowScripts((v) => !v)}>
           <ScrollText className="h-3.5 w-3.5" /> 脚本
         </Button>
+        <Button size="sm" variant={showMods ? "secondary" : "ghost"} onClick={() => setShowMods((v) => !v)}>
+          模块
+          <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", showMods && "rotate-180")} />
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="ml-auto text-danger hover:bg-danger/10"
+          disabled={!bot.online}
+          title="停止脚本 + 正在执行的模块 + 移动操控；定时脚本保留（到点照常运行）"
+          onClick={async () => {
+            const r = await cmd.moduleAction(bot.id, "bot", "stopAll");
+            pushToast(r.ok ? "已停止所有操作（定时脚本保留）" : r.error || "停止失败", r.ok ? "success" : "error");
+          }}
+        >
+          <Square className="h-3.5 w-3.5" /> 全停
+        </Button>
+      </div>
+
+      {/* 第二排：画面显示与设置工具条 */}
+      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border/70 bg-surface-2/40 px-2 py-1">
+        <select
+          value={viewDist}
+          onChange={(e) => {
+            const v = Number(e.target.value);
+            setViewDist(v);
+            try {
+              localStorage.setItem(DIST_KEY, String(v));
+            } catch {
+              /* ignore */
+            }
+          }}
+          title="视距（区块数）：实时增量调整，不重连"
+          className="h-7 cursor-pointer rounded-md border border-border bg-surface px-2 text-xs text-fg outline-none hover:bg-surface-2"
+        >
+          {DIST_OPTIONS.map((o) => (
+            <option key={o.v} value={o.v}>
+              视距·{o.label}
+            </option>
+          ))}
+        </select>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={toggleFlatColor}
+          title={flatColor ? "当前极速纯色（点击切回 1.12 像素贴图）" : "当前 1.12 像素贴图（点击切极速纯色更省 GPU）"}
+        >
+          <Sparkles className="h-3.5 w-3.5" /> {flatColor ? "纯色" : "材质"}
+        </Button>
+        <Button
+          size="sm"
+          variant={showNames ? "secondary" : "ghost"}
+          onClick={toggleShowNames}
+          title={showNames ? "点击隐藏实体名牌（选中目标仍保留名牌）" : "点击显示实体名牌"}
+        >
+          <Tag className="h-3.5 w-3.5" /> 名牌
+        </Button>
+        {!firstPerson && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setResetOrbitSeq((k) => k + 1)}
+            title="复位第三人称镜头（不重连视角流）"
+          >
+            <Compass className="h-3.5 w-3.5" /> 复位
+          </Button>
+        )}
         <Button
           size="sm"
           variant="ghost"
@@ -1203,24 +1294,6 @@ export default function Viewer({
           title="重连视角流并复位镜头（不影响机器人）"
         >
           <RefreshCw className="h-3.5 w-3.5" /> 重载
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          className="text-danger hover:bg-danger/10"
-          disabled={!bot.online}
-          title="停止脚本 + 正在执行的模块 + 移动操控；定时脚本保留（到点照常运行）"
-          onClick={async () => {
-            const r = await cmd.moduleAction(bot.id, "bot", "stopAll");
-            pushToast(r.ok ? "已停止所有操作（定时脚本保留）" : r.error || "停止失败", r.ok ? "success" : "error");
-          }}
-        >
-          <Square className="h-3.5 w-3.5" /> 全停
-        </Button>
-        <span className="mx-0.5 h-4 w-px bg-border" />
-        <Button size="sm" variant="ghost" onClick={() => setShowMods((v) => !v)}>
-          模块
-          <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", showMods && "rotate-180")} />
         </Button>
         <Button
           size="sm"
@@ -1331,10 +1404,9 @@ export default function Viewer({
 
       {showHelp && (
         <p className="rounded-lg border border-border bg-surface-2/40 px-3 py-2 text-[11px] leading-relaxed text-muted">
-          <span className="text-fg">交互</span>：点选（触屏短按/左键）3D 里的 NPC 或方块可弹出操作条（一键右键/靠近/攻击/踩点），电脑端支持直接
-          <span className="text-fg">鼠标右键</span>场景里的 NPC 或箱子/按钮即时交互；
-          <span className="text-fg">第三人称</span>拖动转镜头、滚轮/双指缩放；
-          <span className="text-fg">第一人称</span>自带准心与快捷交互，拖动转视线（0 流量瞬切）。开「操控」后可用 WASD / 手机摇杆走动。
+          <span className="text-fg">交互</span>：点选（触屏短按/左键）3D 里的 NPC 或方块可弹出操作条（一键右键/靠近/攻击/踩点），点右上角
+          <span className="text-fg"> NPC / 箱子 </span>可不关闭 3D 直接弹窗选择；电脑端支持直接<span className="text-fg">鼠标右键</span>场景物体；
+          <span className="text-fg">手机滑屏</span>：在画面右侧「滑屏」竖条上下滑动，或点下方<span className="text-fg">锁视角</span>后直接在画面滑动翻页（不误转镜头）；开「操控」后可用 WASD / 摇杆走动。
         </p>
       )}
 

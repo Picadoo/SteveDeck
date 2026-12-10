@@ -22,6 +22,7 @@ export interface LightViewerCanvasProps {
   flatColor: boolean;
   showNameplates?: boolean;
   paused?: boolean;
+  lockCamera?: boolean;
   resetOrbitSeq?: number;
   reloadKey: number;
   selectedTarget?: SelectedTarget;
@@ -48,6 +49,7 @@ export default function LightViewerCanvas({
   flatColor,
   showNameplates = true,
   paused = false,
+  lockCamera = false,
   resetOrbitSeq = 0,
   reloadKey,
   selectedTarget,
@@ -85,6 +87,8 @@ export default function LightViewerCanvas({
   showNameplatesRef.current = showNameplates;
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  const lockCameraRef = useRef(lockCamera);
+  lockCameraRef.current = lockCamera;
   const firstPersonRef = useRef(firstPerson);
   firstPersonRef.current = firstPerson;
   const viewDistRef = useRef(viewDist);
@@ -142,6 +146,16 @@ export default function LightViewerCanvas({
     pinchUsedRef.current = false;
     tapStartRef.current = null;
   }, [firstPerson]);
+
+  // 锁定视角时清理在途触控手势，避免半截拖拽卡住指针态
+  useEffect(() => {
+    if (lockCamera !== undefined) {
+      pointersRef.current.clear();
+      pinchDistRef.current = null;
+      pinchUsedRef.current = false;
+      tapStartRef.current = null;
+    }
+  }, [lockCamera]);
 
   // 视距增量变更（不重连、不重传已有区块）
   useEffect(() => {
@@ -716,6 +730,12 @@ export default function LightViewerCanvas({
     if (firstPersonRef.current) return;
     // 鼠标右键保留给 onContextMenu 直接执行交互，不参与拖拽旋转
     if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (lockCameraRef.current) {
+      if (!tapStartRef.current) {
+        tapStartRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, at: Date.now(), moved: false };
+      }
+      return;
+    }
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -734,17 +754,17 @@ export default function LightViewerCanvas({
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (firstPersonRef.current) return;
+    const tap = tapStartRef.current;
+    if (tap && tap.id === e.pointerId && !tap.moved && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 8) {
+      tap.moved = true;
+    }
+    if (lockCameraRef.current) return;
     const prev = pointersRef.current.get(e.pointerId);
     if (!prev) return;
     const dx = e.clientX - prev.x;
     const dy = e.clientY - prev.y;
     prev.x = e.clientX;
     prev.y = e.clientY;
-
-    const tap = tapStartRef.current;
-    if (tap && tap.id === e.pointerId && !tap.moved && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 8) {
-      tap.moved = true;
-    }
 
     if (pointersRef.current.size === 2) {
       const pts = Array.from(pointersRef.current.values());
@@ -788,7 +808,7 @@ export default function LightViewerCanvas({
   };
 
   const onWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (firstPersonRef.current) return;
+    if (firstPersonRef.current || lockCameraRef.current) return;
     rendererRef.current?.zoomBy(e.deltaY);
   };
 
@@ -802,7 +822,11 @@ export default function LightViewerCanvas({
         onPointerCancel={onPointerUp}
         onContextMenu={onContextMenu}
         onWheel={onWheel}
-        className="block h-full w-full cursor-grab touch-none active:cursor-grabbing"
+        className={
+          lockCamera
+            ? "block h-full w-full cursor-default touch-pan-y"
+            : "block h-full w-full cursor-grab touch-none active:cursor-grabbing"
+        }
       />
       <canvas ref={labelCanvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
 
