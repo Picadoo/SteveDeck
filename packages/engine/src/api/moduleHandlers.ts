@@ -610,30 +610,33 @@ function dispatchAction(
     case "move:control": {
       const b = inst.bot;
       if (!b?.entity) return fail("机器人离线");
-      try {
-        inst.clearPathfinderGoal?.(); // 手动控制时停掉寻路，避免互相打架（未加载时不唤醒 pathfinder）
-      } catch {
-        /* ignore */
-      }
-      if (!inst._manualControlStates) inst._manualControlStates = new Map();
-      let held = inst._manualControlStates.get(socketId);
-      if (!held) {
-        held = new Set();
-        inst._manualControlStates.set(socketId, held);
-      }
+      const held = inst._manualControlStates?.get(socketId) ?? new Set<string>();
       const changes: Record<string, boolean> = {};
+      let pressed = false;
       for (const key of controlKeys) {
         if (!Object.hasOwn(args, key)) continue;
-        if (args[key]) held.add(key);
-        else held.delete(key);
-        changes[key] = manualKeyHeld(inst, key);
+        if (args[key]) {
+          held.add(key);
+          changes[key] = true;
+          pressed = true;
+        } else if (held.delete(key) && !manualKeyHeld(inst, key)) {
+          changes[key] = false;
+        }
       }
-      if (held.size) socketControlBots?.add(id);
-      else {
-        inst._manualControlStates.delete(socketId);
+      if (held.size) {
+        inst._manualControlStates ??= new Map();
+        inst._manualControlStates.set(socketId, held);
+        socketControlBots?.add(id);
+      } else {
+        inst._manualControlStates?.delete(socketId);
         socketControlBots?.delete(id);
       }
-      inst._manualControlActive = inst._manualControlStates.size > 0;
+      inst._manualControlActive = !!inst._manualControlStates?.size;
+      if (pressed) {
+        try {
+          inst.clearPathfinderGoal?.();
+        } catch {}
+      } else if (!Object.keys(changes).length) return ok();
 
       // 模组服：物理算不动 → 走「直接坐标包移动」（同一套 UI 控制，引擎侧透明切换）
       if (inst.rawMoveEnabled) {

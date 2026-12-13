@@ -65,10 +65,12 @@ export default function LightViewerCanvas({
   const labelCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<LightWebGLRenderer | null>(null);
   const socketRef = useRef<Socket | null>(null);
+  const syncVisibilityRef = useRef<(() => void) | null>(null);
   const workerRef = useRef<Worker | null>(null);
   const fallbackStoreRef = useRef<VoxelWorldStore | null>(null);
-  const viewerEndedRef = useRef(false);
-  const prevConnEpochRef = useRef(connEpoch);
+  const connEpochRef = useRef(connEpoch);
+  connEpochRef.current = connEpoch;
+  const rejoinEndedRef = useRef<(() => void) | null>(null);
   const pickAtRef = useRef<((clientX: number, clientY: number, mode: "select" | "quickUse", center?: boolean) => void) | null>(
     null,
   );
@@ -113,14 +115,7 @@ export default function LightViewerCanvas({
 
   // 后台切标签暂停/恢复渲染与区块流推送（保留连接与世界缓存，切回瞬开）
   useEffect(() => {
-    rendererRef.current?.setPaused(paused);
-    const s = socketRef.current;
-    if (!s?.connected) return;
-    if (paused) {
-      s.emit("viewer:pause");
-    } else if (typeof document === "undefined" || !document.hidden) {
-      s.emit("viewer:resume");
-    }
+    syncVisibilityRef.current?.();
   }, [paused]);
 
   // 名牌显隐瞬切
@@ -210,6 +205,11 @@ export default function LightViewerCanvas({
 
     let disposed = false;
     let everReady = false;
+    let worldReady = false;
+    let viewerEnded = false;
+    let joinedEpoch = connEpochRef.current;
+    let joinSeq = 0;
+    let retriedChunk = false;
     let authRejected = false;
     let resumeCheckTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -230,7 +230,8 @@ export default function LightViewerCanvas({
     renderer.showNameplates = showNameplatesRef.current !== false;
     renderer.setFlatColorMode(flatColorRef.current);
     renderer.setSelectedTarget(selectedTargetRef.current);
-    if (pausedRef.current) renderer.setPaused(true);
+    const isPaused = () => pausedRef.current || (typeof document !== "undefined" && document.hidden);
+    if (isPaused()) renderer.setPaused(true);
     // 图集优先相对路径，失败回退到主引擎同源路径（仅 62.5KB，强缓存后 0 流量）
     renderer.loadAtlas("./viewer/atlas-1.12.2.png", `${base}/viewer/atlas-1.12.2.png`);
     rendererRef.current = renderer;
@@ -254,20 +255,35 @@ export default function LightViewerCanvas({
     const onWinResize = () => renderer.resize();
     window.addEventListener("resize", onWinResize);
 
-    // Worker 失败兜底回放缓存（未收到首块确认前暂存调色板与近期压缩区块，确认 Worker 存活后立刻释放）
     let worker: Worker | null = null;
     let fallbackStore: VoxelWorldStore | null = null;
-    let workerConfirmed = false;
-    let lastPaletteBytes: Uint8Array | null = null;
-    const recentChunks = new Map<string, Uint8Array>();
-    const earlyUnloads = new Set<string>();
-    let chunkSeq = 0;
+    let focusX = NaN;
+    let focusY = NaN;
+    let focusZ = NaN;
+    const focusTerrain = (x: number, y: number, z: number) => {
+      if (!worker) return;
+      const cx = Math.floor(x / 16);
+      const sy = Math.floor((y - 0.01) / 16) * 16;
+      const cz = Math.floor(z / 16);
+      if (cx === focusX && sy === focusY && cz === focusZ) return;
+      focusX = cx;
+      focusY = sy;
+      focusZ = cz;
+      worker.postMessage({ type: "focus", epoch: worldEpochRef.current, cx, sy, cz });
+    };
     let raySeq = 1;
+    let pickEpoch = 0;
     const rayCallbacks = new Map<number, (hit: VoxelHit | null) => void>();
 
-    const clearRayCallbacks = () => {
+    const cancelPicks = () => {
+      pickEpoch++;
       for (const cb of rayCallbacks.values()) cb(null);
       rayCallbacks.clear();
+    };
+
+    const invalidateWorld = () => {
+      worldReady = false;
+      cancelPicks();
     };
 
     const rebuildFallbackSection = (store: VoxelWorldStore, cx: number, sy: number, cz: number) => {
@@ -302,9 +318,14 @@ export default function LightViewerCanvas({
       }
     };
 
+    const retryChunk = () => {
+      if (retriedChunk || disposed || !worldReady || !socketRef.current?.connected) return;
+      retriedChunk = true;
+      joinWorld();
+    };
+
     const switchToFallback = () => {
-      clearRayCallbacks();
-      const wasConfirmed = workerConfirmed;
+      if (disposed || fallbackStore) return;
       if (worker) {
         try {
           worker.terminate();
@@ -314,64 +335,24 @@ export default function LightViewerCanvas({
         worker = null;
         workerRef.current = null;
       }
-      if (fallbackStore) return;
       fallbackStore = new VoxelWorldStore();
       fallbackStoreRef.current = fallbackStore;
-      if (lastPaletteBytes) {
-        try {
-          fallbackStore.setPalette(decodePalette(lastPaletteBytes));
-        } catch {
-          /* ignore */
-        }
-      }
-      if (wasConfirmed) {
-        // Worker 确认后已清空初期区块缓存，运行期崩溃需重新 join 拉取完整世界进入主线程 fallbackStore（P1-13）
-        recentChunks.clear();
-        earlyUnloads.clear();
-        renderer.clearWorld();
-        const s = socketRef.current;
-        if (s?.connected && !disposed) {
-          setStatus("connecting");
-          s.emit("viewer:leave");
-          s.emit(
-            "viewer:join",
-            { botId, viewDistance: viewDistRef.current },
-            (res?: { ok: boolean; error?: string }) => {
-              if (disposed) return;
-              if (!res?.ok) {
-                setStatus("error");
-                setErrMsg(res?.error || "视角恢复失败");
-              }
-            },
-          );
-        }
-        return;
-      }
-      for (const bytes of recentChunks.values()) {
-        try {
-          const decoded = decodeChunkPacket(bytes);
-          if (earlyUnloads.has(`${decoded.cx},${decoded.cz}`)) continue;
-          fallbackStore.setChunk(decoded);
-          for (const sy of decoded.sections.keys()) {
-            rebuildFallbackSection(fallbackStore, decoded.cx, sy, decoded.cz);
-            rebuildFallbackNeighbors(fallbackStore, decoded.cx, sy, decoded.cz);
-          }
-        } catch {
-          /* ignore */
-        }
-      }
-      recentChunks.clear();
-      earlyUnloads.clear();
+      if (!worldReady || !socketRef.current?.connected) return;
+      setStatus("connecting");
+      joinWorld();
     };
 
-    // 尝试启动经典 IIFE 后台 meshing Worker（兼容 Chrome 64+ / Android 8+）；失败自动退回主线程并回放缓存区块
     try {
       worker = new MeshWorker();
       worker.onmessage = (ev: MessageEvent) => {
         const msg = ev.data;
-        if (!msg) return;
+        if (!msg || !worker || disposed || !worldReady) return;
         // P1-12：隔离旧世界世代在重连清理前投递的 Worker 滞留消息
         if (typeof msg.epoch === "number" && msg.epoch !== worldEpochRef.current) return;
+        if (msg.type === "chunkError") {
+          retryChunk();
+          return;
+        }
         if (msg.type === "raycastResult") {
           const cb = rayCallbacks.get(msg.reqId);
           if (cb) {
@@ -379,11 +360,6 @@ export default function LightViewerCanvas({
             cb(msg.hit ?? null);
           }
           return;
-        }
-        if (!workerConfirmed && (msg.type === "mesh" || msg.type === "meshEmpty")) {
-          workerConfirmed = true;
-          recentChunks.clear();
-          earlyUnloads.clear();
         }
         if (msg.type === "mesh") {
           renderer.uploadSection(
@@ -402,6 +378,7 @@ export default function LightViewerCanvas({
       worker.onerror = () => {
         switchToFallback();
       };
+      worker.onmessageerror = switchToFallback;
       workerRef.current = worker;
     } catch {
       switchToFallback();
@@ -437,11 +414,12 @@ export default function LightViewerCanvas({
 
     pickAtRef.current = (clientX: number, clientY: number, mode: "select" | "quickUse", center = false) => {
       const r = rendererRef.current;
-      if (!r || disposed) return;
+      if (!r || disposed || !worldReady || isPaused()) return;
+      const epoch = pickEpoch;
       const ray = center ? r.centerRay() : r.screenToRay(clientX, clientY);
       const entHit = center ? r.pickEntityCenter(24) : r.pickEntityAt(clientX, clientY, 24);
       void raycastBlock(ray ?? { ox: 0, oy: 0, oz: 0, dx: 0, dy: 1, dz: 0 }).then((rawBlockHit) => {
-        if (disposed || rendererRef.current !== r) return;
+        if (disposed || rendererRef.current !== r || epoch !== pickEpoch || isPaused()) return;
         const blockHit = ray ? rawBlockHit : null;
         if (entHit && (!blockHit || entHit.t <= blockHit.t + 0.35)) {
           onPickRef.current?.(
@@ -512,12 +490,16 @@ export default function LightViewerCanvas({
     });
     socketRef.current = socket;
 
+    const cancelResumeCheck = () => {
+      if (resumeCheckTimer !== null) clearTimeout(resumeCheckTimer);
+      resumeCheckTimer = null;
+    };
+
     const scheduleResumeVerify = (delayMs: number, triggerReloadOnFail: boolean) => {
-      if (resumeCheckTimer) clearTimeout(resumeCheckTimer);
+      cancelResumeCheck();
       resumeCheckTimer = setTimeout(() => {
         resumeCheckTimer = null;
-        if (disposed || authRejected) return;
-        if (typeof document !== "undefined" && document.hidden) return;
+        if (disposed || authRejected || isPaused()) return;
         if (!socket.connected) {
           socket.connect();
           if (triggerReloadOnFail) {
@@ -527,9 +509,10 @@ export default function LightViewerCanvas({
       }, delayMs);
     };
 
-    const kickViewerSocket = (fromAppResume: boolean) => {
-      if (disposed || authRejected || pausedRef.current) return;
-      if (typeof document !== "undefined" && document.hidden) return;
+    const resumeViewer = (fromAppResume: boolean) => {
+      if (disposed || isPaused()) return;
+      renderer.setPaused(false);
+      if (authRejected) return;
       if (!socket.connected) {
         setStatus("connecting");
         // Android WebView pauseTimers() 期间 socket.active 仍可能为 true，不能跳过主动 connect()
@@ -544,14 +527,18 @@ export default function LightViewerCanvas({
       }
     };
     const onVisibilityChange = () => {
-      if (document.hidden) {
+      if (isPaused()) {
+        renderer.setPaused(true);
+        cancelPicks();
+        cancelResumeCheck();
         if (socket.connected) socket.emit("viewer:pause");
-      } else if (!pausedRef.current) {
-        kickViewerSocket(false);
+      } else {
+        resumeViewer(false);
       }
     };
+    syncVisibilityRef.current = onVisibilityChange;
     const onAppResume = () => {
-      kickViewerSocket(true);
+      resumeViewer(true);
     };
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibilityChange);
@@ -560,21 +547,48 @@ export default function LightViewerCanvas({
       window.addEventListener("stevedeck:resume", onAppResume);
     }
 
-    socket.on("connect", () => {
+    function joinWorld() {
+      invalidateWorld();
       authRejected = false;
+      joinedEpoch = connEpochRef.current;
+      const seq = ++joinSeq;
       socket.emit("viewer:join", { botId, viewDistance: viewDistRef.current }, (res?: { ok: boolean; error?: string }) => {
+        if (disposed || seq !== joinSeq) return;
         if (!res?.ok) {
+          viewerEnded = true;
           setStatus("error");
           setErrMsg(res?.error || "视角启动失败");
+          rejoinEnded();
           return;
         }
-        if ((pausedRef.current || (typeof document !== "undefined" && document.hidden)) && socket.connected) {
+        if (isPaused() && socket.connected) {
           socket.emit("viewer:pause");
         }
       });
+    }
+
+    const rejoinEnded = () => {
+      if (!viewerEnded || joinedEpoch === connEpochRef.current) return;
+      if (!socket.connected) {
+        resumeViewer(false);
+        return;
+      }
+      retriedChunk = false;
+      setStatus("connecting");
+      setErrMsg("");
+      joinWorld();
+    };
+    rejoinEndedRef.current = rejoinEnded;
+
+    socket.on("connect", () => {
+      cancelResumeCheck();
+      retriedChunk = false;
+      joinWorld();
     });
 
     socket.on("disconnect", () => {
+      joinSeq++;
+      invalidateWorld();
       if (everReady && !authRejected) {
         setStatus("connecting");
       }
@@ -597,9 +611,12 @@ export default function LightViewerCanvas({
     });
 
     socket.on("viewer:ended", () => {
-      viewerEndedRef.current = true;
+      joinSeq++;
+      invalidateWorld();
+      viewerEnded = true;
       setStatus("error");
       setErrMsg("机器人已离线");
+      rejoinEnded();
     });
 
     socket.on(
@@ -610,30 +627,30 @@ export default function LightViewerCanvas({
         self?: { username: string; hasSkin: boolean; x: number; y: number; z: number; yaw: number; pitch: number };
       }) => {
         everReady = true;
-        viewerEndedRef.current = false;
+        worldReady = true;
+        viewerEnded = false;
         worldEpochRef.current += 1;
         const epoch = worldEpochRef.current;
-        clearRayCallbacks();
+        cancelPicks();
         if (typeof data?.skinSig === "string") skinSig = data.skinSig;
-        recentChunks.clear();
-        earlyUnloads.clear();
+        focusX = focusY = focusZ = NaN;
         renderer.clearWorld();
+        worker?.postMessage({ type: "reset", epoch });
+        fallbackStore?.clear();
         const palBytes = toUint8(data?.palette);
         if (palBytes) {
-          lastPaletteBytes = new Uint8Array(palBytes);
           addBytes(palBytes.byteLength);
           if (worker) {
-            worker.postMessage({ type: "reset", epoch });
             const copy = new Uint8Array(palBytes);
             worker.postMessage({ type: "palette", epoch, bytes: copy.buffer }, [copy.buffer]);
-            if (flatColorRef.current) worker.postMessage({ type: "flatMode", epoch, value: true, keys: [] });
           } else if (fallbackStore) {
-            fallbackStore.clear();
             fallbackStore.setPalette(decodePalette(palBytes));
           }
         }
+        if (flatColorRef.current) worker?.postMessage({ type: "flatMode", epoch, value: true, keys: [] });
         if (data?.self) {
           const s = data.self;
+          focusTerrain(s.x, s.y, s.z);
           renderer.updateSelf(
             s.x,
             s.y,
@@ -649,17 +666,11 @@ export default function LightViewerCanvas({
     );
 
     socket.on("viewer:chunk", (raw: unknown) => {
+      if (!worldReady) return;
       const bytes = toUint8(raw);
       if (!bytes) return;
       addBytes(bytes.byteLength);
       if (worker) {
-        if (!workerConfirmed) {
-          if (recentChunks.size >= 128) {
-            const oldest = recentChunks.keys().next().value;
-            if (oldest !== undefined) recentChunks.delete(oldest);
-          }
-          recentChunks.set(String(chunkSeq++), new Uint8Array(bytes));
-        }
         const copy = new Uint8Array(bytes);
         worker.postMessage({ type: "chunk", epoch: worldEpochRef.current, bytes: copy.buffer }, [copy.buffer]);
       } else if (fallbackStore) {
@@ -684,20 +695,14 @@ export default function LightViewerCanvas({
             rebuildFallbackNeighbors(fallbackStore, decoded.cx, sy, decoded.cz);
           }
         } catch {
-          /* ignore */
+          retryChunk();
         }
       }
     });
 
     socket.on("viewer:unload", (chunks: Array<[number, number]>) => {
-      if (!Array.isArray(chunks)) return;
+      if (!worldReady || !Array.isArray(chunks)) return;
       if (worker) {
-        if (!workerConfirmed) {
-          for (const [cx, cz] of chunks) {
-            if (earlyUnloads.size > 256) earlyUnloads.clear();
-            earlyUnloads.add(`${cx},${cz}`);
-          }
-        }
         worker.postMessage({ type: "unload", epoch: worldEpochRef.current, chunks });
       } else if (fallbackStore) {
         const unloaded = new Set<string>();
@@ -731,6 +736,7 @@ export default function LightViewerCanvas({
     });
 
     socket.on("viewer:blocks", (raw: unknown) => {
+      if (!worldReady) return;
       const bytes = toUint8(raw);
       if (!bytes) return;
       addBytes(bytes.byteLength);
@@ -738,7 +744,8 @@ export default function LightViewerCanvas({
         const copy = new Uint8Array(bytes);
         worker.postMessage({ type: "blocks", epoch: worldEpochRef.current, bytes: copy.buffer }, [copy.buffer]);
       } else if (fallbackStore) {
-        const arr = new Int32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
+        const aligned = bytes.byteOffset % 4 === 0 ? bytes : new Uint8Array(bytes);
+        const arr = new Int32Array(aligned.buffer, aligned.byteOffset, aligned.byteLength >> 2);
         const touched = new Set<string>();
         const markTouched = (tcx: number, tsy: number, tcz: number) => {
           touched.add(`${tcx},${tsy},${tcz}`);
@@ -780,7 +787,7 @@ export default function LightViewerCanvas({
         m?: Array<[number, number, number, number, number]>;
         d?: number[];
       }) => {
-        if (!frame) return;
+        if (!worldReady || !frame) return;
         // 粗略估算帧字节
         addBytes(
           (frame.s ? 32 : 0) +
@@ -790,6 +797,7 @@ export default function LightViewerCanvas({
         );
         if (frame.s) {
           const [x, y, z, yaw, pitch] = frame.s;
+          focusTerrain(x, y, z);
           renderer.updateSelf(x, y, z, yaw, pitch);
         }
         const curSel = selectedTargetRef.current;
@@ -852,11 +860,10 @@ export default function LightViewerCanvas({
     return () => {
       disposed = true;
       pickAtRef.current = null;
-      clearRayCallbacks();
-      if (resumeCheckTimer) {
-        clearTimeout(resumeCheckTimer);
-        resumeCheckTimer = null;
-      }
+      syncVisibilityRef.current = null;
+      rejoinEndedRef.current = null;
+      invalidateWorld();
+      cancelResumeCheck();
       glCanvas.removeEventListener("webglcontextlost", onContextLost);
       glCanvas.removeEventListener("webglcontextrestored", onContextRestored);
       window.removeEventListener("resize", onWinResize);
@@ -872,40 +879,21 @@ export default function LightViewerCanvas({
       } catch {
         /* ignore */
       }
+      socket.removeAllListeners();
       socket.disconnect();
       socketRef.current = null;
       worker?.terminate();
       workerRef.current = null;
       fallbackStoreRef.current = null;
-      recentChunks.clear();
-      earlyUnloads.clear();
       renderer.dispose();
       rendererRef.current = null;
-      viewerEndedRef.current = false;
     };
   }, [connUrl, token, botId, reloadKey, internalReload]);
 
-  // 断线快速重连恢复（P1-09）：connEpoch 变化后，若此前收到过 viewer:ended，自动重新 join 恢复 3D 流
+  // 断线快速重连恢复（P1-09）：connEpoch 与 viewer:ended 可按任意顺序到达
   useEffect(() => {
-    const prev = prevConnEpochRef.current;
-    prevConnEpochRef.current = connEpoch;
-    if (connEpoch === prev || !viewerEndedRef.current) return;
-    const s = socketRef.current;
-    if (!s?.connected) return;
-    setStatus("connecting");
-    setErrMsg("");
-    s.emit("viewer:join", { botId, viewDistance: viewDistRef.current }, (res?: { ok: boolean; error?: string }) => {
-      if (!res?.ok) {
-        setStatus("error");
-        setErrMsg(res?.error || "视角启动失败");
-        return;
-      }
-      viewerEndedRef.current = false;
-      if ((pausedRef.current || (typeof document !== "undefined" && document.hidden)) && s.connected) {
-        s.emit("viewer:pause");
-      }
-    });
-  }, [connEpoch, botId]);
+    rejoinEndedRef.current?.();
+  }, [connEpoch]);
 
   // ===== 第三人称指针交互（拖拽转视角 / 短按点选 NPC·方块 / 鼠标右键直接交互 / 双指缩放） =====
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {

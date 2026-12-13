@@ -241,3 +241,208 @@ test("远处实体（>24格）降频至 5Hz 且过滤 <0.12 格微动，近处�
   assert.equal(r.added[0][8], "远方精英");
 });
 
+test("远处奇数帧仍处理皮肤、名称与尺寸，位移以最近一次下发的位置为准", () => {
+  const state = createEntitySyncState();
+  const player = {
+    id: 801, uuid: "skin-test", name: "player", username: "Owner",
+    position: { x: 28, y: 64, z: 0 }, metadata: { 2: "§e守卫" },
+  };
+  let available = false;
+  const tick = frame => syncViewerEntities(state, [player], self, maxDistSq, name => available && name === "Owner", frame);
+  const first = tick(0).added[0];
+  assert.deepEqual(first, [801, 0, 28, 64, 0, 0, 0.6, 1.8, "守卫", 0]);
+  player.position.x = 45.123;
+  player.yaw = 1.2346;
+  assert.deepEqual(tick(1), { added: [], moved: [], removed: [] });
+  assert.deepEqual(tick(2).moved, [[801, 45.12, 64, 0, 1.235]]);
+  available = true;
+  player.position.x = 39;
+  assert.deepEqual(tick(3).added, [[801, 0, 39, 64, 0, 1.235, 0.6, 1.8, "守卫", 1, "Owner"]]);
+  assert.deepEqual(tick(4).moved, []);
+  player.width = 0.8;
+  player.height = 2;
+  assert.deepEqual(tick(5).added, [[801, 0, 39, 64, 0, 1.235, 0.8, 2, "守卫", 1, "Owner"]]);
+  available = false;
+  assert.equal(tick(7).added[0].length, 10);
+  player.position.x = 24;
+  assert.deepEqual(tick(9).moved, [[801, 24, 64, 0, 1.235]]);
+  assert.deepEqual(first, [801, 0, 28, 64, 0, 0, 0.6, 1.8, "守卫", 0]);
+});
+
+test("字符串、原地修改的 NBT 和 displayName 按优先级更新，不沿用已撤销的名称", () => {
+  const state = createEntitySyncState();
+  const mob = { id: 802, name: "villager", position: { x: 4, y: 64, z: 1 }, metadata: { 2: '{"text":"§a甲"}' } };
+  const tick = () => syncViewerEntities(state, [mob], self, maxDistSq, () => false);
+  assert.equal(tick().added[0][8], "甲");
+  assert.deepEqual(tick().added, []);
+  mob.metadata[2] = { value: { text: "乙", extra: [{ text: "1" }] } };
+  assert.equal(tick().added[0][8], "乙1");
+  mob.metadata[2].value.extra[0].text = "2";
+  assert.equal(tick().added[0][8], "乙2");
+  mob.metadata[2] = "CIT-ab12";
+  mob.customName = "丙";
+  assert.equal(tick().added[0][8], "丙");
+  delete mob.customName;
+  mob.displayName = { text: "丁" };
+  assert.equal(tick().added[0][8], "丁");
+  mob.displayName.text = "戊";
+  assert.equal(tick().added[0][8], "戊");
+  delete mob.displayName;
+  assert.equal(tick().added[0][8], "村民");
+  mob.metadata[2] = "长".repeat(40);
+  assert.equal(tick().added[0][8], "长".repeat(32));
+  mob.metadata[2] = `${"长".repeat(32)}末尾变化`;
+  assert.deepEqual(tick().added, []);
+  const longName = `${"名".repeat(31)}🌙${"尾".repeat(32768)}`;
+  mob.uuid = "long-name";
+  mob.metadata[2] = longName;
+  assert.equal(tick().added[0][8], longName.slice(0, 32));
+  mob.metadata[2] = "";
+  mob.id++;
+  assert.equal(tick().added[0][8], longName.slice(0, 32));
+});
+
+test("类型名缓存不屏蔽 type、displayName 和无 name 实体的旧版 kind 变化", () => {
+  const state = createEntitySyncState();
+  const mob = { id: 810, name: "ZoMbIe", position: { x: 0, y: 64, z: 1 } };
+  const stand = { id: 811, kind: "ArmorStand", position: { x: 0, y: 66, z: 1 }, metadata: { 2: "旧版" } };
+  const tick = () => syncViewerEntities(state, [mob, stand], self, maxDistSq, () => false).added.find(tuple => tuple[0] === mob.id);
+  const first = tick();
+  assert.equal(first[1], 1);
+  assert.equal(first[8], "旧版");
+  stand.kind = "other";
+  assert.equal(tick()[8], "");
+  mob.type = "player";
+  assert.equal(tick()[1], 0);
+  mob.type = "mob";
+  mob.displayName = "Item";
+  assert.equal(tick()[1], 3);
+  mob.displayName = "Zombie";
+  assert.equal(tick()[1], 1);
+});
+
+test("密集全息名牌在格内移动、跨格传送、文字变化和视距边缘都能重新关联", () => {
+  const state = createEntitySyncState();
+  const camera = { position: { x: 0, y: 64, z: 0 } };
+  const mob = { id: 803, name: "zombie", position: { x: 0, y: 64, z: 0 }, metadata: { 2: "本体" } };
+  const text = { id: 804, name: "text_display", position: { x: 0.1, y: 66, z: 0 }, metadata: { 23: '{"text":"甲"}' } };
+  const others = Array.from({ length: 18 }, (_, index) => ({
+    id: 900 + index, name: "armor_stand", position: { x: 10 + index, y: 66, z: 12 }, metadata: { 2: `远${index}` },
+  }));
+  const tick = () => syncViewerEntities(state, [mob, text, ...others], camera, maxDistSq, () => false, 1);
+  assert.equal(tick().added[0][8], "甲");
+  text.position.x = 1.7;
+  mob.metadata[2] = "新本体";
+  assert.equal(tick().added[0][8], "新本体");
+  text.position.x = 1.599;
+  assert.equal(tick().added[0][8], "甲");
+  text.position.x = 1.601;
+  assert.equal(tick().added[0][8], "新本体");
+  mob.position.x = 60;
+  text.position.x = 61;
+  text.metadata[23] = "§b乙";
+  assert.equal(tick().added[0][8], "乙");
+  text.metadata[2] = "丙";
+  assert.equal(tick().added[0][8], "丙");
+  text.metadata[2] = "";
+  text.metadata[23] = { value: "丁" };
+  assert.equal(tick().added[0][8], "丁");
+  text.metadata[23].value = "戊";
+  assert.equal(tick().added[0][8], "戊");
+  camera.position.x = -300;
+  assert.deepEqual(tick().removed, [803]);
+  assert.equal(state.holograms.stands.length, 0);
+  camera.position.x = 0;
+  text.position.y = 72;
+  assert.equal(tick().added[0][8], "新本体");
+});
+
+test("相同 UUID、实体 ID 和对象在不同会话中独立恢复名牌与皮肤，换 UUID 不串名", () => {
+  const first = createEntitySyncState();
+  const second = createEntitySyncState();
+  const npc = { id: 1000, uuid: "shared", name: "player", username: "Owner", position: { x: 5, y: 64, z: 1 } };
+  const tick = state => syncViewerEntities(state, [npc], self, maxDistSq, () => true);
+  assert.equal(tick(first).added[0][8], "Owner");
+  npc.username = "";
+  assert.deepEqual(tick(second).added[0].slice(8), ["NPC", 0]);
+  npc.username = "§bOther";
+  assert.deepEqual(tick(second).added[0].slice(8), ["Other", 1, "§bOther"]);
+  npc.username = "";
+  npc.id++;
+  assert.deepEqual(tick(first).added[0].slice(8), ["Owner", 1]);
+  assert.deepEqual(tick(second).added[0].slice(8), ["Other", 1, "§bOther"]);
+  npc.uuid = "replacement";
+  assert.deepEqual(tick(first).added[0].slice(8), ["NPC", 0]);
+});
+
+test("UUID 缓存超过容量后稳定帧不重复写，变序、同帧回读和部分离开保持淘汰顺序", () => {
+  const state = createEntitySyncState();
+  const players = Array.from({ length: 513 }, (_, index) => ({
+    id: index + 2, uuid: `id${index}`, name: "player", username: `user${index}`, position: { x: 4, y: 64, z: 0 },
+  }));
+  const tick = entities => syncViewerEntities(state, entities, self, maxDistSq, () => true);
+  tick(players);
+  const caches = [state.uuidNameCache, state.uuidSkinNameCache];
+  let writes = 0;
+  for (const cache of caches) {
+    assert.equal(cache.size, 512);
+    assert.equal(cache.has("id0"), false);
+    cache.set = function (key, value) {
+      writes++;
+      return Map.prototype.set.call(this, key, value);
+    };
+  }
+  assert.deepEqual(tick(players), { added: [], moved: [], removed: [] });
+  assert.equal(writes, 0);
+  const alias = { ...players[1], id: 2000, username: "" };
+  players[1].username = "Changed";
+  const result = tick([players[1], alias, players[0], players[0]]);
+  assert.deepEqual(result.added.find(tuple => tuple[0] === 2000).slice(8), ["Changed", 1]);
+  assert.equal(result.removed.length, 511);
+  for (const cache of caches) {
+    assert.equal(cache.size, 512);
+    assert.equal(cache.has("id2"), false);
+    assert.deepEqual([...cache.keys()].slice(-2), ["id1", "id0"]);
+  }
+  alias.uuid = "id2";
+  assert.deepEqual(tick([alias]).added[0].slice(8), ["NPC", 0]);
+});
+
+test("异常中断帧的待写名牌和皮肤不会在后续帧提交", () => {
+  const state = createEntitySyncState();
+  const player = { id: 42, name: "player", uuid: "old", username: "Alice", position: self.position };
+  const bad = { ...player, id: 43, username: "Bob", uuid: "broken" };
+  for (let frame = 0; frame < 32; frame++) {
+    assert.throws(() => syncViewerEntities(state, [player, bad], self, maxDistSq, username => {
+      if (username === "Bob") throw Error("interrupted");
+      return true;
+    }), /interrupted/);
+  }
+  syncViewerEntities(state, [], self, maxDistSq, () => true);
+  assert.equal(state.uuidNameCache.size, 0);
+  assert.equal(state.uuidSkinNameCache.size, 0);
+  player.username = "";
+  assert.deepEqual(syncViewerEntities(state, [player], self, maxDistSq, () => true).added[0].slice(8), ["NPC", 0]);
+});
+
+test("大量实体离场后清空跟踪状态和全息索引，回场只恢复容量内的 UUID", () => {
+  const state = createEntitySyncState();
+  const players = Array.from({ length: 2048 }, (_, index) => ({
+    id: index + 2, uuid: `p${index}`, name: "player", username: `user${index}`, position: { x: index % 40, y: 64, z: 0 },
+  }));
+  const stands = Array.from({ length: 1024 }, (_, index) => ({
+    id: index + 3000, name: "armor_stand", position: { x: index % 40, y: 66, z: 10 }, metadata: { 2: `标签${index}` },
+  }));
+  const tick = entities => syncViewerEntities(state, entities, self, maxDistSq, () => true);
+  assert.equal(tick([...players, ...stands]).added.length, players.length);
+  assert.deepEqual(tick([]).removed, players.map(player => player.id));
+  assert.deepEqual(tick([]).removed, []);
+  assert.equal(state.knownEntities.size, 0);
+  assert.equal(state.holograms.stands.length, 0);
+  assert.equal(state.holograms.cells.length, 0);
+  assert.equal(state.uuidNameCache.size, 512);
+  assert.equal(state.uuidSkinNameCache.size, 512);
+  const back = [players[0], players.at(-1)].map(player => ({ ...player, username: "" }));
+  assert.deepEqual(tick(back).added.map(tuple => tuple.slice(8)), [["NPC", 0], ["user2047", 1]]);
+});
+

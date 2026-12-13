@@ -69,15 +69,22 @@ export class ViewerChunks {
   private needsSync = true;
   private sentThisFrame = false;
   private blockedRetries = 0;
+  private frame = 0;
+  private nextRetry = Infinity;
+  private readonly missing = new Map<string, { coord: ChunkCoord; due: number; delay: number }>();
+  private nearby: string[] = [];
   private readonly queue = new Map<string, ChunkCoord>();
   private readonly sent = new Map<string, SentChunk>();
   private pendingCount = 0;
   private blockTimer: ReturnType<typeof setTimeout> | null = null;
+  private blocksDue = false;
+  private lastSentBlocks = false;
 
   constructor(
     private readonly socket: Socket,
     private readonly bot: any,
     private readonly visualMap: VersionVisualMap,
+    private readonly waitForTransport: () => boolean = () => false,
   ) {}
 
   private static runBatch(): void {
@@ -87,16 +94,15 @@ export class ViewerChunks {
     for (let attempt = 0; attempt < CHUNK_BATCH_SIZE && ready.size; attempt++) {
       const stream = ready.values().next().value!;
       ready.delete(stream);
-      if (!stream.queue.size || !stream.bot.world) continue;
+      if (!stream.hasPending || !stream.bot.world) continue;
       const flow = viewerFlow(stream.socket);
       if (flow === "blocked") {
-        if (stream.blockedRetries++ < MAX_BLOCKED_RETRIES) deferred.push(stream);
+        if (!stream.waitForTransport() && stream.blockedRetries++ < MAX_BLOCKED_RETRIES) deferred.push(stream);
       } else if (flow === "ready" || !stream.sentThisFrame) {
         attempted = true;
         stream.blockedRetries = 0;
-        stream.sendNext();
-        stream.sentThisFrame = true;
-        if (stream.queue.size && flow === "ready") {
+        if (stream.sendNext()) stream.sentThisFrame = true;
+        if (stream.hasPending && (flow === "ready" || !stream.sentThisFrame)) {
           if (canSendViewerData(stream.socket)) ready.add(stream);
           else deferred.push(stream);
         }
@@ -108,29 +114,68 @@ export class ViewerChunks {
     batchTimer = ready.size ? setTimeout(ViewerChunks.runBatch, delay) : null;
   }
 
+  private get hasPending(): boolean {
+    return this.blocksDue || this.queue.size > 0;
+  }
+
+  get needsTurn(): boolean {
+    return !this.sentThisFrame && this.hasPending;
+  }
+
   private schedule(): void {
-    if (!this.queue.size || this.paused) return;
+    if (!this.hasPending || this.paused) return;
     const flow = viewerFlow(this.socket);
-    if (flow === "blocked" || (flow === "limited" && this.sentThisFrame)) return;
+    if (flow === "blocked") {
+      this.waitForTransport();
+      return;
+    }
+    if (flow === "limited" && this.sentThisFrame) return;
     this.blockedRetries = 0;
     ready.add(this);
     if (!batchTimer) batchTimer = setTimeout(ViewerChunks.runBatch, 0);
   }
 
-  private sendNext(): void {
-    const [key, coord] = this.queue.entries().next().value!;
+  private sendNext(): boolean {
+    if (this.blocksDue && (!this.queue.size || !this.lastSentBlocks)) {
+      this.flushBlocks();
+      this.lastSentBlocks = true;
+      return true;
+    }
+    this.lastSentBlocks = false;
+    const key = this.nearby.find(candidate => this.queue.has(candidate)) ?? this.queue.keys().next().value!;
+    const coord = this.queue.get(key)!;
     this.queue.delete(key);
     const [cx, cz] = coord;
+    let unloaded = false;
     try {
       const column = this.bot.world.getColumn?.(cx, cz);
       if (column) {
         const packed = packChunkColumn(cx, cz, column, this.visualMap);
         this.socket.emit("viewer:chunk", packed);
+        this.missing.delete(key);
         this.sent.set(key, { coord, dirty: false });
-        return;
+        return true;
       }
+      unloaded = this.sent.delete(key);
+      if (unloaded) this.socket.emit("viewer:unload", [coord]);
     } catch {}
-    if (this.sent.delete(key)) this.socket.emit("viewer:unload", [coord]);
+    const delay = Math.min(this.inRange(cx, cz, 1) ? 10 : 60, (this.missing.get(key)?.delay ?? 2) * 2);
+    const due = this.frame + delay;
+    this.missing.set(key, { coord, delay, due });
+    this.nextRetry = Math.min(this.nextRetry, due);
+    return unloaded;
+  }
+
+  private retryMissing(): void {
+    this.nextRetry = Infinity;
+    for (const [key, retry] of this.missing) {
+      if (retry.due <= this.frame) {
+        this.queue.set(key, retry.coord);
+        retry.due = Infinity;
+      } else {
+        this.nextRetry = Math.min(this.nextRetry, retry.due);
+      }
+    }
   }
 
   private inRange(cx: number, cz: number, radius = this.distance): boolean {
@@ -139,13 +184,19 @@ export class ViewerChunks {
 
   sync(cx: number, cz: number, distance: number, newFrame = true): void {
     this.paused = false;
-    if (newFrame) this.sentThisFrame = false;
+    if (newFrame) {
+      this.sentThisFrame = false;
+      this.frame++;
+    }
     if (this.needsSync || cx !== this.centerCx || cz !== this.centerCz || distance !== this.distance) {
       this.needsSync = false;
       this.centerCx = cx;
       this.centerCz = cz;
       this.distance = distance;
       this.queue.clear();
+      this.missing.clear();
+      this.nextRetry = Infinity;
+      this.nearby = [];
       const unload: ChunkCoord[] = [];
       for (const [key, chunk] of this.sent) {
         if (this.inRange(...chunk.coord, chunk.dirty ? distance : distance + 1)) continue;
@@ -156,17 +207,20 @@ export class ViewerChunks {
       if (unload.length) this.socket.emit("viewer:unload", unload);
       for (const [dx, dz] of spiralOffsets(distance)) {
         const key = `${cx + dx},${cz + dz}`;
+        if (Math.abs(dx) <= 1 && Math.abs(dz) <= 1) this.nearby.push(key);
         const chunk = this.sent.get(key);
         if (!chunk || chunk.dirty) this.queue.set(key, [cx + dx, cz + dz]);
       }
+    } else if (this.frame >= this.nextRetry) {
+      this.retryMissing();
     }
     this.schedule();
-    this.scheduleBlocks();
   }
 
   private discardBlocks(chunk: SentChunk): void {
     if (!chunk.blocks) return;
     this.pendingCount -= chunk.blocks.size;
+    if (!this.pendingCount) this.blocksDue = false;
     chunk.blocks = undefined;
   }
 
@@ -210,30 +264,33 @@ export class ViewerChunks {
     chunk.blocks ??= new Map();
     if (!duplicate) this.pendingCount++;
     chunk.blocks.set(key, [bx, by, bz, visual]);
-    this.scheduleBlocks();
-  }
-
-  private scheduleBlocks(): void {
-    if (!this.pendingCount || this.blockTimer || !canSendViewerData(this.socket)) return;
+    if (this.blockTimer || this.blocksDue) return;
     this.blockTimer = setTimeout(() => {
       this.blockTimer = null;
-      if (!this.pendingCount || this.paused || !canSendViewerData(this.socket)) return;
-      const buffer = Buffer.allocUnsafe(this.pendingCount * 16);
-      let offset = 0;
-      for (const chunk of this.sent.values()) {
-        if (!chunk.blocks) continue;
-        for (const update of chunk.blocks.values()) {
-          for (const value of update) offset = buffer.writeInt32LE(value, offset);
-        }
-        this.discardBlocks(chunk);
-      }
-      this.socket.emit("viewer:blocks", buffer);
+      if (!this.pendingCount || this.paused) return;
+      this.blocksDue = true;
+      this.schedule();
     }, BLOCK_FLUSH_MS);
+  }
+
+  private flushBlocks(): void {
+    const buffer = Buffer.allocUnsafe(this.pendingCount * 16);
+    let offset = 0;
+    for (const chunk of this.sent.values()) {
+      if (!chunk.blocks) continue;
+      for (const update of chunk.blocks.values()) {
+        for (const value of update) offset = buffer.writeInt32LE(value, offset);
+      }
+      this.discardBlocks(chunk);
+    }
+    this.socket.emit("viewer:blocks", buffer);
   }
 
   pause(): void {
     this.paused = true;
     this.needsSync = true;
+    this.missing.clear();
+    this.nextRetry = Infinity;
     ready.delete(this);
     if (!ready.size && batchTimer) {
       clearTimeout(batchTimer);

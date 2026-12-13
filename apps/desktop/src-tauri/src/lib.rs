@@ -197,7 +197,11 @@ fn strip_verbatim_prefix(p: std::path::PathBuf) -> std::path::PathBuf {
 
 // 在引擎包目录内查找运行时可执行文件：优先专属进程名（便于安装/更新期精准结束、不碰系统 node.exe），兼容旧名 node.exe
 #[cfg(desktop)]
-fn find_engine_binary(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+fn find_engine_binary(dir: &std::path::Path, preview: bool) -> Option<std::path::PathBuf> {
+    if preview {
+        let binary = dir.join("stevedeck-preview-engine.exe");
+        return binary.is_file().then_some(binary);
+    }
     #[cfg(windows)]
     let names = ["stevedeck-engine.exe", "node.exe"];
     #[cfg(not(windows))]
@@ -214,9 +218,10 @@ fn find_engine_binary(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 // 定位引擎包：打包后在 resources/engine-bundle；开发期回退到 apps/desktop/engine-bundle
 #[cfg(desktop)]
 fn locate_engine_bundle(app: &tauri::AppHandle) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let preview = app.config().identifier == "com.mcbotplayer.app.preview";
     if let Ok(res) = app.path().resource_dir() {
         let p = strip_verbatim_prefix(res.join("engine-bundle"));
-        if let Some(bin) = find_engine_binary(&p) {
+        if let Some(bin) = find_engine_binary(&p, preview) {
             return Some((p, bin));
         }
     }
@@ -225,7 +230,7 @@ fn locate_engine_bundle(app: &tauri::AppHandle) -> Option<(std::path::PathBuf, s
             .join("..")
             .join("engine-bundle"),
     );
-    if let Some(bin) = find_engine_binary(&dev) {
+    if let Some(bin) = find_engine_binary(&dev, preview) {
         return Some((dev, bin));
     }
     None
@@ -259,6 +264,13 @@ fn spawn_engine(app: &tauri::AppHandle) -> EngineState {
     let _ = std::fs::create_dir_all(&data_dir);
 
     let mut cmd = std::process::Command::new(&bin);
+    if bin.file_name().and_then(|name| name.to_str()) == Some("stevedeck-preview-engine.exe") {
+        for option in ["STEVEDECK_VIEWER_PACK", "STEVEDECK_BLOCK_SCAN"] {
+            if std::env::var_os(option).is_none() {
+                cmd.env(option, "rust");
+            }
+        }
+    }
     cmd.current_dir(&bundle)
         .arg("--max-semi-space-size=8")
         .arg("dist/bin/serve.js")

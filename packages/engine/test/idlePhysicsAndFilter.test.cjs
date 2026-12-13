@@ -208,6 +208,38 @@ test('packetFilter：常规号只拦截未加载区块的孤立 update_light，�
     assert.equal(shouldDropClientPacket(inst, 'map_chunk', { x: 9, z: 9 }), false, '绝不主动丢弃 map_chunk');
 });
 
+test('packetFilter：原始包、心跳与自定义事件完整转发，动态切换 lite 不影响监听器和返回值', () => {
+    const bot = makeMockBot();
+    const inst = makeInst(bot, { lite: true });
+    const client = bot._client;
+    const original = client.emit;
+    const detach = attachPacketFilter(inst);
+    const meta = { name: 'rel_entity_move' };
+    const data = { entityId: 99 };
+    const buffer = Buffer.from([1, 2]);
+    for (const [event, ...args] of [
+        ['packet', data, meta, buffer, buffer], ['raw', buffer, meta], ['raw.rel_entity_move', buffer, meta],
+        ['keep_alive', { keepAliveId: 1 }], [Symbol('custom')], ['other', null, 1, 2, 3, 4, 5],
+    ]) {
+        let called = false;
+        client.once(event, function (...received) {
+            called = true;
+            assert.equal(this, client);
+            assert.equal(received.length, args.length);
+            for (let index = 0; index < args.length; index++) assert.equal(received[index], args[index]);
+        });
+        assert.equal(client.emit(event, ...args), true);
+        assert.equal(called, true);
+        assert.equal(client.emit(event, ...args), false);
+    }
+    client.once('rel_entity_move', () => {});
+    assert.equal(client.emit(meta.name, data, meta), false);
+    inst.config.settings.lite = false;
+    assert.equal(client.emit(meta.name, data, meta), true);
+    detach();
+    assert.equal(client.emit, original);
+});
+
 test('packetFilter：lite 假人过滤高频他者实体包（含 metadata/velocity），保留自身包，且开启 3D 视角时自动放行', () => {
     const bot = makeMockBot();
     const inst = makeInst(bot, { lite: true });

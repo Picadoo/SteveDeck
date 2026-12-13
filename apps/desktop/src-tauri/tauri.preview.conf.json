@@ -1,0 +1,13 @@
+{
+  "productName": "SteveDeck Preview",
+  "mainBinaryName": "SteveDeckPreview",
+  "identifier": "com.mcbotplayer.app.preview",
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "windows": {
+      "nsis": {
+        "installerHooks": null
+      }
+    }
+  }
+}

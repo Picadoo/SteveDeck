@@ -80,21 +80,34 @@ export function round3(n: number): number {
 
 // 实体类别编码（供前端按类型选造型/配色）
 // 0=player, 1=hostile, 2=passive, 3=item, 4=other
-const kindsByName = new Map<string, number>();
+type EntityType = { name: string; kind: number; hologram: boolean };
+const typesByName = new Map<string, EntityType>();
 
-export function classifyEntity(e: any): number {
-  return classifyNamedEntity(e, String(e?.name || "").toLowerCase());
+function entityType(entity: any): EntityType {
+  const raw = String(entity?.name || "");
+  const cached = typesByName.get(raw);
+  if (cached) return cached;
+  const name = raw.toLowerCase();
+  const hologram = name === "text_display" || name === "area_effect_cloud" || (!!name && isArmorStand(entity));
+  const type = { name, kind: kindForName(name), hologram };
+  if (raw.length <= 128) setBoundedCache(typesByName, raw, type);
+  return type;
 }
 
-function classifyNamedEntity(e: any, name: string): number {
-  if (e?.type === "player" || name === "player") return 0;
-  if (name === "item" || e?.type === "object" || e?.displayName === "Item") return 3;
-  const cached = kindsByName.get(name);
-  if (cached !== undefined) return cached;
-  const kind = HOSTILE_HINTS.some((hint) => name.includes(hint)) ? 1
-    : PASSIVE_HINTS.some((hint) => name.includes(hint)) ? 2 : 4;
-  if (name.length <= 128) setBoundedCache(kindsByName, name, kind);
-  return kind;
+function kindForName(name: string): number {
+  if (HOSTILE_HINTS.some((hint) => name.includes(hint))) return 1;
+  if (PASSIVE_HINTS.some((hint) => name.includes(hint))) return 2;
+  return 4;
+}
+
+export function classifyEntity(e: any): number {
+  return classifyNamedEntity(e, entityType(e));
+}
+
+function classifyNamedEntity(entity: any, type: EntityType): number {
+  if (entity?.type === "player" || type.name === "player") return 0;
+  if (type.name === "item" || entity?.type === "object" || entity?.displayName === "Item") return 3;
+  return type.kind;
 }
 
 export interface TrackedEntityState {
@@ -117,6 +130,8 @@ export interface EntitySyncState {
   knownEntities: Map<number, TrackedEntityState>;
   uuidNameCache: Map<string, string>;
   uuidSkinNameCache: Map<string, string>;
+  uuidNameWrites?: UuidWrites;
+  uuidSkinNameWrites?: UuidWrites;
 }
 
 export type ViewerEntityTuple = [
@@ -141,29 +156,102 @@ export function createEntitySyncState(): EntitySyncState {
   };
 }
 
-function setBoundedCache<K, V>(map: Map<K, V>, key: K, val: V, limit = 512): void {
+const CACHE_LIMIT = 512;
+
+function setBoundedCache<K, V>(map: Map<K, V>, key: K, val: V): void {
   if (map.has(key)) map.delete(key);
-  else if (map.size >= limit) {
+  else if (map.size >= CACHE_LIMIT) {
     const oldest = map.keys().next().value;
     if (oldest !== undefined) map.delete(oldest);
   }
   map.set(key, val);
 }
 
+class UuidWrites {
+  private entries: string[] = [];
+  private size = 0;
+
+  beginFrame(): void {
+    if (!this.size) return;
+    this.entries.length = 0;
+    this.size = 0;
+  }
+
+  add(uuid: string, value: string): void {
+    this.entries[this.size++] = uuid;
+    this.entries[this.size++] = value;
+  }
+
+  private matchesCacheSuffix(cache: Map<string, string>, start: number): boolean {
+    let skip = cache.size - (this.size - start) / 2;
+    if (skip < 0) return false;
+    for (const uuid of cache.keys()) {
+      if (skip-- > 0) continue;
+      if (uuid !== this.entries[start]) return false;
+      start += 2;
+    }
+    return true;
+  }
+
+  flush(cache: Map<string, string>, endOfFrame = false): void {
+    const size = this.size;
+    if (endOfFrame && this.entries.length !== size) this.entries.length = size;
+    if (!size) return;
+    const start = Math.max(0, size - CACHE_LIMIT * 2);
+    if ((endOfFrame || cache.size <= size) && this.matchesCacheSuffix(cache, start)) {
+      for (let index = start; index < size; index += 2) {
+        const uuid = this.entries[index];
+        const value = this.entries[index + 1];
+        if (cache.get(uuid) !== value) cache.set(uuid, value);
+      }
+    } else {
+      for (let index = 0; index < size; index += 2) {
+        setBoundedCache(cache, this.entries[index], this.entries[index + 1]);
+      }
+    }
+    this.entries.fill("", 0, size);
+    this.size = 0;
+  }
+
+  lookup(cache: Map<string, string>, uuid: string): string {
+    if (this.size) this.flush(cache);
+    return cache.get(uuid) || "";
+  }
+}
+
 type HologramStand = { pos: { x: number; y: number; z: number }; name: string };
 
-const standNames = new WeakMap<object, { raw: string; name: string }>();
+const parsedNames = new WeakMap<object, { raw: string; name: string }>();
+const defaultStandName = /^armor[\s_]?stand$/i;
+const citizensName = /^cit-[0-9a-f]+$/i;
+const DISPLAY_NAME_LIMIT = 32;
 
-function readStandName(entity: any, type: string): string {
+function compactDisplayName(name: string, previous?: string): string {
+  if (name.length <= DISPLAY_NAME_LIMIT) return name;
+  if (previous?.length === DISPLAY_NAME_LIMIT && name.startsWith(previous)) return previous;
+  return name.slice(0, DISPLAY_NAME_LIMIT).split("").join("");
+}
+
+function readCustomName(entity: any, type: string): string {
   try {
-    const raw = entity.metadata?.[2];
-    if (typeof raw === "string" && raw.length <= 1024 && type !== "text_display" &&
-        entity.customName == null && typeof entity.displayName !== "object") {
-      const cached = standNames.get(entity);
-      if (cached?.raw === raw) return cached.name;
-      const name = extractCustomEntityName(entity);
-      standNames.set(entity, { raw, name });
-      return name;
+    const meta = entity.metadata?.[2];
+    const text = type === "text_display" ? entity.metadata?.[23] : undefined;
+    const custom = entity.customName;
+    const display = entity.displayName;
+    if (display == null || typeof display !== "object") {
+      const raw = meta ?? text ?? custom;
+      if (raw == null) return "";
+      const sources = Number(meta != null) + Number(text != null) + Number(custom != null);
+      if (sources === 1 && typeof raw === "string" && raw.length <= 1024) {
+        const cached = parsedNames.get(entity);
+        if (cached?.raw === raw) return cached.name;
+        const name = extractCustomEntityName(entity);
+        if (cached) {
+          cached.raw = raw;
+          cached.name = name;
+        } else parsedNames.set(entity, { raw, name });
+        return name;
+      }
     }
   } catch {}
   return extractCustomEntityName(entity);
@@ -184,15 +272,17 @@ export function collectHologramStands(
   const standMaxDistSq = (Math.sqrt(maxDistSq) + 4) ** 2;
   let count = 0;
   for (const ent of rawEntities) {
-    if (!ent || ent === selfEntity || !ent.position) continue;
-    const ename = String(ent.name || "").toLowerCase();
-    if (!isArmorStand(ent) && ename !== "text_display" && ename !== "area_effect_cloud") continue;
-    const dx = ent.position.x - selfPos.x;
-    const dz = ent.position.z - selfPos.z;
+    if (!ent || ent === selfEntity) continue;
+    const position = ent.position;
+    if (!position) continue;
+    const dx = position.x - selfPos.x;
+    const dz = position.z - selfPos.z;
     if (dx * dx + dz * dz > standMaxDistSq) continue;
-    const sn = readStandName(ent, ename);
-    if (!sn || /^armor[\s_]?stand$/i.test(sn)) continue;
-    cache.setStand(count++, ent.position, sn);
+    const type = entityType(ent);
+    if (!type.hologram && (type.name || !isArmorStand(ent))) continue;
+    const sn = readCustomName(ent, type.name);
+    if (!sn || defaultStandName.test(sn)) continue;
+    cache.setStand(count++, position, sn);
   }
   cache.truncate(count);
   return cache.stands;
@@ -220,122 +310,130 @@ export function syncViewerEntities(
 
   const index = state.holograms ??= new HologramIndex();
   collectHologramStands(rawEntities, selfEntity, p, maxDistSq, index);
-  const lookupHologram = index.getLookup();
+  const lookupHologram = index.stands.length ? index.getLookup() : undefined;
   const added: ViewerEntityTuple[] = [];
   const moved: Array<[number, number, number, number, number]> = [];
   const sequence = state.sequence = (state.sequence ?? 0) + 1;
+  const nameWrites = state.uuidNameWrites ??= new UuidWrites();
+  const skinWrites = state.uuidSkinNameWrites ??= new UuidWrites();
+  nameWrites.beginFrame();
+  skinWrites.beginFrame();
+  let seen = 0;
 
   for (const ent of rawEntities) {
-    if (!ent || ent === selfEntity || !ent.position) continue;
-    const ename = String(ent.name || "").toLowerCase();
-    if (IGNORED_ENTITIES.has(ename)) continue;
-
-    const dx = ent.position.x - p.x;
-    const dz = ent.position.z - p.z;
+    if (!ent || ent === selfEntity) continue;
+    const position = ent.position;
+    if (!position) continue;
+    const dx = position.x - p.x;
+    const dz = position.z - p.z;
     const distSq = dx * dx + dz * dz;
     if (distSq > maxDistSq) continue;
+    const type = entityType(ent);
+    const ename = type.name;
+    if (IGNORED_ENTITIES.has(ename)) continue;
 
     const id = Number(ent.id);
     if (!Number.isFinite(id)) continue;
 
-    const ex = round2(ent.position.x);
-    const ey = round2(ent.position.y);
-    const ez = round2(ent.position.z);
-    const eyaw = round3(ent.yaw || 0);
-    const kind = classifyNamedEntity(ent, ename);
+    const prev = state.knownEntities.get(id);
+    const kind = classifyNamedEntity(ent, type);
     const w = round2(Number(ent.width) || (kind === 3 ? 0.35 : 0.6));
     const h = round2(Number(ent.height) || (kind === 3 ? 0.35 : 1.8));
-    const uuid = typeof ent.uuid === "string" && ent.uuid ? ent.uuid : "";
-
-    let skinLookupName = kind === 0 ? String(ent.username || "") : "";
-    if (kind === 0 && !skinLookupName && uuid) {
-      skinLookupName = state.uuidSkinNameCache.get(uuid) || "";
-    }
-    const hasSkin = kind === 0 && skinLookupName && hasSkinFor(skinLookupName) ? 1 : 0;
-    if (hasSkin && ent.username && uuid) {
-      setBoundedCache(state.uuidSkinNameCache, uuid, skinLookupName);
-    }
-
+    let skinLookupName = "";
+    let hasSkin = 0;
     let displayName = "";
-    const holo = kind !== 3 ? lookupHologram(ent) : "";
-    const custom = kind !== 3 ? extractCustomEntityName(ent) : "";
-
-    if (kind === 0) {
-      const rawUser = stripMcCodes(String(ent.username || "")).trim();
-      const cleanUser = /^cit-[0-9a-f]+$/i.test(rawUser) ? "" : rawUser;
-      const freshName = (holo || custom || cleanUser).slice(0, 32);
-      if (freshName) {
-        if (uuid) setBoundedCache(state.uuidNameCache, uuid, freshName);
-        displayName = freshName;
-      } else {
-        displayName = ((uuid && state.uuidNameCache.get(uuid)) || "NPC").slice(0, 32);
+    if (kind !== 3) {
+      const uuid = typeof ent.uuid === "string" ? ent.uuid : "";
+      let username = "";
+      if (kind === 0) {
+        username = String(ent.username || "");
+        skinLookupName = username || (uuid && skinWrites.lookup(state.uuidSkinNameCache, uuid));
+        if (skinLookupName && hasSkinFor(skinLookupName)) {
+          hasSkin = 1;
+          if (username && uuid) skinWrites.add(uuid, username);
+        }
       }
-    } else if (kind !== 3) {
-      const freshName = (holo || custom).slice(0, 32);
-      if (freshName) {
-        if (uuid) setBoundedCache(state.uuidNameCache, uuid, freshName);
-        displayName = freshName;
+      displayName = lookupHologram?.(ent) || readCustomName(ent, ename);
+      if (!displayName && username) {
+        const cleanUser = (username.includes("§") ? stripMcCodes(username) : username).trim();
+        if (!citizensName.test(cleanUser)) displayName = cleanUser;
+      }
+      if (displayName) {
+        displayName = compactDisplayName(displayName, prev?.name);
+        if (uuid) nameWrites.add(uuid, displayName);
       } else {
-        displayName = ((uuid && state.uuidNameCache.get(uuid)) || (ename === "villager" ? "村民" : "")).slice(0, 32);
+        displayName = (uuid && nameWrites.lookup(state.uuidNameCache, uuid)) || (kind === 0 ? "NPC" : ename === "villager" ? "村民" : "");
       }
     }
 
-    const prev = state.knownEntities.get(id);
-    if (
+    if (prev?.lastSeen !== sequence) seen++;
+    const changed =
       !prev ||
       prev.name !== displayName ||
       prev.hasSkin !== hasSkin ||
       prev.skinLookupName !== skinLookupName ||
       prev.kind !== kind ||
       prev.w !== w ||
-      prev.h !== h
-    ) {
-      state.knownEntities.set(id, {
-        lastSeen: sequence,
-        x: ex,
-        y: ey,
-        z: ez,
-        yaw: eyaw,
-        kind,
-        w,
-        h,
-        name: displayName,
-        hasSkin,
-        skinLookupName,
-      });
+      prev.h !== h;
+    const isDistant = distSq > 24 * 24;
+    if (prev) {
+      prev.lastSeen = sequence;
+      if (!changed && isDistant && (frameTick & 1) !== 0) continue;
+    }
+    const ex = round2(position.x);
+    const ey = round2(position.y);
+    const ez = round2(position.z);
+    const eyaw = round3(ent.yaw || 0);
+    if (changed) {
+      if (prev) {
+        prev.kind = kind;
+        prev.w = w;
+        prev.h = h;
+        prev.name = displayName;
+        prev.hasSkin = hasSkin;
+        prev.skinLookupName = skinLookupName;
+      } else {
+        state.knownEntities.set(id, {
+          lastSeen: sequence, x: ex, y: ey, z: ez, yaw: eyaw, kind, w, h, name: displayName, hasSkin, skinLookupName,
+        });
+      }
       const tuple: ViewerEntityTuple = [id, kind, ex, ey, ez, eyaw, w, h, displayName, hasSkin];
       if (hasSkin && skinLookupName && skinLookupName !== displayName) {
         tuple.push(skinLookupName);
       }
       added.push(tuple);
     } else {
-      prev.lastSeen = sequence;
-      // > 24 格远处实体降频至 5Hz 并放宽微动阈值，省出 40%+ 实体增量流量
-      const isDistant = distSq > 24 * 24;
-      if (isDistant && (frameTick & 1) !== 0) continue;
       const posEps = isDistant ? 0.12 : 0.03;
       const yawEps = isDistant ? 0.15 : 0.05;
-      if (
+      if (!(
         Math.abs(ex - prev.x) >= posEps ||
         Math.abs(ey - prev.y) >= posEps ||
         Math.abs(ez - prev.z) >= posEps ||
         Math.abs(eyaw - prev.yaw) >= yawEps
-      ) {
-        prev.x = ex;
-        prev.y = ey;
-        prev.z = ez;
-        prev.yaw = eyaw;
-        moved.push([id, ex, ey, ez, eyaw]);
-      }
+      )) continue;
+      moved.push([id, ex, ey, ez, eyaw]);
+    }
+    if (prev) {
+      prev.x = ex;
+      prev.y = ey;
+      prev.z = ez;
+      prev.yaw = eyaw;
     }
   }
 
+  nameWrites.flush(state.uuidNameCache, true);
+  skinWrites.flush(state.uuidSkinNameCache, true);
   const removed: number[] = [];
-  for (const [id, tracked] of state.knownEntities) {
-    if (tracked.lastSeen !== sequence) {
-      state.knownEntities.delete(id);
-      removed.push(id);
-    }
+  if (seen === 0 && state.knownEntities.size) {
+    for (const id of state.knownEntities.keys()) removed.push(id);
+    state.knownEntities.clear();
+  } else if (seen < state.knownEntities.size) {
+    state.knownEntities.forEach((tracked, id) => {
+      if (tracked.lastSeen !== sequence) {
+        state.knownEntities.delete(id);
+        removed.push(id);
+      }
+    });
   }
 
   return { added, moved, removed };

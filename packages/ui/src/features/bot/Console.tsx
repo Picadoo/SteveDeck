@@ -1,10 +1,16 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Trash2, Copy, ArrowDownToLine, MousePointerClick, X } from "lucide-react";
+import { Trash2, Copy, ArrowDownToLine, MousePointerClick, Settings2, X } from "lucide-react";
 import { useStore } from "@/store/useStore";
 import { cmd } from "@/lib/engine";
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import McText from "@/components/McText";
+import { IconButton } from "@/components/ui/primitives";
+import LogTabsSettings from "./LogTabsSettings";
+import {
+  activeLogTab, availableLogTabs, createLogFilter, EMPTY_LOG_PROFILE, keywordTerms,
+  resolveLogProfile, saveLogTabs, validLogTabId, type LogTabsConfig,
+} from "./logTabs";
 import MonitorPanel from "./MonitorPanel";
 import SessionLogPanel from "./SessionLogPanel";
 import { mcPlain } from "@/lib/format";
@@ -14,28 +20,16 @@ import type { LogLine, ChatSegment, RulePackLogView } from "@mcbot/protocol";
 
 // 模块级稳定空数组：避免 zustand v5 选择器返回新引用导致无限重渲染
 const EMPTY_LOGS: LogLine[] = [];
-type LogView = "all" | "chat" | "op" | "fishing" | "sessions" | `pack:${string}`;
-
-function savedView(botId: string): LogView | undefined {
-  try {
-    const value = localStorage.getItem(`mcbot.logView.${botId}`);
-    if (
-      value === "all" ||
-      value === "chat" ||
-      value === "op" ||
-      value === "fishing" ||
-      value === "sessions" ||
-      value?.startsWith("pack:")
-    ) {
-      return value as LogView;
-    }
-  } catch { /* 浏览器禁用存储时仍可筛选 */ }
-}
+type PackTab = { id: string; label: string; view: RulePackLogView };
+const EMPTY_PACKS: PackTab[] = [];
 
 function Console({ botId }: { botId: string }) {
   const logs = useStore((s) => s.logs[botId]) ?? EMPTY_LOGS;
   // 只订阅原始字段，避免每 2s 的 BOT_STATUS（uptime/pos/ping 变化）击穿 memo(Console) 导致整页重渲
   const botUsername = useStore((s) => s.bots.find((b) => b.id === botId)?.username ?? "");
+  const host = useStore((s) => s.bots.find((b) => b.id === botId)?.host ?? "");
+  const epoch = useStore((s) => s.bots.find((b) => b.id === botId)?.connEpoch);
+  const connected = useStore((s) => s.conn.status === "online");
   const adapterId = useStore((s) => s.bots.find((b) => b.id === botId)?.serverAdapter?.id ?? "");
   const defaultLogFilter = useStore((s) => s.bots.find((b) => b.id === botId)?.serverAdapter?.defaultLogFilter ?? "");
   const activePackKey = useStore((s) =>
@@ -47,35 +41,80 @@ function Console({ botId }: { botId: string }) {
   const setClickableChat = useStore((s) => s.setClickableChat);
   const [filter, setFilter] = useState("");
   const [fishingDetail, setFishingDetail] = useState(false);
-  const [views, setViews] = useState<Record<string, LogView>>({});
-  const [packViews, setPackViews] = useState<Array<{ key: `pack:${string}`; label: string; view: RulePackLogView }>>([]);
+  const scope = useMemo(() => ({ botId, host, epoch, connected }), [botId, host, epoch, connected]);
+  const [profile, setProfile] = useState({ scope, ...EMPTY_LOG_PROFILE });
+  const { server, config, lastId } = profile.scope === scope ? profile : EMPTY_LOG_PROFILE;
+  const [selected, setSelected] = useState("");
+  const [editing, setEditing] = useState(false);
+  const addressRequest = useRef(0);
+  const [packState, setPackState] = useState({ scope, activePackKey, views: EMPTY_PACKS });
+  const packViews = packState.scope === scope && packState.activePackKey === activePackKey ? packState.views : EMPTY_PACKS;
+
+  async function resolveServer(openSettings = false) {
+    const request = ++addressRequest.current;
+    const next = await resolveLogProfile(botId, host, cmd.getBotConfig);
+    if (request !== addressRequest.current) return;
+    if (next.server !== server) {
+      setProfile({ scope, ...next });
+      if (server) setSelected("");
+      setEditing(false);
+    }
+    if (openSettings) {
+      if (next.server) setEditing(true);
+      else pushToast("未能获取服务器地址和端口，请重试", "error");
+    }
+  }
 
   useEffect(() => {
+    setSelected("");
+    setEditing(false);
+    if (connected) void resolveServer();
+    return () => { addressRequest.current++; };
+  }, [scope]);
+
+  useEffect(() => {
+    if (!scope.connected) return;
     let stale = false;
     (async () => {
-      const r = await cmd.rulePack.active(botId);
+      const r = await cmd.rulePack.active(scope.botId);
       if (stale) return;
-      const items: Array<{ key: `pack:${string}`; label: string; view: RulePackLogView }> = [];
+      const items: PackTab[] = [];
       for (const p of r.ok && r.data ? r.data.packs : []) {
         for (const v of p.logViews || []) {
-          items.push({ key: `pack:${p.id}:${v.id}`, label: v.label, view: v });
+          items.push({ id: `pack:${p.id}:${v.id}`, label: v.label, view: v });
         }
       }
-      setPackViews(items);
+      setPackState({ scope, activePackKey, views: items });
     })();
     return () => {
       stale = true;
     };
-  }, [botId, activePackKey]);
+  }, [scope, activePackKey]);
 
-  const defaultFishing = defaultLogFilter === 'fishing';
-  const rawLevel = views[botId] ?? savedView(botId) ?? (defaultFishing ? "fishing" : "all");
-  const matchedPackView = rawLevel.startsWith("pack:") ? packViews.find((v) => v.key === rawLevel) : undefined;
-  const level: LogView = rawLevel.startsWith("pack:") && !matchedPackView ? (defaultFishing ? "fishing" : "all") : rawLevel;
-  const setLevel = (value: LogView) => {
-    setViews((prev) => ({ ...prev, [botId]: value }));
-    try { localStorage.setItem(`mcbot.logView.${botId}`, value); } catch { /* ignore */ }
-  };
+  const defaultFishing = defaultLogFilter === "fishing";
+  const packs = useMemo(() => packViews.map(({ id, label }) => ({ id, label })), [packViews]);
+  const tabs = useMemo(() => availableLogTabs(config, packs).filter((tab) => !tab.hidden), [config, packs]);
+  const selectedId = validLogTabId(config.tabs, selected);
+  const active = activeLogTab(tabs, selectedId || config.defaultId || lastId, defaultFishing);
+  const level = active.id;
+  const matchedPackView = packViews.find((view) => view.id === level);
+  const activeButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    activeButton.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [level, tabs]);
+
+  useEffect(() => {
+    if (selectedId && !config.defaultId) saveLogTabs(server, selectedId);
+  }, [selectedId, config.defaultId, server]);
+
+  function applyTabs(next: LogTabsConfig, reset: boolean) {
+    const remembered = reset || next.defaultId ? "" : validLogTabId(next.tabs, selectedId || lastId);
+    if (!saveLogTabs(server, next, remembered)) pushToast("本机存储不可用，分栏仅本次生效", "error");
+    setProfile({ scope, server, config: next, lastId: remembered });
+    setSelected("");
+    setEditing(false);
+  }
+
   const [autoScroll, setAutoScroll] = useState(true);
   const ref = useRef<HTMLDivElement>(null);
 
@@ -84,31 +123,24 @@ function Console({ botId }: { botId: string }) {
   // useMemo：500 条日志 × mcPlain 每次渲染重算不便宜，挂机日志页是全 UI 最热的列表。
   const needle = filter.trim().toLowerCase();
   const terms = useMemo(() => needle.split(/\s+/).filter(Boolean), [needle]);
-  const { byLevel, shown } = useMemo(() => {
-    const incl = terms.filter((t) => !t.startsWith("-"));
-    const excl = terms.filter((t) => t.startsWith("-") && t.length > 1).map((t) => t.slice(1));
-    // actionbar 与聊天同归「消息」类（一起显示），「操作」里排除它俩
-    const isMsg = (lv?: string) => lv === "chat" || lv === "actionbar";
-    const scoped = matchedPackView
-      ? applyRulePackLogView(logs, matchedPackView.view, botUsername)
-      : level === "fishing"
-        ? serverFishingLogs(
-            adapterId ? ({ username: botUsername, serverAdapter: { id: adapterId } } as any) : undefined,
-            logs,
-            fishingDetail,
-          )
-        : logs;
-    const byLevel = scoped.filter(
-      (l) => !(level === "chat" && !isMsg(l.level)) && !(level === "op" && isMsg(l.level)),
-    );
-    const shown = byLevel.filter((l) => {
-      if (!terms.length) return true;
-      // 首选 appendLog 缓存的 plain（入库时洗好），老日志行（热重载残留）现场兜底
-      const t = (l.plain ?? mcPlain(l.text)).toLowerCase();
-      return incl.every((w) => t.includes(w)) && !excl.some((w) => t.includes(w));
-    });
-    return { byLevel, shown };
-  }, [logs, level, terms, botUsername, adapterId, fishingDetail, matchedPackView]);
+  const search = useMemo(() => createLogFilter(terms), [terms]);
+  const custom = useMemo(() => createLogFilter(keywordTerms(active.keywords ?? ""), "keywords"), [active.keywords]);
+  const byLevel = useMemo(() => {
+    if (matchedPackView) return applyRulePackLogView(logs, matchedPackView.view, botUsername);
+    if (level === "fishing") {
+      return serverFishingLogs(
+        adapterId ? ({ username: botUsername, serverAdapter: { id: adapterId } } as any) : undefined,
+        logs,
+        fishingDetail,
+      );
+    }
+    if (level === "chat" || level === "op") {
+      return logs.filter((line) => (line.level === "chat" || line.level === "actionbar") === (level === "chat"));
+    }
+    if (level === "sessions") return EMPTY_LOGS;
+    return custom(logs);
+  }, [logs, level, custom, botUsername, adapterId, fishingDetail, matchedPackView]);
+  const shown = useMemo(() => search(byLevel), [byLevel, search]);
 
   useEffect(() => {
     if (!autoScroll) return;
@@ -122,39 +154,40 @@ function Console({ botId }: { botId: string }) {
   }
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full min-w-0 flex-col">
       {/* 监听统计：紧凑面板，齿轮进配置弹窗（并入日志页，不再单独成栏） */}
       <MonitorPanel botId={botId} fishing={!!defaultFishing} />
       <div className="mb-2 flex shrink-0 flex-wrap items-center gap-2">
-        <div className="flex shrink-0 overflow-hidden rounded-lg border border-border text-[11px]">
-          {(["all", "chat", "op", "fishing", "sessions"] as const).map((v) => (
-            <button type="button"
-              key={v}
-              onClick={() => setLevel(v)}
-              aria-pressed={level === v}
-              className={cn(
-                "px-2 py-1 transition-colors",
-                level === v ? "bg-accent/15 text-accent" : "text-muted hover:text-fg",
-              )}
-            >
-              {v === "all" ? "全部" : v === "chat" ? "消息" : v === "fishing" ? "钓鱼" : v === "sessions" ? "连接" : "操作"}
-            </button>
-          ))}
-          {packViews.map((pv) => (
-            <button type="button"
-              key={pv.key}
-              onClick={() => setLevel(pv.key)}
-              aria-pressed={level === pv.key}
-              className={cn(
-                "border-l border-border/60 px-2 py-1 transition-colors",
-                level === pv.key ? "bg-accent/15 text-accent" : "text-muted hover:text-fg",
-              )}
-            >
-              {pv.label}
-            </button>
-          ))}
+        <div className="flex min-w-0 max-w-full items-center gap-1">
+          <div className="flex min-w-0 overflow-x-auto rounded-lg border border-border text-[11px]">
+            {tabs.map((tab) => (
+              <button type="button"
+                key={tab.id}
+                ref={level === tab.id ? activeButton : undefined}
+                onClick={() => setSelected(tab.id)}
+                aria-pressed={level === tab.id}
+                title={tab.label}
+                className={cn(
+                  "min-h-9 max-w-48 shrink-0 truncate px-2 transition-colors sm:min-h-7",
+                  tab.id.startsWith("pack:") && "border-l border-border/60",
+                  level === tab.id ? "bg-accent/15 text-accent" : "text-muted hover:text-fg",
+                )}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <IconButton
+            title="日志分栏设置"
+            aria-label="日志分栏设置"
+            className="shrink-0"
+            onClick={() => void resolveServer(true)}
+          >
+            <Settings2 size={16} />
+          </IconButton>
         </div>
-        <div className="relative min-w-40 flex-1">
+        {editing && server && <LogTabsSettings server={server} config={config} packs={packs} onClose={() => setEditing(false)} onSave={applyTabs} />}
+        <div className="relative min-w-32 flex-1">
           <input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
@@ -203,7 +236,7 @@ function Console({ botId }: { botId: string }) {
       </div>
       {level === "fishing" && (
         <div className="mb-2 flex items-center justify-between gap-2 text-[11px] text-muted">
-          <span>{fishingDetail ? "钓鱼详细过程" : "收获与异常 · 重复异常合并"} · 全部可看原始日志</span>
+          <span>{fishingDetail ? "钓鱼详细过程" : "收获与异常 · 重复异常合并"} · {tabs.find((tab) => tab.id === "all")?.label ?? "在分栏设置中显示「全部」"}可看原始日志</span>
           <label className="flex shrink-0 cursor-pointer items-center gap-1">
             <input type="checkbox" checked={fishingDetail} onChange={(e) => setFishingDetail(e.target.checked)} className="accent-accent" />
             详细过程

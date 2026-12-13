@@ -5,6 +5,7 @@ const H = require('./mining/humanizer');
 const gotoWithTimeout = require('../utils/gotoWithTimeout');
 const { createTaskRun, watchWorld, confirmationDelay, digBlock } = require('../utils/taskRun');
 const { closestName } = require('../utils/closestName');
+const { findBlocks } = require('../utils/blockSearch');
 
 const DEFAULT_CONFIG = {
     targets: [], scanRadius: 32, queueSize: 16, humanize: 'high',
@@ -256,7 +257,7 @@ module.exports = (botInstance) => {
         // 黑名单 GC + 过滤：寻路失败拉黑过的矿在有效期内不再入队（否则换区域回来又撞同一块墙）
         const now = Date.now();
         for (const [k, exp] of task._blacklist) { if (exp <= now) task._blacklist.delete(k); }
-        const positions = (bot.findBlocks({ matching: task.targetIds, maxDistance: task.config.scanRadius, count: task.config.queueSize }) || [])
+        const positions = (findBlocks(bot, { matching: task.targetIds, maxDistance: task.config.scanRadius, count: task.config.queueSize }) || [])
             .filter(p => !task._blacklist.has(posKey(p)) && inMineArea(p));
         if (positions.length === 0) {
             // 区域模式下矿可能会刷新：原地等待重扫，不游走出区域

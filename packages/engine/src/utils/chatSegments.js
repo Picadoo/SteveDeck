@@ -48,4 +48,21 @@ function extractChatSegments(node, inherited, out) {
     if (Array.isArray(node.extra)) for (const c of node.extra) extractChatSegments(c, style, out);
 }
 
-module.exports = { flattenChatText, extractHoverText, extractChatSegments };
+function mayInteract(node, depth) {
+    if (!node || typeof node !== 'object') return false;
+    if (node.clickEvent || node.click_event || node.hoverEvent || node.hover_event || depth >= 64) return true;
+    if (Array.isArray(node.extra)) {
+        if (node.extra.length > 150) return true;
+        for (const child of node.extra) if (mayInteract(child, depth + 1)) return true;
+    }
+    return false;
+}
+
+function interactiveSegments(node) {
+    if (!mayInteract(node, 0)) return null;
+    const segments = [];
+    extractChatSegments(node, {}, segments);
+    return segments.some(segment => segment.click || segment.hover) ? segments : null;
+}
+
+module.exports = { flattenChatText, extractHoverText, extractChatSegments, interactiveSegments };

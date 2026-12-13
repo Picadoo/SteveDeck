@@ -3,7 +3,7 @@
 //
 // 关键：用 node-linker=hoisted 让 node_modules 扁平、无符号链接。
 // 否则 pnpm 默认的 .pnpm 符号链接/Junction 结构在被 Tauri 复制进资源时会全部断链（Cannot find module）。
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "../../.."); // mc-bot-player 根
 const out = path.join(root, "apps/desktop/engine-bundle");
 const variant = (process.argv[2] || "slim").toLowerCase();
+const preview = process.argv.includes("--preview");
+if (preview && (process.platform !== "win32" || process.arch !== "x64")) {
+  throw new Error("预览版原生扩展仅支持 Windows x64 打包");
+}
 
 // variant 必须显式合法，拼错（如 "fll"）不能静默当成"不裁剪"而产出超大/错误包
 const VARIANTS = ["slim", "full"];
@@ -132,6 +136,7 @@ if (variant === "slim") {
   const trimPaths = [
     path.join(out, "src"),
     path.join(out, "test"),
+    path.join(out, "native"),
     path.join(out, "tsconfig.json"),
     path.join(out, "node_modules", "@types"),
     path.join(out, "node_modules", "@mcbot", "protocol", "src"),
@@ -165,9 +170,26 @@ if (variant === "slim") {
 // 4. 带上独立命名的 Node 运行时（stevedeck-engine.exe）：
 //    用专属进程名而非 node.exe，任务管理器可辨识，且 NSIS 覆盖更新/卸载时能精准结束而不误杀系统 node.exe。
 const nodeExe = process.execPath;
-const engineBinName = process.platform === "win32" ? "stevedeck-engine.exe" : "stevedeck-engine";
+const engineBinName = preview ? "stevedeck-preview-engine.exe" :
+  process.platform === "win32" ? "stevedeck-engine.exe" : "stevedeck-engine";
 fs.copyFileSync(nodeExe, path.join(out, engineBinName));
 log(`已复制运行时: ${path.basename(nodeExe)} -> ${engineBinName}`);
+
+if (preview) {
+  const nativeDir = "native/block-scan";
+  const source = path.join(root, "packages/engine", nativeDir);
+  const destination = path.join(out, nativeDir);
+  execFileSync("cargo", ["build", "--release", "--locked", "--offline", "--features", "preview", "--target-dir", "target/preview"], {
+    cwd: source, stdio: "inherit",
+  });
+  fs.mkdirSync(destination, { recursive: true });
+  fs.copyFileSync(path.join(source, "target/preview/release/stevedeck_block_scan.dll"), path.join(destination, "win32-x64.node"));
+  execFileSync(path.join(out, engineBinName), [path.join(root, "packages/engine/test/previewRuntime.cjs")], {
+    cwd: out,
+    env: { ...process.env, PATH: `${process.env.SystemRoot}\\System32`, STEVEDECK_VIEWER_PACK: "rust", STEVEDECK_BLOCK_SCAN: "rust" },
+    stdio: "inherit",
+  });
+}
 
 // 5. 自检：node_modules 内不能有符号链接（否则复制进 Tauri 资源必断链）
 const links = countSymlinks();

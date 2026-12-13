@@ -12,7 +12,7 @@ export default function Joystick({
   className?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const active = useRef(false);
+  const active = useRef<number | null>(null);
   const [knob, setKnob] = useState({ x: 0, y: 0 });
 
   const radius = size / 2;
@@ -35,9 +35,9 @@ export default function Joystick({
     setKnob({ x: dx, y: dy });
     onVector({ x: dx / maxDist, y: dy / maxDist });
   }
-  function end() {
-    if (!active.current) return;
-    active.current = false;
+  function end({ pointerId }: { pointerId: number }) {
+    if (active.current !== pointerId) return;
+    active.current = null;
     setKnob({ x: 0, y: 0 });
     onVector({ x: 0, y: 0 });
   }
@@ -46,13 +46,15 @@ export default function Joystick({
     <div
       ref={ref}
       onPointerDown={(e) => {
-        active.current = true;
+        if (active.current !== null) return;
         e.currentTarget.setPointerCapture(e.pointerId);
+        active.current = e.pointerId;
         move(e.clientX, e.clientY);
       }}
-      onPointerMove={(e) => active.current && move(e.clientX, e.clientY)}
+      onPointerMove={(e) => active.current === e.pointerId && move(e.clientX, e.clientY)}
       onPointerUp={end}
       onPointerCancel={end}
+      onLostPointerCapture={end}
       className={cn(
         "pointer-events-auto relative touch-none select-none rounded-full border border-white/20 bg-black/35 backdrop-blur-sm",
         className,
@@ -66,7 +68,7 @@ export default function Joystick({
           height: knobSize,
           left: radius - knobSize / 2 + knob.x,
           top: radius - knobSize / 2 + knob.y,
-          transition: active.current ? "background 150ms" : "left 150ms ease-out, top 150ms ease-out, background 150ms",
+          transition: active.current !== null ? "background 150ms" : "left 150ms ease-out, top 150ms ease-out, background 150ms",
         }}
       />
     </div>
@@ -94,20 +96,22 @@ export function HoldButton({
   children: ReactNode;
 }) {
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
-  const held = useRef(false);
+  const held = useRef<number | null>(null);
   const onReleaseRef = useRef(onRelease);
   onReleaseRef.current = onRelease;
-  const start = () => {
-    if (disabled) return;
-    held.current = true;
+  const start = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (disabled || held.current !== null) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    held.current = event.pointerId;
     onPress?.();
     if (onTick) {
       onTick();
       if (!timer.current) timer.current = setInterval(onTick, interval);
     }
   };
-  const stop = () => {
-    held.current = false;
+  const stop = ({ pointerId }: { pointerId: number }) => {
+    if (held.current !== pointerId) return;
+    held.current = null;
     if (timer.current) {
       clearInterval(timer.current);
       timer.current = null;
@@ -122,8 +126,8 @@ export function HoldButton({
         clearInterval(timer.current);
         timer.current = null;
       }
-      if (held.current) {
-        held.current = false;
+      if (held.current !== null) {
+        held.current = null;
         onReleaseRef.current?.();
       }
     },
@@ -134,12 +138,10 @@ export function HoldButton({
       type="button"
       title={title}
       disabled={disabled}
-      onPointerDown={(e) => {
-        e.currentTarget.setPointerCapture(e.pointerId);
-        start();
-      }}
+      onPointerDown={start}
       onPointerUp={stop}
       onPointerCancel={stop}
+      onLostPointerCapture={stop}
       onPointerLeave={stop}
       className={cn(
         "pointer-events-auto flex touch-none select-none items-center justify-center transition-transform active:scale-95 disabled:opacity-40",

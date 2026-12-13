@@ -292,6 +292,33 @@ test('交易卡住有时限，切世界后旧交易不能把旧光标和槽位�
     assert.equal(client.listenerCount('set_slot'), 0);
 });
 
+test('Vex 观察和菜单共享一次解析，严格保留两类尺寸限额，切世界或更换数据后失效', context => {
+    const { inst, client, core } = fixture(context);
+    const snapshots = [];
+    isolatedObserver(snapshots)(inst, client);
+    const data = { packet_type: 'gui', packet_data: 'sample' };
+    const packet = { channel: 'VexView', data: gzipSync(JSON.stringify(data)) };
+    const parse = context.mock.method(JSON, 'parse');
+    client.emit('custom_payload', packet);
+    const read = core.decodeVexPacket(packet);
+    assert.deepEqual(read, data);
+    assert.equal(core.decodeVexPacket(packet), read);
+    assert.equal(parse.mock.callCount(), 1);
+    parse.mock.restore();
+    inst._worldEpoch++;
+    assert.notEqual(core.decodeVexPacket(packet), read);
+    packet.data = gzipSync(JSON.stringify({ packet_type: 'close' }));
+    assert.equal(core.decodeVexPacket(packet).packet_type, 'close');
+    const big = { channel: 'VexView', data: gzipSync(JSON.stringify({ packet_data: 'x'.repeat(262144) })) };
+    assert.throws(() => core.decodeVexPacket(big));
+    assert.equal(core.decodeVexPacket(big, true).packet_data.length, 262144);
+    assert.throws(() => core.decodeVexPacket(big), /too large/);
+    assert.throws(() => core.decodeVexPacket({ ...big, data: gzipSync(Buffer.alloc(524289)) }, true));
+    assert.equal(core.decodeVexPacket({ channel: 'other' }), null);
+    client.emit('end');
+    assert.equal(core.decodeVexPacket(packet), null);
+});
+
 test('Vex 合并观察快照，完整路径入队，收尾只写一次并保留清理前数据', async context => {
     const { inst, client, tick, cleanup } = fixture(context);
     const snapshots = [];

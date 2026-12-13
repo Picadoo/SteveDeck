@@ -11,6 +11,7 @@ const { getAllRulePacks, getRulePack, loadBotRulePackStats, resolveRulePacksForB
 
 const RECENT_LIMIT = 2000;
 const RECENT_MS = 600000;
+const PRICE_CACHE_LIMIT = 256;
 const persistenceByBot = new WeakMap();
 const initialCount = () => 0;
 
@@ -19,6 +20,7 @@ class RecentWindow {
     this.entries = [];
     this.start = 0;
     this.length = 0;
+    this.resetPricing();
     if (!Array.isArray(saved)) return;
     for (const entry of saved) {
       if (!Number.isFinite(entry?.at) || !Number.isFinite(entry.count) || typeof entry.item !== "string") continue;
@@ -30,6 +32,8 @@ class RecentWindow {
   prune(now, reserve = 0) {
     while (this.length && (this.length + reserve > RECENT_LIMIT || now - this.entries[this.start].at >= RECENT_MS)) {
       this.entries[this.start] = undefined;
+      if (this.units) this.units[this.start] = undefined;
+      this.summary = null;
       this.start = (this.start + 1) % RECENT_LIMIT;
       this.length--;
     }
@@ -39,6 +43,34 @@ class RecentWindow {
     this.prune(at, 1);
     this.entries[(this.start + this.length) % RECENT_LIMIT] = { at, count, item };
     this.length++;
+  }
+
+  resetPricing() {
+    this.units = null;
+    this.summary = null;
+  }
+
+  summarize(now, pricing, unitPriceFor) {
+    this.prune(now);
+    const summary = this.summary ??= { length: 0, items: 0, value: 0, priced: false };
+    while (summary.length < this.length) {
+      const index = (this.start + summary.length) % RECENT_LIMIT;
+      const entry = this.entries[index];
+      let unit = this.units?.[index];
+      if (unit === undefined) {
+        unit = unitPriceFor(pricing, entry.item);
+        if (pricing?.priceCache && (pricing.priceCache.size >= PRICE_CACHE_LIMIT || entry.item.length > 120)) {
+          (this.units ??= [])[index] = unit;
+        }
+      }
+      summary.items += entry.count;
+      if (unit != null) {
+        summary.value += entry.count * unit;
+        summary.priced = true;
+      }
+      summary.length++;
+    }
+    return summary;
   }
 
   *[Symbol.iterator]() {
@@ -164,6 +196,8 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
 
   let activePacks = [];
   let packRules = [];
+  let patternCache = new Map();
+  let patternUsername;
   let classifyByRuleId = new Map();
   let pricingSpecs = [];
   let chatReactions = [];
@@ -223,6 +257,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
       state.recent = new RecentWindow();
       changed = true;
     }
+    state.recent.resetPricing();
     for (const key of Object.keys(state.buckets)) {
       if (labels.has(key)) continue;
       delete state.buckets[key];
@@ -544,6 +579,20 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
     const now = Date.now();
     const username = botInstance.config?.username || "";
     activePacks = resolveRulePacksForBot(botInstance.config);
+    const previousPatterns = username === patternUsername ? patternCache : null;
+    patternUsername = username;
+    patternCache = new Map();
+    function compile(pattern, interpolate = true) {
+      if (!pattern) return null;
+      const key = interpolate ? `user:${pattern}` : `raw:${pattern}`;
+      if (!patternCache.has(key)) {
+        const compiled = previousPatterns?.has(key)
+          ? previousPatterns.get(key)
+          : compilePattern(pattern, interpolate ? username : "");
+        patternCache.set(key, compiled);
+      }
+      return patternCache.get(key);
+    }
 
     // 1. monitorRules（按首次出现的 rule.id 去重）
     const seenRuleIds = new Set();
@@ -569,13 +618,13 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
           ruleId: c.ruleId,
           defaultBucket: c.defaultBucket || "other",
           defaultLabel: c.defaultLabel || "其他",
-          escapeRe: compilePattern(c.escapeRegex, username),
+          escapeRe: compile(c.escapeRegex),
           buckets: c.buckets.map((b) => ({
             key: b.key,
             label: b.label,
-            itemRe: compilePattern(b.when?.itemRegex, username),
-            winRe: compilePattern(b.when?.windowTitleRegex, username),
-            lineRe: compilePattern(b.when?.lineRegex, username),
+            itemRe: compile(b.when?.itemRegex),
+            winRe: compile(b.when?.windowTitleRegex),
+            lineRe: compile(b.when?.lineRegex),
             fishingActive: b.when?.fishingActive,
             recentBiteSec: b.when?.recentBiteSec,
           })),
@@ -584,7 +633,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
       }
       if (pack.pricing) {
         const regexPrices = (pack.pricing.regexPrices || [])
-          .map((rp) => ({ re: compilePattern(rp.pattern, ""), price: rp.price }))
+          .map((rp) => ({ re: compile(rp.pattern, false), price: rp.price }))
           .filter((x) => !!x.re);
         pricingSpecs.push({
           packId: pack.id,
@@ -609,7 +658,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
         validReactionKeys.add(key);
         const item = { key, packId: pack.id, rx };
         if (rx.trigger.type === "chat_regex") {
-          const chatRe = compilePattern(rx.trigger.pattern, username);
+          const chatRe = compile(rx.trigger.pattern);
           if (chatRe) chatReactions.push({ ...item, chatRe });
         } else if (rx.trigger.type === "rule_hit") {
           const group = ruleReactions.get(rx.trigger.ruleId);
@@ -658,7 +707,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
         break;
       }
     }
-    if (cache.size < 256 && itemName.length <= 120) cache.set(itemName, price);
+    if (cache.size < PRICE_CACHE_LIMIT && itemName.length <= 120) cache.set(itemName, price);
     return price;
   }
 
@@ -678,7 +727,13 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
 
     for (const b of spec.buckets) {
       if (b.itemRe && !b.itemRe.test(item)) continue;
-      if (b.lineRe && !b.lineRe.test(text)) continue;
+      if (b.lineRe) {
+        if (!matchInfo.messageToken || b.messageToken !== matchInfo.messageToken) {
+          b.lineMatches = b.lineRe.test(text);
+          b.messageToken = matchInfo.messageToken;
+        }
+        if (!b.lineMatches) continue;
+      }
       if (typeof b.fishingActive === "boolean" && b.fishingActive !== !!botInstance.fishingActive) continue;
       if (b.winRe && !b.winRe.test(winTitle ??= plainTitle(botInstance.bot?.currentWindow))) continue;
       if (b.recentBiteSec !== undefined && b.recentBiteSec > 0) {
@@ -849,22 +904,10 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
         });
       }
 
-      let recentItems = 0;
-      let recentValue = 0;
-      let recentHasPrice = false;
+      const recent = st?.recent.summarize(now, pricing, unitPriceFor);
+      const recentItems = recent?.items ?? 0;
       const startedAt = st?.startedAt || now;
       const windowMinutes = Math.max(1 / 60, Math.min(10, (now - startedAt) / 60000));
-      if (st) {
-        st.recent.prune(now);
-        for (const entry of st.recent) {
-          recentItems += entry.count;
-          const unit = unitPriceFor(pricing, entry.item);
-          if (unit != null) {
-            recentValue += entry.count * unit;
-            recentHasPrice = true;
-          }
-        }
-      }
 
       ruleOut.packBuckets = {
         unit: pricing?.unit,
@@ -872,7 +915,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
         recentItems,
         windowMinutes,
         recentPerMin: recentItems / windowMinutes,
-        ...(recentHasPrice ? { recentValuePerHour: (recentValue / windowMinutes) * 60 } : {}),
+        ...(recent?.priced ? { recentValuePerHour: (recent.value / windowMinutes) * 60 } : {}),
         ...(st?.escapes ? { escapes: st.escapes } : {}),
         buckets: bucketsOut,
       };

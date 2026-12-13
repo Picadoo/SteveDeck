@@ -1,10 +1,14 @@
 // 每个 Minecraft 连接一个被动接收器；不执行服务器下发的 YAML/表达式。
 const { EventEmitter } = require('events');
+const { gunzipSync } = require('node:zlib');
 const { createDragonDecoder, encodeDragonKey } = require('../dragoncore_codec');
 const { getProfile, keyName, PROTOCOL } = require('./profiles');
 const CHANNEL = 'dragoncore:main';
 const clients = new WeakMap();
 const ended = new WeakSet();
+function diagnosticLabel(value) {
+    return value?.length > 512 ? Buffer.from(value.slice(0, 512), 'utf16le').toString('utf16le') : value;
+}
 function attachDragonCore(inst, client, seed) {
     if (!client || ended.has(client) || (inst.bot?._client && inst.bot._client !== client))
         throw Error('机器人没有可用的 Minecraft 连接');
@@ -13,7 +17,9 @@ function attachDragonCore(inst, client, seed) {
     inst._dragonCore?.close?.();
     const bot = inst.bot, epoch = inst._epoch, events = new EventEmitter();
     let world = inst._worldEpoch, spawned = inst._hasSpawned ?? !!bot?.entity, spawning = false;
-    let decode = createDragonDecoder(), decoded = new WeakMap();
+    const decode = createDragonDecoder();
+    let decoded = new WeakMap();
+    let vexDecoded;
     const state = seed || { username: inst.config.username, startedAt: Date.now(), packets: [],
         dragonConfigs: Object.create(null), dragonSlots: Object.create(null), dragonKeys: [], errors: 0 };
     state.dragonConfigs = Object.assign(Object.create(null), state.dragonConfigs);
@@ -24,8 +30,9 @@ function attachDragonCore(inst, client, seed) {
     const active = () => !closed && !inst.destroyed && inst.bot === bot && inst._epoch === epoch
         && bot?._client === client && !client.ended;
     const clearLiveState = () => {
-        decode = createDragonDecoder();
+        decode.clear();
         decoded = new WeakMap();
+        vexDecoded = undefined;
         registered = false;
         currentGui = lastGui = null;
         state.dragonSlots = Object.create(null);
@@ -64,6 +71,21 @@ function attachDragonCore(inst, client, seed) {
         if (!Buffer.isBuffer(p.data) || p.data.length > 4 * 1024 * 1024) throw Error('DragonCore packet too large');
         const packet = decode(p.data); decoded.set(p, packet); return packet;
     };
+    const decodeVexPacket = (packet, observer = false) => {
+        if (!active() || packet?.channel !== 'VexView') return null;
+        checkWorld();
+        const limit = observer ? 524288 : 262144;
+        const cached = vexDecoded?.get(packet);
+        if (cached && cached.input === packet.data) {
+            if (cached.length > limit) throw Error('VexView packet too large');
+            return cached.value;
+        }
+        const raw = gunzipSync(packet.data, { maxOutputLength: limit });
+        const value = JSON.parse(raw.toString('utf8'));
+        vexDecoded ??= new WeakMap();
+        vexDecoded.set(packet, { input: packet.data, length: raw.length, value });
+        return value;
+    };
     const listener = p => {
         if (p?.channel !== CHANNEL) return;
         try {
@@ -89,8 +111,11 @@ function attachDragonCore(inst, client, seed) {
                 else if (packet.gui.action === 'closegui') currentGui = null;
             }
             revision++;
+            const update = packet.guiUpdate;
             state.packets.push({ at, channel: CHANNEL, opcode: packet.opcode, config: packet.config?.name,
-                slot: packet.slot?.identifier, gui: packet.gui, guiUpdate: packet.guiUpdate, bytes: packet.bytes, data: packet.text });
+                slot: diagnosticLabel(packet.slot?.identifier), gui: packet.gui,
+                guiUpdate: update && { name: diagnosticLabel(update.name), text: update.text },
+                bytes: packet.bytes, data: packet.text });
             if (state.packets.length > 40) state.packets.shift();
             if (packet.gui) events.emit('gui', lastGui);
             events.emit('packet', packet);
@@ -114,7 +139,7 @@ function attachDragonCore(inst, client, seed) {
     };
     const core = {
         get state() { checkWorld(); return state; },
-        events, decodePacket, close, active, checkWorld,
+        events, decodePacket, decodeVexPacket, close, active, checkWorld,
         get revision() { return revision; },
         inspect() {
             checkWorld();

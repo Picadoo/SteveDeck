@@ -1,11 +1,13 @@
 // 模拟按键：把"按下某个键"翻译成无头机器人对应的网络封包，服务器可感知。
 // 移动/跳/蹲/跑 用 setControlState（持续态）；攻击/使用/换手/丢弃/选快捷栏是一次性动作。
 // 桌面：物理键盘直控（useKeyboardControl，WASD 可同按）；屏幕按钮主要给手机/触屏。
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Gamepad2 } from "lucide-react";
 import { Card } from "@/components/ui/primitives";
 import { cmd } from "@/lib/engine";
 import { useKeyboardControl } from "@/lib/useKeyboardControl";
+import { useStore } from "@/store/useStore";
+import { createViewerControls, type SendMovement } from "./viewerControls";
 import { cn } from "@/lib/cn";
 import type { BotSummary } from "@mcbot/protocol";
 import { ServerMenu, serverMenuHint } from '@/adapters';
@@ -37,6 +39,7 @@ function Key({
       onPointerUp={onUp}
       onPointerLeave={onUp}
       onPointerCancel={onUp}
+      onLostPointerCapture={onUp}
       className={cn(
         "flex min-h-9 touch-none select-none flex-col items-center justify-center rounded-md border py-2 text-xs font-medium leading-tight transition-colors",
         disabled
@@ -52,49 +55,56 @@ function Key({
   );
 }
 
-export default function SimKeys({ bot, paused = false }: { bot: BotSummary; paused?: boolean }) {
-  const disabled = !bot.online;
+export default function SimKeys({ bot, paused = false, keyboardPaused = false, onMovement }: {
+  bot: BotSummary;
+  paused?: boolean;
+  keyboardPaused?: boolean;
+  onMovement?: SendMovement;
+}) {
+  const connected = useStore(state => state.conn.status === "online");
+  const disabled = !bot.online || !connected;
+  const movementDisabled = disabled || paused;
   const hasMenuKey = bot.serverAdapter?.menu === true;
   const [sneak, setSneak] = useState(false);
   const [sprint, setSprint] = useState(false);
   const [slot, setSlot] = useState(0);
 
   // 桌面物理键盘直控（仅在当前页可见且未与 3D 操控/放大弹窗竞争时启用；输入框打字自动让路）
-  useKeyboardControl(bot.id, !disabled && !paused);
+  const controls = useMemo(() => createViewerControls(onMovement ?? (states => void cmd.control.set(bot.id, states))), [bot.id, onMovement]);
+  useKeyboardControl(bot.id, !movementDisabled && !keyboardPaused, controls.keys);
 
-  // 潜行/疾跑是「屏幕开关」型持续状态：切 bot / 卸载时必须释放，否则旧 bot 永久潜行
-  // 且无 UI 可见（本地 toggle 状态已随组件消失）。cleanup 用闭包捕获的当时 botId 发送。
   useEffect(() => {
-    setSneak(false);
-    setSprint(false);
-    const id = bot.id;
-    return () => {
-      cmd.control.set(id, { sneak: false, sprint: false });
+    if (movementDisabled) return;
+    const reset = () => {
+      controls.release();
+      setSneak(false);
+      setSprint(false);
     };
-  }, [bot.id]);
+    const onVisibilityChange = () => {
+      if (document.hidden) reset();
+    };
+    window.addEventListener("blur", reset);
+    window.addEventListener("stevedeck:modal-open", reset);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("blur", reset);
+      window.removeEventListener("stevedeck:modal-open", reset);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      reset();
+    };
+  }, [controls, movementDisabled]);
 
-  const set = (states: Partial<Record<"forward" | "back" | "left" | "right" | "jump" | "sprint" | "sneak", boolean>>) => {
-    if (!disabled) cmd.control.set(bot.id, states);
-  };
+  const set = controls.touch;
   const tap = (action: "attack" | "use" | "swap" | "drop" | "slot", s?: number) => {
     if (!disabled) cmd.control.tap(bot.id, action, s);
   };
-  const jump = () => {
-    if (disabled) return;
-    cmd.control.set(bot.id, { jump: true });
-    setTimeout(() => cmd.control.set(bot.id, { jump: false }), 200);
-  };
   const toggleSneak = () => {
-    if (disabled) return;
-    const v = !sneak;
-    setSneak(v);
-    cmd.control.set(bot.id, { sneak: v });
+    setSneak(!sneak);
+    set({ sneak: !sneak });
   };
   const toggleSprint = () => {
-    if (disabled) return;
-    const v = !sprint;
-    setSprint(v);
-    cmd.control.set(bot.id, { sprint: v });
+    setSprint(!sprint);
+    set({ sprint: !sprint });
   };
 
   return (
@@ -114,14 +124,14 @@ export default function SimKeys({ bot, paused = false }: { bot: BotSummary; paus
         <div className="mb-1 text-[10px] font-medium text-muted">移动（按住）· 姿态（开关）</div>
         <div className="grid grid-cols-5 gap-1">
           <span />
-          <Key label="W" onDown={() => set({ forward: true })} onUp={() => set({ forward: false })} disabled={disabled} />
+          <Key label="W" onDown={() => set({ forward: true })} onUp={() => set({ forward: false })} disabled={movementDisabled} />
           <span />
-          <Key label="跳" sub="Space" onClick={jump} disabled={disabled} />
-          <Key label="蹲" sub="Shift" onClick={toggleSneak} active={sneak} disabled={disabled} />
-          <Key label="A" onDown={() => set({ left: true })} onUp={() => set({ left: false })} disabled={disabled} />
-          <Key label="S" onDown={() => set({ back: true })} onUp={() => set({ back: false })} disabled={disabled} />
-          <Key label="D" onDown={() => set({ right: true })} onUp={() => set({ right: false })} disabled={disabled} />
-          <Key label="跑" sub="R" onClick={toggleSprint} active={sprint} disabled={disabled} />
+          <Key label="跳" sub="Space" onClick={controls.tapJump} disabled={movementDisabled} />
+          <Key label="蹲" sub="Shift" onClick={toggleSneak} active={sneak} disabled={movementDisabled} />
+          <Key label="A" onDown={() => set({ left: true })} onUp={() => set({ left: false })} disabled={movementDisabled} />
+          <Key label="S" onDown={() => set({ back: true })} onUp={() => set({ back: false })} disabled={movementDisabled} />
+          <Key label="D" onDown={() => set({ right: true })} onUp={() => set({ right: false })} disabled={movementDisabled} />
+          <Key label="跑" sub="R" onClick={toggleSprint} active={sprint} disabled={movementDisabled} />
           <span />
         </div>
       </div>

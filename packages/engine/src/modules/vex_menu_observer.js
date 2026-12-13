@@ -1,5 +1,5 @@
 // 已启用协议配置的 VV 菜单观察器：只读取数据，不执行下发脚本。
-const { gunzipSync, gzipSync } = require('zlib');
+const { gzipSync } = require('zlib');
 const { getProfile } = require('./dragoncore/profiles');
 const { attachDragonCore } = require('./dragoncore/runtime');
 function writeObservation(id, state) {
@@ -25,9 +25,8 @@ function attachVexMenuObserver(inst, client) {
     core.events.on('reset', scheduleFlush);
     const listener = p => {
         if (p?.channel !== 'VexView' || closed || !core.active()) return;
-        core.checkWorld();
         try {
-            const data = JSON.parse(gunzipSync(p.data, { maxOutputLength: 524288 }).toString('utf8'));
+            const data = core.decodeVexPacket(p, true);
             if (profile.vexVersion && data.packet_type === 'ver' && data.packet_sub_type === 'get' && !inst._vexVersionSent) {
                 inst._vexVersionSent = true;
                 client.write('custom_payload', { channel: 'VexView', data: gzipSync(Buffer.from(JSON.stringify({ packet_type: 'ver', packet_data: profile.vexVersion, packet_sub_type: '854:480' }), 'utf8')) });

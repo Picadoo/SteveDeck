@@ -1,6 +1,6 @@
 {
   "name": "@mcbot/engine",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "private": true,
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -9,11 +9,19 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "build:scan": "node native/block-scan/build.cjs",
+    "bench:scan": "node test/blockScanBench.cjs",
+    "bench:idle": "node test/idleBench.cjs",
+    "bench:hunter": "node test/hunterBench.cjs",
+    "bench:monitor": "node --expose-gc --require ./test/isolateData.cjs test/monitorBench.cjs",
+    "bench:viewer": "node --expose-gc test/viewerEntityBench.cjs",
+    "bench:stream": "node --require ./test/isolateData.cjs test/streamBench.cjs",
+    "bench:network": "node --expose-gc test/networkBench.cjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/bin/serve.js",
     "dev": "tsx watch src/bin/serve.ts",
     "test": "node test/control-plane.cjs",
-    "test:unit": "node --require ./test/isolateData.cjs --test \"test/*.test.cjs\""
+    "test:unit": "node --expose-gc --require ./test/isolateData.cjs --test \"test/*.test.cjs\""
   },
   "dependencies": {
     "@mcbot/protocol": "workspace:*",

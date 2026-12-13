@@ -1,6 +1,7 @@
 const Vec3 = require('vec3');
 const gotoWithTimeout = require('../utils/gotoWithTimeout');
 const { createTaskRun, watchWorld, confirmationDelay, digBlock } = require('../utils/taskRun');
+const { findBlocks } = require('../utils/blockSearch');
 
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
@@ -92,7 +93,7 @@ module.exports = (botInstance) => {
 
         if (fast) {
             // 先拿足够多的同类型作物坐标（含未成熟），再过滤出已成熟的最多 64 棵
-            const candidates = bot.findBlocks({
+            const candidates = findBlocks(bot, {
                 matching: fast.ids,
                 maxDistance: botInstance.farmTask.scanRadius,
                 count: 256,
@@ -237,7 +238,7 @@ module.exports = (botInstance) => {
         let immatureCrops = [];
         const fast = resolveCropBlockIds([cropType]);
         if (fast) {
-            const candidates = bot.findBlocks({
+            const candidates = findBlocks(bot, {
                 matching: fast.ids,
                 maxDistance: botInstance.farmTask.scanRadius,
                 count: 64,
@@ -408,7 +409,7 @@ module.exports = (botInstance) => {
                 if (ids.length > 0) farmlandIds = ids;
             }
         } catch (_e) { /* 回退函数谓词 */ }
-        const farmlandBlocks = bot.findBlocks({
+        const farmlandBlocks = findBlocks(bot, {
             matching: farmlandIds || ((block) => block.name.includes('farmland')),
             maxDistance: botInstance.farmTask.scanRadius,
             count: 512 // MODA-7：上限，避免近无界分配

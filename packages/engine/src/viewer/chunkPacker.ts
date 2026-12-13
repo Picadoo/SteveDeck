@@ -1,4 +1,5 @@
 import zlib from "zlib";
+import { endianness } from "node:os";
 import { Vec3 } from "vec3";
 import type { VersionVisualMap } from "./blockVisuals";
 
@@ -86,10 +87,84 @@ function bitsForPalette(len: number): number {
 
 interface StateReader {
   capacity: number;
+  data: Uint32Array;
+  bitsPerValue?: number;
+  valueMask?: number;
+  valuesPerLong?: number;
   get(index: number): number;
 }
 
-function readIndexedSection(reader: StateReader, lookup: Uint16Array): number {
+type NativePack = (packet: ArrayBuffer) => ArrayBuffer | undefined;
+
+function createNativePack() {
+  if (process.env.STEVEDECK_VIEWER_PACK !== "rust" || endianness() !== "LE") return;
+  let pack: NativePack;
+  try {
+    pack = require(`../../native/block-scan/${process.platform}-${process.arch}.node`).packSection;
+    if (typeof pack !== "function") return;
+  } catch { return; }
+  const dataStart = 1 + 16;
+  const packet = new Uint32Array(dataStart + 512);
+  const packed = Buffer.from(packet.buffer, dataStart * 4);
+  return (words: Uint32Array, lookup: Uint16Array, isOpaque: Uint8Array, sy: number): Buffer | number | undefined => {
+    packet[0] = 4;
+    for (let index = 0; index < 16; index++) {
+      const visual = lookup[index];
+      packet[index + 1] = visual | (isOpaque[visual] ? 0x10000 : 0);
+    }
+    packet.set(words, dataStart);
+    try {
+      if (pack(packet.buffer) !== packet.buffer) return;
+    } catch { return; }
+    const count = packet[0];
+    if (count < 1 || count > 16) return;
+    for (let index = 1; index <= count; index++) if (packet[index] > 65535) return;
+    if (count === 1) return packet[1];
+    const bits = bitsForPalette(count);
+    const offset = 5 + count * 2;
+    const output = Buffer.allocUnsafe(offset + bits * 512);
+    output.writeInt16LE(sy, 0);
+    output.writeUInt16LE(count, 2);
+    output[4] = bits;
+    for (let index = 0; index < count; index++) output.writeUInt16LE(packet[index + 1], 5 + index * 2);
+    packed.copy(output, offset, 0, bits * 512);
+    return output;
+  };
+}
+
+const nativePack = createNativePack();
+export const viewerPackBackend = nativePack ? "rust" : "js";
+
+function readIndexedSection(reader: StateReader, lookup: Uint16Array, isOpaque: Uint8Array, sy: number): number | Buffer {
+  const bits = reader.bitsPerValue;
+  if ((bits === 4 || bits === 8) && reader.valueMask === (1 << bits) - 1 &&
+      reader.data.length === 128 * bits && (reader.valuesPerLong == null || reader.valuesPerLong === 64 / bits) &&
+      reader.constructor?.name === "BitArray" && !Object.hasOwn(reader, "get") && lookup.length > reader.valueMask) {
+    const words = reader.data;
+    const mask = reader.valueMask;
+    const firstId = words[0] & mask;
+    const repeated = Math.imul(firstId, bits === 4 ? 0x11111111 : 0x01010101) >>> 0;
+    let prefix = 0;
+    while (prefix < words.length && words[prefix] === repeated) prefix++;
+    if (prefix === words.length) return lookup[firstId];
+    if (bits === 4 && nativePack && !isOpaque[0]) {
+      const packed = nativePack(words, lookup, isOpaque, sy);
+      if (packed !== undefined) return packed;
+    }
+    const first = lookup[firstId];
+    let changed = 0;
+    let offset = prefix * (32 / bits);
+    if (offset) tmpVisuals.fill(first, 0, offset);
+    for (let index = prefix; index < words.length; index++) {
+      const word = words[index];
+      for (let shift = 0; shift < 32; shift += bits) {
+        const visual = lookup[(word >>> shift) & mask];
+        tmpVisuals[offset++] = visual;
+        changed |= first ^ visual;
+      }
+    }
+    return changed ? -1 : first;
+  }
   const first = lookup[reader.get(0)] || 0;
   tmpVisuals[0] = first;
   let changed = 0;
@@ -101,7 +176,8 @@ function readIndexedSection(reader: StateReader, lookup: Uint16Array): number {
   return changed ? -1 : first;
 }
 
-function readSection(section: any, states: Uint16Array): number | undefined {
+function readSection(section: any, visualMap: VersionVisualMap, sy: number): number | Buffer | undefined {
+  const states = visualMap.stateToVisual;
   const data = section?.data;
   if (!data) return;
   if (Buffer.isBuffer(data) && data.length >= 8192 && typeof section.getBlockStateId === "function") {
@@ -122,7 +198,7 @@ function readSection(section: any, states: Uint16Array): number | undefined {
   const reader = modern ? data.data : data;
   if (reader?.capacity !== 4096 || typeof reader.get !== "function" || !(reader.data instanceof Uint32Array)) return;
   const palette = modern ? data.palette : section.palette;
-  if (palette == null) return readIndexedSection(reader, states);
+  if (palette == null) return readIndexedSection(reader, states, visualMap.isOpaque, sy);
   if (!Array.isArray(palette) || !palette.length || palette.length > tmpPalette.length) return;
   const first = states[palette[0]] || 0;
   let changed = 0;
@@ -133,7 +209,7 @@ function readSection(section: any, states: Uint16Array): number | undefined {
   }
   if (!changed) return first;
   tmpPalette.fill(0, palette.length);
-  return readIndexedSection(reader, tmpPalette);
+  return readIndexedSection(reader, tmpPalette, visualMap.isOpaque, sy);
 }
 
 function scanSection(column: any, sy: number, visualMap: VersionVisualMap): number {
@@ -174,7 +250,12 @@ export function packChunkColumn(
     let uniform: number | undefined;
     if (directRead) {
       try {
-        uniform = readSection(sectionsArr[si], visualMap.stateToVisual);
+        const result = readSection(sectionsArr[si], visualMap, sy);
+        if (Buffer.isBuffer(result)) {
+          encodedSections.push(result);
+          continue;
+        }
+        uniform = result;
       } catch {}
     }
     uniform ??= scanSection(column, sy, visualMap);
@@ -199,7 +280,7 @@ export function packChunkColumn(
         for (let dx = 1; dx < 15; dx++) {
           const idx = zOff | dx;
           const v = tmpVisuals[idx];
-          if (!isOpaque[v]) continue;
+          if (v === fillVisual || !isOpaque[v]) continue;
           if (
             isOpaque[tmpVisuals[idx - 1]] &&
             isOpaque[tmpVisuals[idx + 1]] &&

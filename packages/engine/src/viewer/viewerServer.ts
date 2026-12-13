@@ -42,12 +42,6 @@ function worldReady(bot: any): boolean {
   return !!bot?.world && Number.isFinite(pos?.x) && Number.isFinite(pos?.y) && Number.isFinite(pos?.z);
 }
 
-function getSkinUrl(bot: any, username: string | undefined): string | null {
-  if (!username || !bot?.players) return null;
-  const url = bot.players[username]?.skinData?.url;
-  return typeof url === "string" && isAllowedSkinUrl(url) ? url : null;
-}
-
 interface ViewerSession {
   botId: string;
   inst: any;
@@ -123,9 +117,11 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
   const resolveSkinUrl = (botId: string, bot: any, username: string | undefined): string | null => {
     if (!username) return null;
     const key = `${botId}:${username}`;
-    const live = getSkinUrl(bot, username);
-    if (live) {
-      if (skinUrlMemo.has(key)) skinUrlMemo.delete(key);
+    const cached = skinUrlMemo.get(key);
+    let live: unknown;
+    try { live = bot?.players?.[username]?.skinData?.url; } catch { return cached ?? null; }
+    if (typeof live === "string" && (live === cached || isAllowedSkinUrl(live))) {
+      if (cached !== undefined) skinUrlMemo.delete(key);
       else if (skinUrlMemo.size >= 512) {
         const oldest = skinUrlMemo.keys().next().value;
         if (oldest !== undefined) skinUrlMemo.delete(oldest);
@@ -133,7 +129,7 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
       skinUrlMemo.set(key, live);
       return live;
     }
-    return skinUrlMemo.get(key) || null;
+    return cached ?? null;
   };
 
   app.get("/api/viewer/skin/:botId/:username", async (req: Request, res: Response): Promise<void> => {
@@ -285,6 +281,39 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
 
   nsp.on("connection", (socket) => {
     let session: ViewerSession | null = null;
+    let waitingTransport: typeof socket.conn.transport | undefined;
+    let frameDue = false;
+
+    function cancelWait() {
+      waitingTransport?.removeListener("ready", onWritable);
+      waitingTransport = undefined;
+      frameDue = false;
+    }
+
+    function waitForTransport() {
+      const transport = socket.conn?.transport;
+      if (transport?.writable !== false || !transport.once || !transport.removeListener) return false;
+      if (waitingTransport !== transport) {
+        waitingTransport?.removeListener("ready", onWritable);
+        waitingTransport = transport;
+        transport.once("ready", onWritable);
+      }
+      return true;
+    }
+
+    function onWritable() {
+      waitingTransport = undefined;
+      const current = session;
+      if (!current || current.paused || !socket.connected || !worldReady(current.bot)) return;
+      if (!canSendViewerData(socket)) {
+        waitForTransport();
+      } else if (frameDue && !current.chunks?.needsTurn) {
+        pushFrame(current);
+      } else {
+        const pos = current.bot.entity.position;
+        current.chunks?.sync(Math.floor(pos.x / 16), Math.floor(pos.z / 16), current.viewDistance, false);
+      }
+    }
 
     const detachSession = () => {
       if (!session) return;
@@ -305,7 +334,7 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
         column = null;
       }
       const username = String(bot.username || "");
-      current.chunks = new ViewerChunks(socket, bot, visualMap);
+      current.chunks = new ViewerChunks(socket, bot, visualMap, waitForTransport);
       socket.emit("viewer:init", {
         botId,
         version,
@@ -328,12 +357,22 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
     };
 
     const pushFrame = (s: ViewerSession) => {
-      if (session !== s || s.paused || !canSendViewerData(socket) || !worldReady(s.bot)) return;
+      if (session !== s || s.paused || !worldReady(s.bot)) return;
+      if (!canSendViewerData(socket)) {
+        frameDue = true;
+        waitForTransport();
+        return;
+      }
+      cancelWait();
       if (!s.chunks) initWorld(s);
       const e = s.bot.entity;
       const p = e.position;
       s.chunks?.sync(Math.floor(p.x / 16), Math.floor(p.z / 16), s.viewDistance);
-      if (!canSendViewerData(socket)) return;
+      if (!canSendViewerData(socket)) {
+        frameDue = true;
+        waitForTransport();
+        return;
+      }
       s.frameTick++;
 
       // 自身位姿（有变化才发）
@@ -385,6 +424,7 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
     };
 
     const stopFrames = (current: ViewerSession) => {
+      cancelWait();
       if (current.frameTimer) clearInterval(current.frameTimer);
       current.frameTimer = null;
       current.chunks?.pause();
@@ -415,6 +455,7 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
 
         const onWorldChange = () => {
           if (session !== current) return;
+          cancelWait();
           current.chunks?.pause();
           current.chunks = null;
           current.entitySync = createEntitySyncState();
@@ -477,7 +518,9 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
       session.viewDistance = next;
       if (session.paused) return;
       syncBotViewerState(session.botId, session.inst);
-      if (canSendViewerData(socket) && worldReady(session.bot)) {
+      if (!canSendViewerData(socket)) {
+        waitForTransport();
+      } else if (worldReady(session.bot)) {
         const pos = session.bot.entity.position;
         session.chunks?.sync(Math.floor(pos.x / 16), Math.floor(pos.z / 16), next, false);
       }

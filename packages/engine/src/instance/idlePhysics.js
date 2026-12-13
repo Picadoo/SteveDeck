@@ -70,7 +70,7 @@ function canSleepPhysicsNow(inst) {
     if (bot.vehicle || bot.entity.elytraFlying) return false;
     if (bot.targetDigBlock || bot.usingHeldItem) return false;
     if (!isVelocityResting(bot.entity.velocity)) return false;
-    if (hasActiveControl(bot)) return false;
+    if (inst._manualControlActive || hasActiveControl(bot)) return false;
 
     // 任意依赖连续移动/寻路的活跃模块运行期间不休眠
     if (
@@ -103,7 +103,7 @@ function canSleepPhysicsNow(inst) {
 
 function attachIdlePhysics(inst) {
     const bot = inst?.bot;
-    if (!bot || process.env.MCBOT_DISABLE_IDLE_PHYSICS === '1') return () => {};
+    if (!bot) return () => {};
 
     let sleeping = false;
     let stillSince = 0;
@@ -122,17 +122,41 @@ function attachIdlePhysics(inst) {
                 try { bot.physicsEnabled = true; } catch (_e) { /* ignore */ }
             }
         }
+        if (inst._manualControlActive && (inst._chunkRetentionShrunk || inst._chunkIdleSince)) {
+            inst.restoreChunkRetention?.();
+        }
     };
     inst.wakePhysics = wake;
     inst._physicsSleeping = false;
 
     // 1. 包装 setControlState / elytraFly：任一控制键按下或起飞瞬间 0ms 唤醒
     const origSetControlState = typeof bot.setControlState === 'function' ? bot.setControlState : null;
-    if (origSetControlState) {
-        bot.setControlState = function wrappedSetControlState(control, state) {
-            if (state) wake();
-            return origSetControlState.call(this, control, state);
-        };
+    function wrappedSetControlState(control, state) {
+        if (state) wake();
+        return origSetControlState.call(this, control, state);
+    }
+    if (origSetControlState) bot.setControlState = wrappedSetControlState;
+    const onRespawn = () => {
+        if (inst.bot !== bot) return;
+        if (inst._manualControlActive) {
+            inst._manualControlStates?.clear();
+            inst._manualControlActive = false;
+            bot.jumpQueued = false;
+            try { bot.clearControlStates?.(); } catch {}
+        }
+        if (inst._rawTimer) inst.stopRawMove?.();
+        wake();
+    };
+    bot.on('respawn', onRespawn);
+    const detachControl = () => {
+        bot.removeListener('respawn', onRespawn);
+        if (bot.setControlState === wrappedSetControlState) bot.setControlState = origSetControlState;
+        if (inst.wakePhysics === wake) delete inst.wakePhysics;
+    };
+    if (process.env.MCBOT_DISABLE_IDLE_PHYSICS === '1') {
+        inst.cleanupHooks = inst.cleanupHooks || [];
+        inst.cleanupHooks.push(detachControl);
+        return detachControl;
     }
     const origElytraFly = typeof bot.elytraFly === 'function' ? bot.elytraFly : null;
     if (origElytraFly) {
@@ -150,7 +174,6 @@ function attachIdlePhysics(inst) {
 
     // 3. 生命周期/外部力事件唤醒
     const onWakeEvent = () => wake();
-    bot.on('respawn', onWakeEvent);
     bot.on('mount', onWakeEvent);
     bot.on('dismount', onWakeEvent);
     bot.on('forcedMove', onWakeEvent);
@@ -225,14 +248,11 @@ function attachIdlePhysics(inst) {
 
     const detach = () => {
         clearInterval(timer);
-        if (origSetControlState && bot.setControlState !== origSetControlState) {
-            bot.setControlState = origSetControlState;
-        }
+        detachControl();
         if (origElytraFly && bot.elytraFly !== origElytraFly) {
             bot.elytraFly = origElytraFly;
         }
         bot.removeListener('newListener', onNewListener);
-        bot.removeListener('respawn', onWakeEvent);
         bot.removeListener('mount', onWakeEvent);
         bot.removeListener('dismount', onWakeEvent);
         bot.removeListener('forcedMove', onWakeEvent);
@@ -244,7 +264,6 @@ function attachIdlePhysics(inst) {
             client.removeListener('multi_block_change', onMultiBlockChange);
         }
         inst._physicsSleeping = false;
-        delete inst.wakePhysics;
         delete inst._evaluateIdlePhysics;
     };
 

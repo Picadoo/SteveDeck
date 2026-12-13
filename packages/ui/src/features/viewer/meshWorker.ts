@@ -13,6 +13,7 @@ const workerSelf = self as unknown as {
 
 const world = new VoxelWorldStore();
 const dirty = new Set<string>();
+const nearby: string[] = [];
 let flatMode = false;
 let currentEpoch = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -24,15 +25,24 @@ function markDirty(cx: number, sy: number, cz: number): void {
   }
 }
 
+function* pendingSections() {
+  for (const key of nearby) {
+    if (dirty.delete(key)) yield key;
+  }
+  for (const key of dirty) {
+    dirty.delete(key);
+    yield key;
+  }
+}
+
 function flushDirty(): void {
   flushTimer = null;
   if (dirty.size === 0 || world.palette.length === 0) return;
   const epoch = currentEpoch;
 
-  // 每批最多处理 12 个 section，让主线程平滑逐帧出图不掉帧
+  const deadline = performance.now() + 10;
   let count = 0;
-  for (const key of Array.from(dirty)) {
-    dirty.delete(key);
+  for (const key of pendingSections()) {
     const [cx, sy, cz] = key.split(",").map(Number);
     const mesh = world.buildSectionMesh(cx, sy, cz, flatMode);
     if (mesh) {
@@ -70,7 +80,7 @@ function flushDirty(): void {
     } else {
       workerSelf.postMessage({ type: "meshEmpty", epoch, key });
     }
-    if (++count >= 12) break;
+    if (++count >= 12 || performance.now() >= deadline) break;
   }
 
   if (dirty.size > 0) {
@@ -87,6 +97,7 @@ workerSelf.onmessage = (ev: MessageEvent) => {
     else currentEpoch += 1;
     world.clear();
     dirty.clear();
+    nearby.length = 0;
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
@@ -95,6 +106,14 @@ workerSelf.onmessage = (ev: MessageEvent) => {
   }
 
   if (typeof msg.epoch === "number" && msg.epoch !== currentEpoch) {
+    return;
+  }
+
+  if (msg.type === "focus") {
+    nearby.length = 0;
+    for (const [dx, dz] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+      for (const dy of [0, 16, -16]) nearby.push(`${msg.cx + dx},${msg.sy + dy},${msg.cz + dz}`);
+    }
     return;
   }
 
@@ -176,7 +195,7 @@ workerSelf.onmessage = (ev: MessageEvent) => {
         }
       }
     } catch {
-      /* 损坏区块忽略 */
+      workerSelf.postMessage({ type: "chunkError", epoch: currentEpoch });
     }
     return;
   }

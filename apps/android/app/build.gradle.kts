@@ -16,18 +16,23 @@ val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
 val ksPassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
 val ksAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
 val ksKeyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ksPassword
+val preview = providers.gradleProperty("stevedeckPreview").orNull == "true"
 
 android {
     namespace = "com.stevedeck.app"
     compileSdk = 36
     ndkVersion = "26.3.11579264"
+    buildFeatures { buildConfig = true }
 
     defaultConfig {
         applicationId = "com.stevedeck.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 114
-        versionName = "0.1.14"
+        versionCode = 115
+        versionName = "0.1.15"
+        if (preview) applicationIdSuffix = ".preview"
+        manifestPlaceholders["appLabel"] = if (preview) "SteveDeck Preview" else "@string/app_name"
+        buildConfigField("int", "DEFAULT_ENGINE_PORT", if (preview) "8724" else "8723")
 
         ndk {
             abiFilters.clear()

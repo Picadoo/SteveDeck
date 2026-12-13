@@ -1,0 +1,16 @@
+[package]
+name = "stevedeck-block-scan"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+preview = []
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,5 +1,7 @@
 const Vec3 = require('vec3');
 const { createTaskRun, watchWorld, clearOwnedGoal, manualKeyHeld } = require('../utils/taskRun');
+const { ensureMonitorKey } = require('../utils/monitorParse');
+const initialKills = () => 0;
 
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
@@ -57,6 +59,8 @@ module.exports = (botInstance) => {
     const KITE_OFFSET_NEAR = 0.9;     // 距离 < range - 此值 → 后撤
     const KITE_OFFSET_FAR = 0.3;      // 追击目标距离 = range - 此值
     const COMPETE_RADIUS = 8;         // 其他玩家此距离内的怪不抢
+    const PLAYER_INDEX_THRESHOLD = 16;
+    const PLAYER_CACHE_TTL = 150;
     const HURT_BY_PLAYER_TTL = 5000;  // 被玩家打过的怪冷却 ms
     const RESUME_COOLDOWN_MIN = 5000; // 玩家离开后恢复冷启动下限
     const RESUME_COOLDOWN_RANGE = 5000;
@@ -100,60 +104,65 @@ module.exports = (botInstance) => {
         hologramNameFor: hologramNameIn,
     } = require('../utils/entityName');
 
-    const matchesKeywords = (entityName, keywords) => {
-        if (!keywords || keywords.length === 0) return false;
-        const lowerName = stripCodes(entityName).toLowerCase();
-        return keywords.some(k => lowerName.includes(stripCodes(k).toLowerCase().trim()));
+    const targetTerms = () => {
+        if (task.mode === 'keyword') {
+            return (task.keywords || []).map(term => stripCodes(term).toLowerCase().trim());
+        }
+        return task.blacklist.map(term => stripCodes(term).toLowerCase());
     };
 
-    const isBlacklisted = (entityName) => {
-        const lowerName = stripCodes(entityName).toLowerCase();
-        return botInstance.mobHunterTask.blacklist.some(item => lowerName.includes(stripCodes(item).toLowerCase()));
+    const matchesTerms = (name, terms) => {
+        if (!terms.length) return false;
+        const lowerName = (name.includes('§') ? stripCodes(name) : name).toLowerCase();
+        return terms.some(term => lowerName.includes(term));
     };
 
-    const getEntityDisplayName = (entity) => entityDisplayName(entity, 'unknown');
+    const MAX_CACHED_NAME_LENGTH = 1024;
+    let metadataNames = new WeakMap();
+    const getEntityDisplayName = (entity) => {
+        let raw;
+        try { raw = entity.metadata?.[2]; } catch {
+            metadataNames.delete(entity);
+            return entityDisplayName(Object.create(entity, { metadata: { value: undefined } }), 'unknown');
+        }
+        const cached = metadataNames.get(entity);
+        if (cached && cached.raw === raw) return cached.name;
+        if (cached) metadataNames.delete(entity);
+        if (typeof raw === 'string' && raw.length > 0 && raw.length <= MAX_CACHED_NAME_LENGTH) {
+            const name = entityDisplayName({ metadata: { 2: raw } });
+            if (name) {
+                if (name.length <= MAX_CACHED_NAME_LENGTH) metadataNames.set(entity, { raw, name });
+                return name;
+            }
+        }
+        return entityDisplayName(entity, 'unknown');
+    };
 
     // RPG 服全息名牌：怪物名字常挂在头顶的隐形盔甲架上，怪本体没有 CustomName。
     // 每轮扫描先收集带名字的盔甲架，匹配关键词时把「头顶 1.6 格半径内、脚下到 3.2 格高」
     // 的名牌文字也算进该怪的名字——否则按显示名填关键词永远「无目标」。
     const holograms = new HologramIndex();
-    const refreshHolograms = (entities) => {
-        let count = 0;
-        for (const e of entities) {
-            if (!e?.position || !isArmorStand(e)) continue;
-            const name = getEntityDisplayName(e);
-            if (name && name !== 'unknown' && !/armor.?stand/i.test(name)) {
-                holograms.setStand(count++, e.position, name);
-            }
-        }
-        holograms.truncate(count);
-    };
     const currentHologram = (entity) => hologramNameIn(entity, holograms.stands);
 
-    const isValidTarget = (entity, hologramNameFor = currentHologram) => {
+    const isEligible = (entity) => {
         if (!entity?.position || entity === bot.entity || entity.isValid === false || entity.health <= 0) return false;
         if (entity === skippedTarget && Date.now() < skipUntil) return false;
         if (entity.type === 'player' || entity.type === 'object' ||
             entity.type === 'orb' || entity.type === 'other') return false;
-        // 盔甲架是名牌/全息载体，永远不是猎物（低版本里它的 type 可能不是 object）
-        if (isArmorStand(entity)) return false;
-
         if (task.singleTargetFocus && task.preferredTargetId !== null && entity.id !== task.preferredTargetId) return false;
-        const entityName = getEntityDisplayName(entity);
-
-        if (task.mode === 'keyword') {
-            if (matchesKeywords(entityName, task.keywords)) return true;
-            const holo = hologramNameFor(entity);
-            return holo ? matchesKeywords(holo, task.keywords) : false;
-        }
-        if (task.mode === 'all_mobs') {
-            if (entity.type === 'player' || entity.username) return false;
-            if (isBlacklisted(entityName)) return false;
-            const holo = hologramNameFor(entity);
-            return holo ? !isBlacklisted(holo) : true;
-        }
-        return false;
+        return task.mode === 'keyword' || (task.mode === 'all_mobs' && !entity.username);
     };
+
+    const matchesTargetName = (entity, terms, lookup) => {
+        const keywordMode = task.mode === 'keyword';
+        if (!terms.length) return !keywordMode;
+        if (matchesTerms(getEntityDisplayName(entity), terms)) return keywordMode;
+        const holo = lookup?.(entity);
+        return holo && matchesTerms(holo, terms) ? keywordMode : !keywordMode;
+    };
+
+    const isValidTarget = (entity, hologramNameFor = currentHologram) =>
+        isEligible(entity) && !isArmorStand(entity) && matchesTargetName(entity, targetTerms(), hologramNameFor);
 
     const isInHuntArea = (position) => {
         const area = botInstance.mobHunterTask.huntArea;
@@ -258,6 +267,7 @@ module.exports = (botInstance) => {
     const forgetTarget = () => {
         task.currentTarget = null;
         task.preferredTargetId = fixedTargetId;
+        holograms.truncate(0);
         releaseBack();
         clearGoal();
     };
@@ -275,59 +285,100 @@ module.exports = (botInstance) => {
     };
 
     // ===== 选目标（含共存过滤） =====
+    const indexPlayers = players => {
+        const cells = new Map();
+        const halfCell = COMPETE_RADIUS + 1;
+        const cellSize = 2 * halfCell;
+        for (const position of players) {
+            const cellX = Math.floor((position.x - halfCell) / cellSize);
+            const cellZ = Math.floor((position.z - halfCell) / cellSize);
+            for (let offsetX = 0; offsetX <= 1; offsetX++) {
+                for (let offsetZ = 0; offsetZ <= 1; offsetZ++) {
+                    const key = `${cellX + offsetX},${cellZ + offsetZ}`;
+                    const bucket = cells.get(key);
+                    if (bucket) bucket.push(position);
+                    else cells.set(key, [position]);
+                }
+            }
+        }
+        return position => cells.get(`${Math.floor(position.x / cellSize)},${Math.floor(position.z / cellSize)}`);
+    };
+
+    const isContested = (point, players) => {
+        if (!players) return false;
+        for (const position of players) {
+            if (Math.abs(position.x - point.x) > COMPETE_RADIUS || Math.abs(position.z - point.z) > COMPETE_RADIUS) continue;
+            if (position.distanceTo(point) <= COMPETE_RADIUS) return true;
+        }
+        return false;
+    };
+
+    const targetHealth = entity => {
+        try {
+            const value = entity.health ?? entity.metadata?.[7] ?? entity.metadata?.[6];
+            return Number.isFinite(value) && value > 0 ? value : Infinity;
+        } catch { return Infinity; }
+    };
+
     const findBestTarget = () => {
         if (!bot.entity) return null;
         const now = Date.now();
         const maxDistance = task.singleTargetFocus ? 64 : 32;
         const myPos = bot.entity.position;
 
-        // 一次遍历同时收集玩家和候选（先刷新全息名牌缓存，供关键词匹配）
         const entities = Object.values(bot.entities);
-        refreshHolograms(entities);
-        const lookup = holograms.getLookup();
+        const terms = targetTerms();
         const players = [];
         const candidates = [];
-        for (const e of entities) {
-            if (!e?.position) continue;
-            if (e.type === 'player') {
-                if (e.username !== bot.username) players.push(e.position);
-                continue;
-            }
-            if (!isValidTarget(e, lookup)) continue;
-            if (!isInHuntArea(e.position)) continue;
-            const d = myPos.distanceTo(e.position);
-            if (d > maxDistance) continue;
-            const dmg = damageHistory.get(e.id);
-            if (dmg?.entity === e && dmg.hurtByPlayerAt && now - dmg.hurtByPlayerAt < HURT_BY_PLAYER_TTL) continue;
-            candidates.push({ entity: e, d });
+        let standCount = 0;
+        let matchingStand = false;
+        for (const entity of entities) {
+            if (!entity?.position) continue;
+            if (entity.type === 'player' && entity.username !== bot.username) players.push(entity.position);
+            if (isArmorStand(entity)) {
+                const name = getEntityDisplayName(entity);
+                if (!name || name === 'unknown' || /armor.?stand/i.test(name)) continue;
+                holograms.setStand(standCount++, entity.position, name);
+                matchingStand ||= matchesTerms(name, terms);
+            } else if (isEligible(entity)) candidates.push(entity);
         }
+        holograms.truncate(standCount);
 
-        if (candidates.length === 0) return null;
-
-        // 过滤被其他玩家围着的怪
-        const filtered = candidates.filter(c => {
-            for (const pp of players) {
-                if (pp.distanceTo(c.entity.position) <= COMPETE_RADIUS) return false;
+        const lookup = matchingStand && candidates.length ? holograms.getLookup() : null;
+        let nearbyPlayers;
+        let playerChecks = 0;
+        let best = null;
+        let bestHealth;
+        let bestDistance;
+        for (const entity of candidates) {
+            const distance = myPos.distanceTo(entity.position);
+            if (distance > maxDistance) continue;
+            const current = task.currentTarget && entity.id === task.currentTarget.id;
+            if (!current && best && !task.singleTargetFocus && !(distance < bestDistance)) continue;
+            if (!isInHuntArea(entity.position)) continue;
+            const damage = damageHistory.get(entity.id);
+            if (damage?.entity === entity && damage.hurtByPlayerAt && now - damage.hurtByPlayerAt < HURT_BY_PLAYER_TTL) continue;
+            if (!matchesTargetName(entity, terms, lookup)) continue;
+            if (players.length) {
+                if (players.length > PLAYER_INDEX_THRESHOLD && ++playerChecks === PLAYER_INDEX_THRESHOLD) {
+                    nearbyPlayers = indexPlayers(players);
+                }
+                if (isContested(entity.position, nearbyPlayers ? nearbyPlayers(entity.position) : players)) continue;
             }
-            return true;
-        });
-        const pool = filtered.length > 0 ? filtered : []; // 没"干净"的就不打，让位
-
-        if (pool.length === 0) return null;
-
-        // 保持当前目标
-        if (task.currentTarget) {
-            const cur = pool.find(c => c.entity.id === task.currentTarget.id);
-            if (cur) return cur.entity;
+            if (current) return entity;
+            if (best && task.singleTargetFocus) {
+                bestHealth ??= targetHealth(best);
+                const health = targetHealth(entity);
+                const order = health - bestHealth || distance - bestDistance;
+                if (!(order < 0)) continue;
+                bestHealth = health;
+            }
+            best = entity;
+            bestDistance = distance;
         }
-
-        const hp = e => {
-            const value = e.health ?? e.metadata?.[7] ?? e.metadata?.[6];
-            return Number.isFinite(value) && value > 0 ? value : Infinity;
-        };
-        pool.sort((a, b) => task.singleTargetFocus ? hp(a.entity)-hp(b.entity) || a.d-b.d : a.d-b.d);
-        if (task.singleTargetFocus) task.preferredTargetId = pool[0].entity.id;
-        return pool[0].entity;
+        if (!best) diagnoseNoTarget(entities);
+        else if (task.singleTargetFocus) task.preferredTargetId = best.id;
+        return best;
     };
 
     // ===== 攻击（拉扯环 + 反作弊） =====
@@ -422,7 +473,10 @@ module.exports = (botInstance) => {
         damageHistory.delete(id);
         if (!recent || !close) return; // 走失/卸载，不算
         const name = rec.name || 'unknown';
-        task.stats.kills[name] = (task.stats.kills[name] || 0) + 1;
+        const kills = task.stats.kills;
+        const key = name.length <= 120 && ensureMonitorKey(kills, name, initialKills) !== undefined
+            ? name : '其他（合并）';
+        kills[key] = (kills[key] || 0) + 1;
         task.stats.totalKills++;
         emitLog(`击杀 ${name} [总计: ${task.stats.totalKills}]`);
     };
@@ -445,7 +499,7 @@ module.exports = (botInstance) => {
         if (!live(run) || !entity?.position || bot.entities[entity.id] !== entity) return;
         if (entity.type === 'player') return;
         const nowHurt = Date.now();
-        if (nowHurt - playerCacheAt >= 150) {
+        if (nowHurt - playerCacheAt >= PLAYER_CACHE_TTL) {
             playerCacheAt = nowHurt;
             playerCache = Object.values(bot.entities).filter(
                 (e) => e.type === 'player' && e.username !== bot.username && e.position,
@@ -474,7 +528,11 @@ module.exports = (botInstance) => {
         if (!live(run)) return;
 
         // GC：清理过期 damageHistory
-        const cutoff = Date.now() - DAMAGE_HISTORY_TTL;
+        const now = Date.now();
+        const cutoff = now - DAMAGE_HISTORY_TTL;
+        if (now >= skipUntil) skippedTarget = null;
+        if (now - playerCacheAt >= PLAYER_CACHE_TTL) playerCache.length = 0;
+        if (!task.currentTarget) holograms.truncate(0);
         for (const [id, rec] of damageHistory) {
             const t = Math.max(rec.lastHitAt || 0, rec.hurtByPlayerAt || 0);
             if (t < cutoff) damageHistory.delete(id);
@@ -501,7 +559,7 @@ module.exports = (botInstance) => {
 
     // 「开了却不打」诊断：连续 10 秒找不到目标就把视野里实际看到的名字播报出来——
     // 用户照着日志就知道关键词该填什么、或目标是不是被黑名单/让位规则滤掉了，不用猜。
-    const diagnoseNoTarget = () => {
+    const diagnoseNoTarget = (entities) => {
         const now = Date.now();
         if (!noTargetSince) { noTargetSince = now; return; }
         if (now - noTargetSince < 10000 || now - lastDiagAt < 30000) return;
@@ -509,7 +567,7 @@ module.exports = (botInstance) => {
         const counts = new Map();
         const lookup = holograms.getLookup();
         let players = 0;
-        for (const e of Object.values(bot.entities)) {
+        for (const e of entities) {
             if (!e?.position || e === bot.entity) continue;
             let d;
             try { d = bot.entity.position.distanceTo(e.position); } catch (_err) { continue; }
@@ -566,10 +624,7 @@ module.exports = (botInstance) => {
                     targetAcquiredAt = Date.now();
                     noTargetSince = 0;
                     emitLog(`锁定目标: ${getEntityDisplayName(target)}`);
-                } else {
-                    diagnoseNoTarget();
-                    idleScan();
-                }
+                } else idleScan();
             }
 
             if (target) await attackTarget(owner, target);
@@ -620,11 +675,11 @@ module.exports = (botInstance) => {
         }
         forgetTarget();
         damageHistory.clear();
+        metadataNames = new WeakMap();
         invalidateMovements();
         skippedTarget = null;
         playerCacheAt = 0;
         playerCache = [];
-        holograms.truncate(0);
         task.pausedByPlayer = false;
         resumeAfter = 0;
         lastAttackAt = 0;
@@ -697,7 +752,7 @@ module.exports = (botInstance) => {
             playersDetected: stats.playersDetected,
             runTime: Math.floor(runTime),
             killRate: (stats.totalKills / Math.max(runTime, 1)).toFixed(2),
-            currentTarget: botInstance.mobHunterTask.currentTarget ? getEntityDisplayName(botInstance.mobHunterTask.currentTarget) : '无',
+            currentTarget: curTarget ?? '无',
             currentTargetEntityId: botInstance.mobHunterTask.currentTarget?.id ?? null,
             singleTargetFocus: botInstance.mobHunterTask.singleTargetFocus,
             isPaused: botInstance.mobHunterTask.pausedByPlayer,

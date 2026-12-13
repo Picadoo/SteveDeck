@@ -7,11 +7,37 @@
 // 规则持久化在 settings.monitorRules（跨重启）；统计为本次引擎会话累计，跨「重连」保留、引擎重启或手动重置才清。
 
 const { validatePattern } = require("../utils/safePattern");
-const { parseNum, stripColor, ensureMonitorKey } = require("../utils/monitorParse");
+const { parseNum, stripColor, monitorText, ensureMonitorKey } = require("../utils/monitorParse");
 const { ServerEvents } = require("@mcbot/protocol"); // 事件名统一走协议常量，杜绝两端字符串漂移
 const { createRulePackRuntime } = require("../rulePacks/runtime");
 
 const createKeyStats = () => ({ count: 0, total: 0, last: null, max: null });
+const TOP_KEYS = 30;
+
+function topMonitorKeys(byKey) {
+  const keys = Object.keys(byKey);
+  const compare = (left, right) =>
+    byKey[right].total - byKey[left].total || byKey[right].count - byKey[left].count;
+  if (keys.length <= TOP_KEYS) return keys.sort(compare);
+  const top = [];
+  for (const key of keys) {
+    const stats = byKey[key];
+    if (!Number.isFinite(stats.total) || !Number.isFinite(stats.count)) {
+      return keys.sort(compare).slice(0, TOP_KEYS);
+    }
+    if (top.length === TOP_KEYS && compare(key, top[TOP_KEYS - 1]) >= 0) continue;
+    let low = 0;
+    let high = top.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (compare(key, top[middle]) < 0) high = middle;
+      else low = middle + 1;
+    }
+    top.splice(low, 0, key);
+    if (top.length > TOP_KEYS) top.pop();
+  }
+  return top;
+}
 
 module.exports = (botInstance) => {
   const bot = botInstance.bot;
@@ -48,17 +74,22 @@ module.exports = (botInstance) => {
     const manualIds = new Set(manual.map((r) => r.id));
     const fromPacks = (packRuntime.getPackRules?.() || []).filter((r) => r && !manualIds.has(r.id));
     rules = [...manual, ...fromPacks];
-    compiled = rules.map((rule) => {
+    compiled = rules.map((rule, index) => {
+      const pattern = rule.pattern;
+      const previous = compiled[index];
+      if (previous && previous.pattern === pattern && !previous.re?.lastIndex) {
+        return { rule, pattern, re: previous.re };
+      }
       let re = null;
       // ReDoS 防护(API-3)：不安全/无效正则一律不编译，该规则静默跳过（编辑器侧会提示）
-      if (validatePattern(rule.pattern).ok) {
+      if (validatePattern(pattern).ok) {
         try {
-          re = new RegExp(rule.pattern, "g"); // 全局：一条消息里多个匹配(爆多种材料)都能逐个抓
+          re = new RegExp(pattern, "g"); // 全局：一条消息里多个匹配(爆多种材料)都能逐个抓
         } catch (_e) {
           re = null;
         }
       }
-      return { rule, re };
+      return { rule, pattern, re };
     });
     hasEnabledRules = compiled.some(({ rule, re }) => !!(rule.enabled && re));
   };
@@ -90,14 +121,14 @@ module.exports = (botInstance) => {
     if (!hasEnabledRules && !extension?.onMessage && !packRuntime.hasMessageWork?.()) return;
     let text;
     try {
-      text = stripColor(jsonMsg.toString());
+      text = monitorText(jsonMsg.toString());
     } catch (_e) {
       return;
     }
     if (!text) return;
-    if (text.length > 1000) text = text.slice(0, 1000); // 限输入长度，缩小回溯最坏开销(API-3 纵深)
     const now = Date.now();
     let changed = false;
+    let messageToken;
     if (extension?.onMessage?.(jsonMsg, text, now)) changed = true;
     if (packRuntime.onMessage?.(jsonMsg, text, now)) changed = true;
     for (const { rule, re } of compiled) {
@@ -131,7 +162,9 @@ module.exports = (botInstance) => {
               if (stats) applyVal(stats, rule, rawVal, val);
             }
           }
-          packRuntime.onRuleMatch?.(rule, { ruleId: rule.id, key: matchKey, rawVal, val, text }, now);
+          packRuntime.onRuleMatch?.(rule, {
+            ruleId: rule.id, key: matchKey, rawVal, val, text, messageToken: messageToken ??= {},
+          }, now);
           if (!re.global) break; // 非全局只处理一次
           if (m.index === re.lastIndex) re.lastIndex++; // 防零宽匹配死循环
           if (++guard > 500) break; // 安全上限
@@ -167,12 +200,9 @@ module.exports = (botInstance) => {
       };
       if (st.byKey) {
         // 按 total(数字模式)/count 降序，取前 30 键，控制推送体积
-        const entries = Object.entries(st.byKey).sort(
-          (a, b) => b[1].total - a[1].total || b[1].count - a[1].count,
-        );
         const byKeyOut = {};
-        for (const [k, v] of entries.slice(0, 30)) {
-          Object.defineProperty(byKeyOut, k, { value: v, enumerable: true, writable: true, configurable: true });
+        for (const key of topMonitorKeys(st.byKey)) {
+          Object.defineProperty(byKeyOut, key, { value: st.byKey[key], enumerable: true, writable: true, configurable: true });
         }
         payload.byKey = byKeyOut;
       }

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   User,
   Users,
@@ -42,6 +42,7 @@ import { useConfirmClick } from "@/lib/useConfirmClick";
 import { healthPct } from "@/lib/format";
 import { MODULES } from "./moduleDefs";
 import ChatOverlay from "./ChatOverlay";
+import { createViewerControls, type SendMovement, type ViewerControl } from "./viewerControls";
 import {
   detectViewerOverlayPreset,
   loadViewerOverlayConfig,
@@ -419,6 +420,7 @@ export default function Viewer({
   paused = false,
   frameClass = "h-[clamp(260px,46vh,560px)]",
   onPopout,
+  onMovement,
   onOpenNearby,
   onWalkChange,
 }: {
@@ -428,11 +430,13 @@ export default function Viewer({
   paused?: boolean;
   frameClass?: string;
   onPopout?: () => void;
+  onMovement?: SendMovement;
   onOpenNearby?: (tab: NearbyTab) => void;
   onWalkChange?: (walking: boolean) => void;
 }) {
   const connUrl = useStore((s) => s.conn.url);
   const connToken = useStore((s) => s.conn.token);
+  const connected = useStore((state) => state.conn.status === "online");
   const pushToast = useStore((s) => s.pushToast);
   const pushCmd = useStore((s) => s.pushCmd);
 
@@ -500,8 +504,9 @@ export default function Viewer({
     };
   }, [showScripts, bot.id, bot.host, liveScript]);
 
-  const lastStates = useRef("");
-  const manualHeldRef = useRef(false);
+  const controls = useMemo(() => createViewerControls(onMovement ?? (states => void cmd.control.set(bot.id, states))), [bot.id, onMovement]);
+  const [controlReset, setControlReset] = useState(0);
+  const controlling = started && walk && !paused && bot.online && connected;
   const activeDragPointersRef = useRef<Set<number>>(new Set());
   const dragRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const dragTapRef = useRef<{ pointerId: number; x: number; y: number; at: number; moved: boolean } | null>(null);
@@ -535,11 +540,7 @@ export default function Viewer({
     turnAcc.current = { dx: 0, dy: 0, raf: 0 };
   }, [bot.id]);
   const closeViewer = useCallback(() => {
-    if (manualHeldRef.current) {
-      manualHeldRef.current = false;
-      lastStates.current = "";
-      cmd.control.set(bot.id, { forward: false, back: false, left: false, right: false, jump: false, sprint: false });
-    }
+    controls.release();
     activeDragPointersRef.current.clear();
     stopDrag(false);
     setWalk(false);
@@ -547,7 +548,7 @@ export default function Viewer({
     setTrafficKb(0);
     setShowOverlayCfg(false);
     setStarted(false);
-  }, [bot.id, stopDrag]);
+  }, [controls, stopDrag]);
   useEffect(() => {
     if (lockCamera) {
       activeDragPointersRef.current.clear();
@@ -569,20 +570,10 @@ export default function Viewer({
     };
   }, [walk, onWalkChange]);
 
-  // 仅当本 Viewer 确实发送过手动按键时，在卸载时释放手动移动键（绝不无条件 stop 打断自动寻路/脚本）
-  useEffect(() => {
-    return () => {
-      if (manualHeldRef.current) {
-        manualHeldRef.current = false;
-        cmd.control.set(bot.id, { forward: false, back: false, left: false, right: false, jump: false, sprint: false });
-      }
-    };
-  }, [bot.id]);
-
   // 桌面键盘操控：操控模式下 WASD=移动 / 空格=跳 / Shift=疾跑
   useEffect(() => {
-    if (!started || !walk || paused) return;
-    const MAP: Record<string, string> = {
+    if (!controlling) return;
+    const MAP: Record<string, ViewerControl> = {
       w: "forward",
       s: "back",
       a: "left",
@@ -590,53 +581,52 @@ export default function Viewer({
       " ": "jump",
       shift: "sprint",
     };
-    const held = new Set<string>();
     const maxAllowedModals = popout ? 1 : 0;
     const typing = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable);
     };
-    const releaseAll = () => {
-      if (!held.size) return;
-      held.clear();
-      manualHeldRef.current = false;
-      cmd.control.set(bot.id, { forward: false, back: false, left: false, right: false, jump: false, sprint: false });
+    const resetInput = () => {
+      controls.release();
+      activeDragPointersRef.current.clear();
+      stopDrag(false);
+      setControlReset(value => value + 1);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) resetInput();
     };
     const down = (e: KeyboardEvent) => {
       if (getOpenModalCount() > maxAllowedModals || typing(e)) return;
       const st = MAP[e.key.toLowerCase()];
-      if (!st || held.has(st)) return;
-      held.add(st);
-      manualHeldRef.current = true;
+      if (!st) return;
       e.preventDefault();
-      cmd.control.set(bot.id, { [st]: true });
+      if (!e.repeat) controls.keyboard(st, true);
     };
     const up = (e: KeyboardEvent) => {
       const st = MAP[e.key.toLowerCase()];
-      if (!st || !held.has(st)) return;
-      held.delete(st);
-      if (held.size === 0) manualHeldRef.current = false;
-      cmd.control.set(bot.id, { [st]: false });
+      if (st) controls.keyboard(st, false);
     };
     const onModalOpen = () => {
-      if (getOpenModalCount() > maxAllowedModals) releaseAll();
+      if (getOpenModalCount() > maxAllowedModals) resetInput();
     };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
-    window.addEventListener("blur", releaseAll);
+    window.addEventListener("blur", resetInput);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("stevedeck:modal-open", onModalOpen);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
-      window.removeEventListener("blur", releaseAll);
+      window.removeEventListener("blur", resetInput);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("stevedeck:modal-open", onModalOpen);
-      releaseAll();
+      controls.release();
     };
-  }, [started, walk, paused, popout, bot.id]);
+  }, [controlling, controls, popout, liveConnEpoch, stopDrag]);
 
   // camera-relative 操控：第三人称相机水平朝向 → 操控模式下让机器人面朝相机方向
-  const walkRef = useRef(walk);
-  walkRef.current = walk;
+  const walkRef = useRef(controlling);
+  walkRef.current = controlling;
   const lastCamRef = useRef({ yaw: Number.NaN, at: 0 });
   const handleCamYaw = useCallback(
     (yaw: number) => {
@@ -652,24 +642,6 @@ export default function Viewer({
     [bot.id],
   );
 
-  function onVector(v: { x: number; y: number }) {
-    const dead = 0.28;
-    const mag = Math.hypot(v.x, v.y);
-    const states = {
-      forward: v.y < -dead,
-      back: v.y > dead,
-      left: v.x < -dead,
-      right: v.x > dead,
-      sprint: mag > 0.85,
-    };
-    const key = JSON.stringify(states);
-    if (key !== lastStates.current) {
-      lastStates.current = key;
-      manualHeldRef.current = states.forward || states.back || states.left || states.right;
-      cmd.control.set(bot.id, states);
-    }
-  }
-
   async function send() {
     const m = cmdText.trim();
     if (!m) return;
@@ -682,11 +654,7 @@ export default function Viewer({
   function toggleWalk() {
     const next = !walk;
     setWalk(next);
-    if (!next && manualHeldRef.current) {
-      manualHeldRef.current = false;
-      lastStates.current = "";
-      cmd.control.set(bot.id, { forward: false, back: false, left: false, right: false, jump: false, sprint: false });
-    }
+    if (!next) controls.release();
   }
 
   function toggleFlatColor() {
@@ -1219,23 +1187,17 @@ export default function Viewer({
           )}
 
           {/* 走动摇杆 */}
-          {walk && (
-            <div className="pointer-events-none absolute inset-0 z-10">
+          {controlling && (
+            <div key={`${bot.id}:${liveConnEpoch}:${controlReset}`} className="pointer-events-none absolute inset-0 z-10">
               <div className="absolute bottom-3 left-3">
-                <Joystick onVector={onVector} />
+                <Joystick onVector={controls.vector} />
               </div>
               <div className="absolute bottom-3 right-3 flex flex-col items-center gap-2">
                 <HoldButton
                   title="跳"
                   className="h-12 w-12 rounded-full border border-white/20 bg-black/35 text-white backdrop-blur-sm active:bg-white/30"
-                  onPress={() => {
-                    manualHeldRef.current = true;
-                    cmd.control.set(bot.id, { jump: true });
-                  }}
-                  onRelease={() => {
-                    manualHeldRef.current = false;
-                    cmd.control.set(bot.id, { jump: false });
-                  }}
+                  onPress={() => controls.jump(true)}
+                  onRelease={() => controls.jump(false)}
                 >
                   <ChevronUp className="h-6 w-6" />
                 </HoldButton>

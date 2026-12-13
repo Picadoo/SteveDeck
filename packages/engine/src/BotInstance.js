@@ -6,7 +6,9 @@ const {
     resolveViewDistance,
     effectiveChunkRadius,
     disabledMineflayerPlugins,
+    attachServerViewDistance,
     pruneDistantChunks,
+    isChunkRetentionBusy,
     computeChunkPruneLimit,
     unloadAllChunks,
 } = require('./utils/perfPolicy');
@@ -317,6 +319,7 @@ class BotInstance {
                 this.bot._client.on('packet', () => {
                     this._lastServerPacketAt = Date.now();
                 });
+                attachServerViewDistance(this);
             }
 
             // 底层封包降噪：阻断未加载区块的孤立 update_light 幽灵块；lite 假人过滤主城高频他者实体包
@@ -473,23 +476,7 @@ class BotInstance {
                     if (!pos || this._epoch !== epoch) return;
                     const now = Date.now();
                     const key = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
-                    const busy = Boolean(
-                        this._viewerActive ||
-                        this._viewerPort ||
-                        this.autoMineTask?.active ||
-                        this.farmTask?.active ||
-                        this.mobHunterTask?.active ||
-                        this.followTask?.active ||
-                        this._runningScript ||
-                        this._customJs ||
-                        this._rawTimer ||
-                        this._lightWalkActive ||
-                        (this._pathfinderLoaded && this.bot?.pathfinder?.goal),
-                    );
-                    if (busy || key !== this._chunkLastBlockKey) {
-                        this._chunkIdleSince = now;
-                        this._chunkLastBlockKey = key;
-                    } else if (!this._chunkIdleSince) {
+                    if (isChunkRetentionBusy(this) || key !== this._chunkLastBlockKey || !this._chunkIdleSince) {
                         this._chunkIdleSince = now;
                         this._chunkLastBlockKey = key;
                     }
@@ -834,22 +821,9 @@ class BotInstance {
     /** 移动或开启 3D 视角时重置静止计时并在曾收缩过时立即恢复正常区块接收视距。 */
     restoreChunkRetention(requestedRadius) {
         this._chunkIdleSince = 0;
-        const baseRadius = this._viewDistanceRadius || 4;
-        const reqVal = Number.isFinite(requestedRadius) && requestedRadius > 0
-            ? Math.min(7, Math.floor(requestedRadius))
-            : 0;
-        if (this._chunkRetentionShrunk) {
-            this._chunkRetentionShrunk = false;
-            const target = Math.max(
-                baseRadius,
-                reqVal,
-                Number.isFinite(this._viewerDistance) ? Math.min(7, Math.floor(this._viewerDistance)) : 0,
-            );
-            this.applyClientViewDistance(target > baseRadius ? target : (this._configuredViewDistance ?? baseRadius));
-            return;
-        }
-        if (reqVal > 0 && reqVal !== this._viewerDistance && this._viewerActive) {
-            this._viewerDistance = reqVal;
+        this._chunkRetentionShrunk = false;
+        if (this._viewerActive && Number.isFinite(requestedRadius) && requestedRadius > 0) {
+            this._viewerDistance = Math.min(7, Math.floor(requestedRadius));
         }
         this.syncClientViewDistance();
     }
@@ -857,7 +831,7 @@ class BotInstance {
     // 仅在 pathfinder 已加载时清除目标，避免「停止/手动按键」无故唤醒懒加载的寻路插件。
     clearPathfinderGoal() {
         this.stopLightWalk();
-        if (this._pathfinderLoaded && this.bot?.pathfinder) {
+        if (this._pathfinderLoaded && this.bot?.pathfinder?.goal) {
             this.bot.pathfinder.setGoal(null);
         }
     }

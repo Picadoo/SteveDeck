@@ -20,7 +20,7 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 data class AndroidEngineConfig(
-    val port: Int = 8723,
+    val port: Int = BuildConfig.DEFAULT_ENGINE_PORT,
     val token: String,
     val lanEnabled: Boolean = false,
     val maxHeapMb: Int = 512,
@@ -153,7 +153,7 @@ object AppConfig {
         if (file.exists()) {
             try {
                 val j = JSONObject(file.readText(Charsets.UTF_8))
-                val port = j.optInt("port", 8723).coerceIn(1024, 65535)
+                val port = j.optInt("port", BuildConfig.DEFAULT_ENGINE_PORT).coerceIn(1024, 65535)
                 val token = j.optString("token", "").trim().ifEmpty { randomHexToken() }
                 val lan = j.optBoolean("lanEnabled", false)
                 val heap = j.optInt("maxHeapMb", 512).coerceIn(192, 2048)

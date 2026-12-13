@@ -234,6 +234,7 @@ if (variant === "slim") {
 for (const p of [
   path.join(staging, "src"),
   path.join(staging, "test"),
+  path.join(staging, "native"),
   path.join(staging, "tsconfig.json"),
   path.join(staging, "node_modules", "@types"),
   path.join(staging, "node_modules", "@mcbot", "protocol", "src"),

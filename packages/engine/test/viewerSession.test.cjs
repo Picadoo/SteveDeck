@@ -70,6 +70,41 @@ function block(bot, x, y, z, name = "stone") {
   bot.emit("blockUpdate", null, { name, position: { x, y, z } });
 }
 
+test("固定皮肤地址只解析一次，地址变更重新校验，异常玩家数据不阻塞下一帧", context => {
+  const { advance, bot, connect } = setup(context);
+  const { join, packets } = connect();
+  const original = globalThis.URL;
+  const url = "https://textures.minecraft.net/texture/first";
+  const parsed = [];
+  globalThis.URL = class extends original {
+    constructor(input, ...args) {
+      super(input, ...args);
+      if (String(input).includes("/texture/")) parsed.push(input);
+    }
+  };
+  context.after(() => { globalThis.URL = original; });
+  bot.players.Owner = { skinData: { url } };
+  bot.entities[2] = { id: 2, type: "player", username: "Owner", position: { x: 2, y: 64, z: 1 } };
+  join();
+  advance(1000);
+  assert.deepEqual(parsed, [url]);
+  assert.equal(packets("frame")[0].a[0][9], 1);
+  const changed = "https://textures.minecraft.net/texture/second";
+  bot.players.Owner.skinData.url = changed;
+  advance(500);
+  assert.deepEqual(parsed, [url, changed]);
+  bot.players.Owner = { get skinData() { throw Error("unavailable"); } };
+  bot.players.Other = { skinData: { url: "https://invalid.example/texture/other" } };
+  bot.entities[3] = { ...bot.entities[2], id: 3, username: "Other" };
+  advance(100);
+  assert.equal(packets("frame").at(-1).a[0][9], 0);
+  assert.equal(parsed.at(-1), bot.players.Other.skinData.url);
+  bot.players.Other.skinData.url = changed;
+  advance(100);
+  assert.equal(packets("frame").at(-1).a[0][9], 1);
+  assert.equal(parsed.at(-1), changed);
+});
+
 test("同一连接换世界重新发既有 init，取消旧批次和增量，清除实体、UUID 和皮肤记忆", (context) => {
   const { advance, bot, column, connect } = setup(context);
   const { join, events, packets, chunks } = connect();
@@ -253,6 +288,261 @@ test("每次发送实体帧都会短暂占用传输层，区块仍能在两帧�
     advance(100);
   }
   assert.equal(chunks().length, 25);
+});
+
+test("跨区后脚下列延迟出现且没有加载通知，站着不动也能补齐，已发列不重传", context => {
+  const { advance, bot, column, connect } = setup(context);
+  const { join, chunks, events, packets } = connect();
+  let available = false;
+  let reads = 0;
+  bot.world.getColumn = (cx, cz) => {
+    if (cx !== -3 || cz !== 2) return column;
+    reads++;
+    return available ? column : null;
+  };
+  join();
+  advance(300);
+  events.length = 0;
+  bot.entity.position = { x: -32.1, y: 65, z: 33 };
+  advance(300);
+  assert.ok(!chunks().some(([cx, cz]) => cx === -3 && cz === 2));
+  available = true;
+  advance(1000);
+  assert.deepEqual(chunks().filter(([cx, cz]) => cx === -3 && cz === 2), [[-3, 2, 0]]);
+  assert.equal(new Set(chunks().map(String)).size, chunks().length);
+  const hits = reads;
+  advance(3000);
+  assert.equal(reads, hits);
+  assert.equal(packets("init").length, 0);
+});
+
+test("初次打包失败不清空上一份地图，脚下的晚到列优先于外围积压", context => {
+  const { advance, bot, column, connect } = setup(context);
+  const { join, socket, chunks, events, packets } = connect();
+  delete socket.conn.writeBuffer;
+  let loaded = false;
+  bot.world.getColumn = (cx, cz) => cx === 0 && cz === 0 && !loaded ? undefined : column;
+  join(7);
+  advance(95);
+  assert.equal(chunks().length, 1);
+  events.length = 0;
+  loaded = true;
+  bot.emit("chunkColumnLoad", { x: 0, z: 0 });
+  advance(100);
+  assert.deepEqual(chunks()[0], [0, 0, 0]);
+  events.length = 0;
+  bot.world.getColumn = (cx, cz) => cx === 0 && cz === 0 ? { ...column, minY: 90000 } : column;
+  bot.emit("chunkColumnLoad", { x: 0, z: 0 });
+  advance(110);
+  assert.deepEqual(packets("unload"), []);
+  bot.world.getColumn = () => column;
+  advance(550);
+  assert.ok(chunks().some(([cx, cz]) => cx === 0 && cz === 0));
+});
+
+test("限速时缺列不消耗发送名额，离开范围或暂停后停止补查", context => {
+  const { advance, bot, column, connect } = setup(context);
+  const { socket, join, chunks } = connect();
+  delete socket.conn.writeBuffer;
+  let missingReads = 0;
+  bot.world.getColumn = (cx, cz) => {
+    if (Math.abs(cx) > 1 || Math.abs(cz) > 1) return column;
+    missingReads++;
+    return null;
+  };
+  join();
+  advance(1900);
+  assert.equal(chunks().length, 16);
+  assert.ok(missingReads > 9 && missingReads < 50);
+  socket.emit("viewer:pause");
+  const pausedReads = missingReads;
+  advance(2000);
+  assert.equal(missingReads, pausedReads);
+  socket.emit("viewer:resume");
+  advance(200);
+  assert.ok(missingReads > pausedReads);
+  bot.entity.position.x = -161;
+  advance(200);
+  const previousReads = missingReads;
+  advance(4000);
+  assert.equal(missingReads, previousReads);
+  assert.equal(chunks().length, 16 + 25);
+});
+
+test("区块写入也占用传输层，恢复时先切换到最新位置，再继续同一批地图", context => {
+  const { advance, bot, connect } = setup(context);
+  const { socket, join, chunks } = connect();
+  const transport = socket.conn.transport = Object.assign(new EventEmitter(), socket.conn.transport);
+  socket.on("viewer:chunk", () => {
+    transport.writable = false;
+    setTimeout(() => {
+      transport.writable = true;
+      transport.emit("ready");
+    }, 70);
+  });
+  join();
+  advance(30);
+  bot.entity.position.x = 320;
+  advance(55);
+  assert.deepEqual(chunks(), [[0, 0, 0], [20, 0, 0]]);
+  advance(2500);
+  assert.equal(chunks().length, 26);
+  assert.equal(new Set(chunks().map(String)).size, 26);
+  assert.equal(transport.listenerCount("ready"), 0);
+});
+
+test("区块和位置帧各占用 135ms 时，排队的地图与移动中的坐标都持续更新", context => {
+  const { advance, bot, connect } = setup(context);
+  const { socket, join, chunks, packets } = connect();
+  const transport = socket.conn.transport = Object.assign(new EventEmitter(), socket.conn.transport);
+  const occupy = () => {
+    assert.equal(transport.writable, true);
+    transport.writable = false;
+    setTimeout(() => {
+      transport.writable = true;
+      transport.emit("ready");
+    }, 135);
+  };
+  socket.on("viewer:chunk", occupy);
+  socket.on("viewer:frame", occupy);
+  join(7);
+  for (let tick = 0; tick < 30; tick++) {
+    bot.entity.position.x += 0.4;
+    advance(100);
+    assert.ok(transport.listenerCount("ready") <= 1);
+  }
+  const positions = packets("frame").map(packet => packet.s[0]);
+  assert.ok(positions.at(-1) >= 10, `最后位置 ${positions.at(-1)}，实际位置 12`);
+  assert.ok(chunks().length >= 8, `仅发出 ${chunks().length} 列`);
+  assert.equal(new Set(chunks().map(String)).size, chunks().length);
+  socket.emit("viewer:leave");
+  assert.equal(transport.listenerCount("ready"), 0);
+});
+
+test("忙时缩短视距，连接恢复后不再发送旧范围里的脏列", context => {
+  const { advance, bot, connect } = setup(context);
+  const { socket, join, chunks, packets, events } = connect();
+  const transport = socket.conn.transport = Object.assign(new EventEmitter(), socket.conn.transport);
+  join(7);
+  advance(1500);
+  events.length = 0;
+  transport.writable = false;
+  bot.emit("chunkColumnLoad", { x: 112, z: 0 });
+  socket.emit("viewer:setDist", { viewDistance: 2 });
+  transport.writable = true;
+  transport.emit("ready");
+  advance(50);
+  assert.deepEqual(chunks(), []);
+  assert.ok(packets("unload").flat().some(([cx, cz]) => cx === 7 && cz === 0));
+});
+
+test("持续方块更新与跑图共享慢连接，地形、增量和坐标都能推进", context => {
+  const { advance, bot, connect } = setup(context);
+  const { socket, join, chunks, packets } = connect();
+  const transport = socket.conn.transport = Object.assign(new EventEmitter(), socket.conn.transport);
+  const occupy = () => {
+    assert.equal(transport.writable, true);
+    transport.writable = false;
+    setTimeout(() => {
+      transport.writable = true;
+      transport.emit("ready");
+    }, 135);
+  };
+  for (const name of ["viewer:chunk", "viewer:frame", "viewer:blocks"]) socket.on(name, occupy);
+  join(7);
+  for (let tick = 0; tick < 40; tick++) {
+    bot.entity.position.x += 0.3;
+    block(bot, 1, 64, 0, tick % 2 ? "stone" : "dirt");
+    advance(100);
+  }
+  assert.ok(packets("frame").at(-1).s[0] >= 10, `坐标停在 ${packets("frame").at(-1).s[0]}`);
+  assert.ok(chunks().length >= 4, `仅发出 ${chunks().length} 列`);
+  assert.ok(packets("blocks").length >= 4, `仅发出 ${packets("blocks").length} 批增量`);
+});
+
+test("加入时阻塞，在下一次定时帧之前的可写窗口初始化，切世界和退出取消旧等待", context => {
+  const { advance, bot, connect } = setup(context);
+  const { socket, join, packets } = connect();
+  const transport = socket.conn.transport = Object.assign(new EventEmitter(), socket.conn.transport);
+  transport.writable = false;
+  join();
+  advance(230);
+  assert.equal(packets("init").length, 0);
+  transport.writable = true;
+  transport.emit("ready");
+  advance(15);
+  assert.equal(packets("init").length, 1);
+  transport.writable = false;
+  advance(100);
+  bot.emit("respawn");
+  assert.equal(transport.listenerCount("ready"), 0);
+  advance(100);
+  socket.emit("disconnect");
+  assert.equal(transport.listenerCount("ready"), 0);
+});
+
+test("移动帧长期占用传输层时，在 ready 窗口补发区块，暂停、离开时释放监听", context => {
+  const { advance, bot, connect } = setup(context);
+  const { socket, join, chunks } = connect();
+  const transport = socket.conn.transport = Object.assign(new EventEmitter(), socket.conn.transport);
+  socket.on("viewer:frame", () => {
+    transport.writable = false;
+    setTimeout(() => {
+      transport.writable = true;
+      transport.emit("ready");
+    }, 95);
+  });
+  join();
+  for (let frame = 0; frame < 8; frame++) {
+    bot.entity.position.x++;
+    advance(100);
+    assert.ok(transport.listenerCount("ready") <= 1);
+  }
+  assert.equal(chunks().length, 25);
+  bot.entity.position.x = 1600;
+  advance(110);
+  socket.emit("viewer:pause");
+  assert.equal(transport.listenerCount("ready"), 0);
+  advance(150);
+  assert.equal(chunks().length, 25);
+  socket.emit("viewer:resume");
+  advance(200);
+  assert.deepEqual(chunks()[25], [100, 0, 0]);
+  socket.emit("viewer:leave");
+  assert.equal(transport.listenerCount("ready"), 0);
+});
+
+test("整列发完后连续移动也能推送方块变化，暂停时清理待发送监听", context => {
+  const { advance, bot, connect } = setup(context);
+  const { socket, join, chunks, packets } = connect();
+  const transport = socket.conn.transport = Object.assign(new EventEmitter(), socket.conn.transport);
+  join();
+  advance(300);
+  assert.equal(chunks().length, 25);
+  socket.on("viewer:frame", () => {
+    transport.writable = false;
+    setTimeout(() => {
+      transport.writable = true;
+      transport.emit("ready");
+    }, 95);
+  });
+  bot.entity.position.x++;
+  advance(100);
+  block(bot, 1, 64, 0);
+  for (let frame = 0; frame < 4; frame++) {
+    bot.entity.position.x++;
+    advance(100);
+  }
+  assert.equal(packets("blocks").length, 1);
+  block(bot, 2, 64, 0);
+  advance(55);
+  socket.emit("viewer:pause");
+  assert.equal(transport.listenerCount("ready"), 0);
+  advance(100);
+  assert.equal(packets("blocks").length, 1);
+  socket.emit("viewer:resume");
+  advance(200);
+  assert.deepEqual(chunks().slice(25), [[0, 0, 0]]);
 });
 
 test("共享批次按会话轮转，缺列和异常也计入上限，单列超时立即让出", (context) => {

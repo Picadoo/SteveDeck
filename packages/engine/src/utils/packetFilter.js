@@ -41,6 +41,7 @@ const LITE_OTHER_ENTITY_DROP = new Set([
 function shouldDropClientPacket(inst, event, packet) {
     if (typeof event !== 'string') return false;
     const isLite = !!inst?.config?.settings?.lite;
+    if (event !== 'update_light' && (!isLite || event === 'packet' || event === 'raw' || event.startsWith('raw.'))) return false;
     const viewerOpen = !!(inst?._viewerActive || inst?._viewerPort);
 
     if (event === 'update_light') {
@@ -82,11 +83,11 @@ function attachPacketFilter(inst) {
 
     const origEmit = client.emit;
     client._stevedeckPacketFiltered = true;
-    client.emit = function filteredEmit(event, ...args) {
-        if (shouldDropClientPacket(inst, event, args[0])) {
+    client.emit = function filteredEmit(...args) {
+        if (shouldDropClientPacket(inst, args[0], args[1])) {
             return false;
         }
-        return origEmit.call(this, event, ...args);
+        return origEmit.apply(this, args);
     };
 
     const detach = () => {

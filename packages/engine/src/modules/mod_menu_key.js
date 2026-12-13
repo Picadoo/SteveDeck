@@ -1,6 +1,6 @@
 // 按本地 DragonCore 2.4.71 / VexView 2.6 客户端的按键上报格式发送 G / T。
 // 仅触发服务端原有绑定，窗口继续由 window_gui 接收，不执行服务端下发的脚本。
-const { gzipSync, gunzipSync } = require('zlib');
+const { gzipSync } = require('zlib');
 const { randomUUID } = require('crypto');
 const { getDragonCore } = require('./dragoncore/runtime');
 const { getProfile, keyName } = require('./dragoncore/profiles');
@@ -83,7 +83,7 @@ async function pressMenuKey(inst, provider = 'vexview', key = 'G', selection = n
         const invalidate = p => {
             if (p?.channel !== 'VexView' || !sessions.has(bot) || !core.active()) return;
             try {
-                const packet = JSON.parse(gunzipSync(p.data, { maxOutputLength: 262144 }).toString('utf8'));
+                const packet = core.decodeVexPacket(p);
                 if (packet.packet_type === 'gui' || packet.packet_type === 'close') clearSession();
             } catch (_) { /* 未识别数据不执行 */ }
         };
@@ -176,7 +176,7 @@ async function pressMenuKey(inst, provider = 'vexview', key = 'G', selection = n
         }
         if (p.channel === 'VexView') {
             try {
-                const data = JSON.parse(gunzipSync(p.data, { maxOutputLength: 262144 }).toString('utf8'));
+                const data = core.decodeVexPacket(p);
                 if (data.packet_type === 'gui') {
                     const part = String(data.packet_data || '');
                     menu = null;

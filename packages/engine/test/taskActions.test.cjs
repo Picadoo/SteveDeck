@@ -95,6 +95,35 @@ test('同一连接的六个模块共用一次 spawn 订阅，回调异常和旧�
     assert.equal(updates.at(-1), 6);
 });
 
+test('战斗选怪在密集、空场、等距和边界距离下与稳定全排序一致', async context => {
+    const { inst, bot, advance, target } = setup(context);
+    mountCombat(inst);
+    for (let id = 3; id <= 400; id++) {
+        bot.entities[id] = {
+            ...target, id, name: id % 7 === 0 ? 'armor_stand' : 'zombie',
+            position: new Vec3(id % 9 - 4, 64 + id % 3, id % 5 - 2),
+            type: id % 4 === 0 ? 'player' : 'mob', health: id % 11 === 0 ? 0 : 20,
+        };
+    }
+    for (const limit of [1, 2, 5, 10, 12, 0]) {
+        inst.combatConfig = { ...inst.combatConfig, enabled: true, maxTargets: limit, range: 4 };
+        const distance = entity => bot.entity.position.distanceTo(entity.position);
+        const expected = Object.values(bot.entities)
+            .filter(entity => entity.name !== 'armor_stand' && entity.type === 'mob' && entity.health > 0 && distance(entity) <= 4)
+            .sort((left, right) => distance(left) - distance(right)).slice(0, limit);
+        bot.attack.mock.resetCalls();
+        await advance(400);
+        assert.deepEqual(bot.attack.mock.calls.map(call => call.arguments[0].id), expected.map(entity => entity.id));
+    }
+    inst.combatConfig.maxTargets = 2;
+    bot.entities = { 2: { ...target, position: new Vec3(4, 64, 0) } };
+    await advance(400);
+    assert.equal(bot.attack.mock.callCount(), 1);
+    bot.entities = {};
+    await advance(400);
+    assert.equal(bot.attack.mock.callCount(), 1);
+});
+
 test('战斗重开不等旧转向，旧 finally 不解锁新攻击，首登保留操作', async context => {
     const { inst, bot, advance } = setup(context);
     mountCombat(inst);

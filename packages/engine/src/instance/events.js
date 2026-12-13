@@ -4,7 +4,7 @@ const logger = require('../utils/logger');
 const { isFatalKick, isForgeRequiredKick, isMaintenanceKick, isVersionMismatchKick, extractText } = require('../utils/reconnectPolicy');
 const { fml } = require('./forge');
 const { isChatBlocked } = require('../utils/chatSafety');
-const { extractChatSegments } = require('../utils/chatSegments');
+const { interactiveSegments } = require('../utils/chatSegments');
 
 module.exports.mixin = {
     setupEvents() {
@@ -42,9 +42,9 @@ module.exports.mixin = {
             // 这类通知消息立即作为独立日志发(带 segments,便于前端渲染按钮)，不进 debounce 合并。
             // lite 假人或无人观看时不走 JSON 树提取与直发——一律进缓冲批量记录（recentChat 照常保留）。
             if (!this.config.settings?.lite && this.hasWatchers()) {
-                const segments = [];
-                try { extractChatSegments(jsonMsg.json || jsonMsg, {}, segments); } catch (_e) { /* ignore */ }
-                if (segments.some((s) => s.click || s.hover)) {
+                let segments;
+                try { segments = interactiveSegments(jsonMsg.json || jsonMsg); } catch (_e) { /* ignore */ }
+                if (segments) {
                     this.io.to(this._room).to('admin').emit('log', {
                         user: this.config.username, ownerId: this.config.ownerId,
                         msg: raw, time: new Date().toLocaleTimeString(), chat: true, segments,

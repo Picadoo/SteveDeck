@@ -69,6 +69,35 @@ for (const version of ["1.8.8", "1.12.2", "1.16.5", "1.20.1", "1.21.4"]) {
   });
 }
 
+test("局部调色板跨版本保留高位、重复颜色、透明段和自定义读取行为", () => {
+  for (const version of ["1.12.2", "1.16.5", "1.20.1"]) {
+    for (const count of [16, 26, 160]) {
+      const column = new (chunkFactory(version))();
+      const origin = column.minY ?? 0;
+      const visualMap = {
+        stateToVisual: Uint16Array.from({ length: 256 }, (_, index) => index % 13),
+        isOpaque: Uint8Array.from({ length: 13 }, (_, index) => Number(index > 2)),
+      };
+      for (let index = 0; index < 4096; index++) {
+        const position = new Vec3(index & 15, origin + (index >> 8), (index >> 4) & 15);
+        column.setBlockStateId(position, (index * 17) % count);
+      }
+      const section = column.sections[0];
+      const reader = section.data.data instanceof Uint32Array ? section.data : section.data.data;
+      assert.equal(reader.bitsPerValue, Math.ceil(Math.log2(count)));
+      const pack = () => packChunkColumn(2, -3, column, visualMap);
+      assert.deepEqual(pack(), reference(column, visualMap));
+      visualMap.isOpaque.fill(0);
+      assert.deepEqual(pack(), reference(column, visualMap));
+      reader.get = () => 1;
+      assert.deepEqual(pack(), reference(column, visualMap));
+      delete reader.get;
+      reader.data.fill(0);
+      assert.deepEqual(pack(), reference(column, visualMap));
+    }
+  }
+});
+
 test("全局调色板、单一方块段和自定义读法都与逐格读取一致", () => {
   for (const version of ["1.12.2", "1.20.1"]) {
     const column = new (chunkFactory(version))();

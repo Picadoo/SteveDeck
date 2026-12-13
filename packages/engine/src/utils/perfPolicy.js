@@ -87,6 +87,20 @@ function disabledMineflayerPlugins(settings) {
     return settings?.lite ? { ...LITE_DISABLED_PLUGINS } : { ...BASE_DISABLED_PLUGINS };
 }
 
+function attachServerViewDistance(inst) {
+    const bot = inst.bot;
+    const client = bot?._client;
+    if (!client) return;
+    const onDistance = packet => {
+        const distance = packet?.viewDistance;
+        if (bot.game && Number.isInteger(distance) && distance >= 2) {
+            bot.game.serverViewDistance = distance;
+        }
+    };
+    client.on('update_view_distance', onDistance);
+    inst.cleanupHooks.push(() => client.removeListener('update_view_distance', onDistance));
+}
+
 /**
  * 裁剪超过 maxChunkDist（切比雪夫区块距离）的远距残留区块，防止长跑挂机内存慢涨。
  * 返回本次卸载的区块列数。
@@ -117,14 +131,45 @@ function pruneDistantChunks(bot, maxChunkDist) {
 }
 
 const IDLE_CHUNK_PRUNE_MS = 60_000;
+const MAX_SERVER_VIEW_DISTANCE = 32;
 
-/**
- * 判断 bot 当前是否处于可收紧远距区块缓存的静止挂机状态（仅只读检测，不触发 pathfinder 懒加载）。
- */
-function isChunkPruningIdle(inst, now = Date.now(), idleMs = IDLE_CHUNK_PRUNE_MS) {
-    if (!inst?.bot?.entity?.position) return false;
-    if (inst._viewerActive || inst._viewerPort) return false;
-    if (
+function hasMovementInput(inst) {
+    const controls = inst?.bot?.controlState;
+    return !!(inst?._manualControlActive || controls?.forward || controls?.back || controls?.left || controls?.right);
+}
+
+function serverChunkRadius(bot) {
+    const reported = bot?.game?.serverViewDistance;
+    if (Number.isInteger(reported) && reported >= 2) return Math.min(MAX_SERVER_VIEW_DISTANCE, reported);
+    const pos = bot?.entity?.position;
+    const world = bot?.world;
+    if (!Number.isFinite(pos?.x) || !Number.isFinite(pos?.z)) return 0;
+    const cx = Math.floor(pos.x / 16);
+    const cz = Math.floor(pos.z / 16);
+    let confirmed = 0;
+    let missingRadius = 0;
+    try {
+        if (typeof world?.getColumn !== 'function') return 0;
+        for (let radius = 1; radius <= MAX_SERVER_VIEW_DISTANCE; radius++) {
+            if (!world.getColumn(cx + radius, cz) && !world.getColumn(cx - radius, cz) &&
+                !world.getColumn(cx, cz + radius) && !world.getColumn(cx, cz - radius)) {
+                if (missingRadius) break;
+                missingRadius = radius;
+                continue;
+            }
+            if (!missingRadius || radius > missingRadius + 1) confirmed = radius;
+        }
+    } catch {
+        return confirmed;
+    }
+    return confirmed;
+}
+
+function isChunkRetentionBusy(inst) {
+    return Boolean(
+        inst._viewerActive ||
+        inst._viewerPort ||
+        hasMovementInput(inst) ||
         inst.autoMineTask?.active ||
         inst.farmTask?.active ||
         inst.mobHunterTask?.active ||
@@ -134,9 +179,15 @@ function isChunkPruningIdle(inst, now = Date.now(), idleMs = IDLE_CHUNK_PRUNE_MS
         inst._rawTimer ||
         inst._lightWalkActive ||
         (inst._pathfinderLoaded && inst.bot?.pathfinder?.goal)
-    ) {
-        return false;
-    }
+    );
+}
+
+/**
+ * 判断 bot 当前是否处于可收紧远距区块缓存的静止挂机状态（仅只读检测，不触发 pathfinder 懒加载）。
+ */
+function isChunkPruningIdle(inst, now = Date.now(), idleMs = IDLE_CHUNK_PRUNE_MS) {
+    if (!inst?.bot?.entity?.position) return false;
+    if (isChunkRetentionBusy(inst)) return false;
     if (inst.config?.settings?.lite) return true;
     return typeof inst._chunkIdleSince === 'number' && inst._chunkIdleSince > 0 && (now - inst._chunkIdleSince) >= idleMs;
 }
@@ -146,12 +197,18 @@ function isChunkPruningIdle(inst, now = Date.now(), idleMs = IDLE_CHUNK_PRUNE_MS
  */
 function computeChunkPruneLimit(inst, now = Date.now(), env = process.env) {
     const baseRadius = Math.max(2, Number(inst?._viewDistanceRadius) || 4);
-    if (env?.MCBOT_DISABLE_IDLE_CHUNK_PRUNE === '1' || inst?.config?.settings?.keepChunks === true) {
-        return { limit: baseRadius + 2, idle: false, targetViewDistance: null };
+    const keepChunks = env?.MCBOT_DISABLE_IDLE_CHUNK_PRUNE === '1' || inst?.config?.settings?.keepChunks === true;
+    const viewerOpen = inst?._viewerActive || inst?._viewerPort;
+    if (viewerOpen || hasMovementInput(inst)) {
+        const viewerRadius = viewerOpen ? Number(inst._viewerDistance) || 0 : 0;
+        return {
+            limit: Math.max(Math.max(baseRadius, viewerRadius) + 2, serverChunkRadius(inst.bot)),
+            idle: false,
+            targetViewDistance: keepChunks ? null : baseRadius,
+        };
     }
-    if (inst?._viewerActive || inst?._viewerPort) {
-        const vd = Math.max(baseRadius, Number(inst?._viewerDistance) || baseRadius);
-        return { limit: vd + 2, idle: false, targetViewDistance: baseRadius };
+    if (keepChunks) {
+        return { limit: Math.max(baseRadius + 2, serverChunkRadius(inst?.bot)), idle: false, targetViewDistance: null };
     }
     if (isChunkPruningIdle(inst, now)) {
         const rawEnv = env?.MCBOT_IDLE_CHUNK_RADIUS;
@@ -160,9 +217,10 @@ function computeChunkPruneLimit(inst, now = Date.now(), env = process.env) {
             ? Math.floor(parsedEnv)
             : 2;
         const idleRadius = Math.min(baseRadius, parsedIdleRadius);
-        return { limit: idleRadius, idle: true, targetViewDistance: idleRadius };
+        const unreportedRadius = inst.bot.game?.serverViewDistance == null ? serverChunkRadius(inst.bot) : 0;
+        return { limit: Math.max(idleRadius, unreportedRadius), idle: true, targetViewDistance: idleRadius };
     }
-    return { limit: baseRadius + 1, idle: false, targetViewDistance: baseRadius };
+    return { limit: Math.max(baseRadius + 1, serverChunkRadius(inst?.bot)), idle: false, targetViewDistance: baseRadius };
 }
 
 /** 清理 bot 时卸载其全部区块列，释放 prismarine-chunk 底层大块缓冲区。 */
@@ -191,7 +249,9 @@ module.exports = {
     resolveViewDistance,
     effectiveChunkRadius,
     disabledMineflayerPlugins,
+    attachServerViewDistance,
     pruneDistantChunks,
+    isChunkRetentionBusy,
     isChunkPruningIdle,
     computeChunkPruneLimit,
     unloadAllChunks,
