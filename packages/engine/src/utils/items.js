@@ -1,5 +1,4 @@
 // 物品/装备解析助手：附魔中文名、自定义名、装备摘要。
-// 被 player_inventory.js 与 ai/observe.ts 共用，避免重复。
 
 const ENCH_CN = {
   sharpness: "锋利",

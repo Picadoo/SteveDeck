@@ -291,6 +291,7 @@ function dispatchAction(
       return ok(inst.getWindow?.() ?? null);
     case "window:click":
       if (typeof inst.clickWindowSlot !== "function") return fail("机器人离线或当前模式不支持容器操作");
+      inst.markManualGuiIntent?.();
       // 录制：按点中槽位的物品名录成 find_and_click_slot（趁界面还开着、槽位有物品）
       inst.recorder?.note?.("window_click", { slot: Number(args.slot), button: Number(args.button ?? 0) });
       return inst
@@ -299,15 +300,17 @@ function dispatchAction(
         .then((w: any) => ok(w))
         .catch((e: any) => fail(String(e?.message ?? e)));
     case "window:close":
+      if (inst.bot?.currentWindow && (args.windowId === undefined || Number(args.windowId) === inst.bot.currentWindow.id)) {
+        inst.markManualGuiIntent?.();
+      }
       inst.recorder?.note?.("window_close", {});
       return ok({
         closed: inst.closeGui?.(args.windowId === undefined ? undefined : Number(args.windowId)) ?? false,
       });
     case "window:openAt":
       if (typeof inst.openContainerAt !== "function") return fail("机器人离线或当前模式不支持容器操作");
-      inst.markManualGuiIntent?.();
       return inst
-        .openContainerAt(Number(args.x), Number(args.y), Number(args.z))
+        .openContainerAt(Number(args.x), Number(args.y), Number(args.z), { manual: true })
         .then((w: any) => ok(w))
         .catch((e: any) => fail(String(e?.message ?? e)));
     // 主动探查：用背包物品开菜单→抓内容→关闭（玩家一键看清菜单里有什么）
@@ -424,6 +427,7 @@ function dispatchAction(
       return ok(require('../modules/dragoncore/runtime').getDragonCore(inst).inspect());
     }
     case "dragoncore:key": {
+      inst.markManualGuiIntent?.();
       const res = require('../modules/mod_menu_key').pressDragonKey(inst, args.key);
       inst.recorder?.note?.("dragoncore_key", { key: String(args.key || "") });
       return ok(res);
@@ -433,11 +437,13 @@ function dispatchAction(
         name: args.name, afterRevision: args.afterRevision, timeoutMs: args.timeoutMs,
       }).then(ok);
     case "dragoncore:open":
+      inst.markManualGuiIntent?.();
       return require('../modules/mod_menu_key').pressMenuKey(inst, 'dragoncore', args.key).then((r: any) => {
         inst.recorder?.note?.("mod_key", { provider: "dragoncore", key: String(args.key || "T") });
         return ok(r);
       });
     case "dragoncore:click":
+      inst.markManualGuiIntent?.();
       return require('../modules/mod_menu_key').pressMenuKey(inst, 'dragoncore', 'T', {
         token: args.token, buttonId: args.buttonId, slotKey: args.slotKey, mouse: args.mouse,
       }).then((r: any) => {
@@ -445,8 +451,10 @@ function dispatchAction(
         return ok(r);
       });
     case "dragoncore:refresh":
+      inst.markManualGuiIntent?.();
       return require('../modules/mod_menu_key').pressMenuKey(inst, 'dragoncore', 'T', { token: args.token, refresh: true }).then(ok);
     case "modkey:press":
+      inst.markManualGuiIntent?.();
       return require('../modules/mod_menu_key').pressMenuKey(inst, args.provider || 'vexview', args.key || 'G').then((r: any) => {
         inst.recorder?.note?.("mod_key", {
           provider: String(r?.provider || args.provider || "vexview"),
@@ -455,11 +463,13 @@ function dispatchAction(
         return ok(r);
       });
     case "modkey:click":
+      inst.markManualGuiIntent?.();
       return require('../modules/mod_menu_key').pressMenuKey(inst, 'dragoncore', 'T', { token: args.token, buttonId: args.buttonId, slotKey: args.slotKey, mouse: args.mouse }).then((r: any) => {
         inst.recorder?.note?.("mod_click", { label: r?.clicked || "", slotKey: args.slotKey, mouse: args.mouse });
         return ok(r);
       });
     case "modkey:refresh":
+      inst.markManualGuiIntent?.();
       return require('../modules/mod_menu_key').pressMenuKey(inst, 'dragoncore', 'T', { token: args.token, refresh: true }).then(ok);
     case "fishing:stats":
       return ok(inst.getFishingStats?.() ?? null);
@@ -829,6 +839,7 @@ function dispatchAction(
         .catch((e: any) => fail(String(e?.message ?? e)));
     case "inventory:use":
       if (typeof inst.useSlot !== "function") return fail("机器人离线或背包模块未就绪");
+      inst.markManualGuiIntent?.();
       // 录制要趁物品还在原槽位：先记录再执行（useSlot 会把物品移到手上）
       inst.recorder?.note?.("use", { slot: Number(args.slot), sneak: !!args.sneak });
       return inst

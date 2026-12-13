@@ -11,6 +11,7 @@
 //     均以 0ms 同步唤醒（prependListener 抢在 physics.js 之前恢复 physicsEnabled = true）。
 //  4) 不干扰 rawMove（模组服直发坐标包移动）：rawMove 启动前先唤醒并接管 physicsEnabled。
 
+const { maintenance } = require('./maintenance');
 const SETTLE_MS = 3000;
 const CHECK_INTERVAL_MS = 1000;
 const CONTROL_KEYS = ['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak'];
@@ -242,12 +243,10 @@ function attachIdlePhysics(inst) {
     };
     inst._evaluateIdlePhysics = evaluate; // 供单测直接驱动
 
-    const timer = setInterval(evaluate, CHECK_INTERVAL_MS);
-    inst.timers = inst.timers || [];
-    inst.timers.push(timer);
+    const stopChecking = maintenance.every(inst, 'idlePhysics', CHECK_INTERVAL_MS, evaluate);
 
     const detach = () => {
-        clearInterval(timer);
+        stopChecking();
         detachControl();
         if (origElytraFly && bot.elytraFly !== origElytraFly) {
             bot.elytraFly = origElytraFly;

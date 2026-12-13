@@ -9,6 +9,7 @@ const attachInventory = require('../src/modules/player_inventory');
 const item = (name, slot) => ({ name, displayName: name, slot, count: 1 });
 function fixture(context) {
     context.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 20000 });
+    context.mock.method(performance, 'now', Date.now);
     const sent = [];
     const io = { to() { return this; }, emit(event, data) { sent.push({ event, data }); } };
     const inventory = Object.assign(new EventEmitter(), { slots: Array(46).fill(null) });

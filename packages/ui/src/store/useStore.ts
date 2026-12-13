@@ -11,6 +11,8 @@ import type {
 import { MAX_LITE_LOG_LINES, MAX_LOG_LINES, mergeLogHistory, pushLogLine, pushLogLines } from "@/lib/logBuffer";
 
 export type ConnStatus = "disconnected" | "connecting" | "online" | "error";
+export type ClientWindow = WindowState & { openSerial: number };
+let nextWindowSerial = 0;
 
 export interface ConnState {
   status: ConnStatus;
@@ -64,7 +66,7 @@ interface AppState {
   /** 背包数据，按机器人用户名键 */
   inventory: Record<string, InventoryItem[]>;
   /** 当前打开的窗口/GUI，按机器人用户名键（null 表示无） */
-  windows: Record<string, WindowState | null>;
+  windows: Record<string, ClientWindow | null>;
   /** 脚本运行时反馈，按机器人 id 键 */
   scriptRuntime: Record<string, ScriptRuntime>;
   /** 消息监听统计，按机器人 id 键 → ruleId → 统计 */
@@ -79,7 +81,7 @@ interface AppState {
   setViewerCloseOnTabSwitch: (v: boolean) => void;
   setModuleConfig: (botId: string, module: string, config: Record<string, unknown>) => void;
   setInventory: (user: string, items: InventoryItem[]) => void;
-  setWindow: (user: string, win: WindowState | null) => void;
+  setWindow: (user: string, win: WindowState | null, source?: "open" | "update") => void;
   mergeScriptRuntime: (id: string, patch: Partial<ScriptRuntime>) => void;
   appendScriptTrace: (id: string, entry: ScriptTraceEntry) => void;
   setMonitorStats: (id: string, stats: Record<string, MonitorStat>) => void;
@@ -229,7 +231,19 @@ export const useStore = create<AppState>((set, get) => ({
     })),
   setInventory: (user, items) =>
     set((s) => ({ inventory: { ...s.inventory, [user]: items } })),
-  setWindow: (user, win) => set((s) => ({ windows: { ...s.windows, [user]: win } })),
+  setWindow: (user, win, source) => set((state) => {
+    const previous = state.windows[user];
+    if (source === "update" && (!previous || previous.id !== win?.id)) return state;
+    const current = win && {
+      ...win,
+      ...(source === "update" && previous && {
+        automated: previous.automated,
+        automatedBy: previous.automatedBy,
+      }),
+      openSerial: source !== "open" && previous?.id === win.id ? previous.openSerial : ++nextWindowSerial,
+    };
+    return { windows: { ...state.windows, [user]: current } };
+  }),
   mergeScriptRuntime: (id, patch) =>
     set((s) => ({ scriptRuntime: { ...s.scriptRuntime, [id]: { ...s.scriptRuntime[id], ...patch } } })),
   appendScriptTrace: (id, entry) =>

@@ -580,7 +580,7 @@ export default function ScriptEditor({
                 <Input
                   value={s.description}
                   onChange={(e) => setS((p) => ({ ...p, description: e.target.value }))}
-                  placeholder="一句话说明用途或前置条件，方便日后/AI 识别"
+                  placeholder="简述脚本用途或运行前提"
                 />
               </label>
 
@@ -979,6 +979,7 @@ function StepCard({
   onDelete: () => void;
 }) {
   const def = STEP_MAP[step.do];
+  const description = def?.describe?.(step);
   const [insertOpen, setInsertOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [optsOpen, setOptsOpen] = useState(() => !!(step.cond || step.retry || step.retryDelay));
@@ -1017,7 +1018,7 @@ function StepCard({
             </button>
           )}
           <span className={cn("truncate text-xs font-semibold", isDisabled && "line-through")}>
-            {index + 1}. {def?.label ?? `高级：${step.do}`}
+            {index + 1}. {description?.label ?? def?.label ?? `高级：${step.do}`}
           </span>
           {isDisabled && <Badge tone="neutral">已禁用</Badge>}
           {isActive && <Badge tone="accent">执行中</Badge>}
@@ -1126,6 +1127,7 @@ function StepCard({
 
       {def ? (
         <>
+          {description ? <p className="break-words text-xs text-muted">{description.detail}</p> : null}
           {def.coordPicker && botPos && (
             <div className="mb-1.5 flex justify-end">
               <Button

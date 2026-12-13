@@ -2,6 +2,7 @@ const Vec3 = require('vec3');
 const { ServerEvents } = require('@mcbot/protocol'); // DESK-6：用协议常量 emit，避免与 TS 端事件名漂移
 const { enchantNames, customName, iconId } = require('../utils/items');
 const { manualKeyHeld } = require('../utils/taskRun');
+const { maintenance } = require('../instance/maintenance');
 
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
@@ -443,8 +444,7 @@ module.exports = (botInstance) => {
     bot.on('spawn', onSpawn);
     inventory.on('updateSlot', onSlot);
 
-    botInstance.timers = botInstance.timers || [];
-    const inventoryTimer = setInterval(() => {
+    const stopComparison = maintenance.every(botInstance, 'inventory', comparisonMs, () => {
         if (!connected() || !botInstance.hasWatchers()) return;
         const now = Date.now();
         if (now >= nextVerification) {
@@ -452,15 +452,14 @@ module.exports = (botInstance) => {
             nextVerification = now + verificationMs;
         }
         syncInventory();
-    }, comparisonMs);
-    botInstance.timers.push(inventoryTimer);
+    });
 
     // 添加清理钩子（包含事件监听器清理）
     botInstance.cleanupHooks = botInstance.cleanupHooks || [];
     const cleanup = () => {
         if (closed) return;
         closed = true;
-        clearInterval(inventoryTimer);
+        stopComparison();
         clearPending();
         bot.removeListener('playerCollect', scheduleSync);
         bot.removeListener('heldItemChanged', onHeld);

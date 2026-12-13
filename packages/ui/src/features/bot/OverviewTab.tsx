@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode, type ComponentType } from "react";
+import { memo, useEffect, useState, type ReactNode, type ComponentType } from "react";
 import {
   Heart,
   Drumstick,
@@ -24,8 +24,10 @@ import {
   Circle,
   SlidersHorizontal,
   CircleStop,
+  ChevronsLeft,
+  ChevronsRight,
 } from "lucide-react";
-import { Card } from "@/components/ui/primitives";
+import { Button, Card, IconButton } from "@/components/ui/primitives";
 import { loadOverviewPrefs, saveOverviewPrefs, OVERVIEW_CARDS } from "@/lib/overviewPrefs";
 import { cmd } from "@/lib/engine";
 import { useStore } from "@/store/useStore";
@@ -33,9 +35,10 @@ import { usePoll } from "@/lib/usePoll";
 import McText from "@/components/McText";
 import { cnMob } from "@/lib/mobNames";
 import { classifyNearby, KIND_ORDER, KIND_LABEL, KIND_COLOR, type NearbyKind } from "@/lib/entityKind";
-import { healthBar, healthTone, fmtUptime, fmtDailyMinutes, fmtBig } from "@/lib/format";
+import { healthBar, healthTone, fmtUptime, fmtDailyMinutes, fmtBig, mcPlain } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import type { BotSummary, Observation } from "@mcbot/protocol";
+import { sameTabPage, tabPlayerPage, type TabPlayers } from "./tabList";
 
 // 活动进度文案（取自各模块 stats）
 const fmtMine = (s: any) => (s ? `已挖 ${s.total ?? 0}${s.rate != null ? ` · ${s.rate}/分` : ""}` : "搜索矿物中…");
@@ -146,7 +149,6 @@ export default function OverviewTab({ bot }: { bot: BotSummary }) {
   // 计分板行/ Boss 血条同样按内容生成稳定 key（无唯一 id，用文本+序号）
   const sbKeys = stableKeys(sbItems, (it) => String((it as any).raw || it.name || ""));
   const bossBarKeys = stableKeys(obs?.serverText?.bossBars ?? [], (b) => b.title || "boss");
-  const playerDisplayKeys = stableKeys(obs?.playersDisplay ?? [], (p) => p.name); // 玩家名做稳定 key
   const hostileCount = (obs?.nearbyEntities ?? []).filter(
     (e) => classifyNearby({ id: (e as { id?: string }).id, name: e.name, hostile: e.hostile }) === "hostile",
   ).length;
@@ -365,46 +367,7 @@ export default function OverviewTab({ bot }: { bot: BotSummary }) {
 
       {/* Actionbar 已挪到「日志」页（和聊天并排显示），概览不再展示 */}
 
-      {/* Tab 列表：表头/表尾 + 在线玩家展示名（含 PAPI 称号/颜色；有才显示） */}
-      {show("tablist") &&
-        obs?.serverText &&
-        (obs.serverText.tablistHeader ||
-          obs.serverText.tablistFooter ||
-          (obs.playersDisplay?.length ?? 0) > 0) && (
-          <Card className="p-4">
-            <h3 className="mb-2 flex items-center gap-1.5 text-sm font-semibold">
-              <Globe2 className="h-4 w-4 text-accent" /> Tab 列表
-            </h3>
-            {obs.serverText.tablistHeader && (
-              <p className="whitespace-pre-line text-xs leading-relaxed text-muted">
-                <McText text={obs.serverText.tablistHeader} />
-              </p>
-            )}
-            {obs.serverText.tablistFooter && (
-              <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-muted">
-                <McText text={obs.serverText.tablistFooter} />
-              </p>
-            )}
-            {(obs.playersDisplay?.length ?? 0) > 0 && (
-              <div className="mt-2 border-t border-border pt-2">
-                <div className="mb-1 flex items-center gap-1 text-[11px] text-muted">
-                  <Users className="h-3 w-3" /> 在线玩家 · {obs.playersDisplay!.length}
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {obs.playersDisplay!.map((p, i) => (
-                    <span
-                      key={playerDisplayKeys[i]}
-                      className="rounded bg-surface-2 px-1.5 py-0.5 text-[11px]"
-                      title={p.name ?? undefined}
-                    >
-                      <McText text={p.display} />
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-          </Card>
-        )}
+      {show("tablist") && <TabListCard serverText={obs?.serverText} playersDisplay={obs?.playersDisplay} />}
 
       {/* 计分板（彩色还原；不强行分行/截断；分值为 0 的隐藏，避免噪声） */}
       {show("scoreboard") && sbItems.length > 0 && (
@@ -424,6 +387,94 @@ export default function OverviewTab({ bot }: { bot: BotSummary }) {
     </div>
   );
 }
+
+type TabListProps = Pick<Observation, "serverText" | "playersDisplay">;
+
+export const TabListCard = memo(function TabListCard({ serverText, playersDisplay }: TabListProps) {
+  const [requestedPage, setPage] = useState(0);
+  const { page, pageCount, rows } = tabPlayerPage(playersDisplay ?? [], requestedPage);
+  if (page !== requestedPage) setPage(page);
+  const header = serverText?.tablistHeader;
+  const footer = serverText?.tablistFooter;
+  if (!header && !footer && !playersDisplay?.length) return null;
+
+  return (
+    <Card className="min-w-0 space-y-2 p-4 text-xs leading-relaxed [overflow-wrap:anywhere]">
+      <h3 className="flex items-center gap-1.5 text-sm font-semibold">
+        <Globe2 className="h-4 w-4 text-accent" /> Tab 列表
+      </h3>
+      {header && (
+        <p className="whitespace-pre-wrap text-muted">
+          <McText text={header} />
+        </p>
+      )}
+      {playersDisplay && (
+        <div className="flex items-center gap-1 tabular-nums text-muted">
+          <Users className="h-3.5 w-3.5" /> 在线玩家 · {playersDisplay.length}
+        </div>
+      )}
+      {pageCount > 1 && (
+        <nav aria-label="在线玩家分页" className="flex flex-wrap items-center justify-between gap-1">
+          <IconButton
+            type="button"
+            aria-label="首页"
+            disabled={page === 0}
+            onClick={() => setPage(0)}
+            className="disabled:opacity-40"
+          >
+            <ChevronsLeft className="h-4 w-4" />
+          </IconButton>
+          <Button type="button" size="sm" disabled={page === 0} onClick={() => setPage(page - 1)}>
+            上一页
+          </Button>
+          <span className="tabular-nums text-muted">{page + 1} / {pageCount}</span>
+          <Button type="button" size="sm" disabled={page === pageCount - 1} onClick={() => setPage(page + 1)}>
+            下一页
+          </Button>
+          <IconButton
+            type="button"
+            aria-label="末页"
+            disabled={page === pageCount - 1}
+            onClick={() => setPage(pageCount - 1)}
+            className="disabled:opacity-40"
+          >
+            <ChevronsRight className="h-4 w-4" />
+          </IconButton>
+        </nav>
+      )}
+      {rows.length > 0 && <TabPlayerPage key={page} rows={rows} />}
+      {footer && (
+        <p className="whitespace-pre-wrap text-muted">
+          <McText text={footer} />
+        </p>
+      )}
+    </Card>
+  );
+});
+
+const TabPlayerPage = memo(function TabPlayerPage({ rows }: { rows: TabPlayers }) {
+  const keys = stableKeys(rows, (player) => player.name);
+  return (
+    <ul
+      aria-label="在线玩家"
+      className="flex max-h-[min(50vh,24rem)] flex-wrap items-start gap-1 overflow-y-auto whitespace-pre-wrap"
+    >
+      {rows.map(({ name, display }, index) => (
+        <TabPlayer key={keys[index]} name={name} display={display} />
+      ))}
+    </ul>
+  );
+}, sameTabPage);
+
+const TabPlayer = memo(function TabPlayer({ name, display }: TabPlayers[number]) {
+  const plain = display === name ? name : mcPlain(display).trim();
+  return (
+    <li className="min-w-0 max-w-full rounded bg-surface-2 px-2 py-1" title={name}>
+      {plain && display !== name ? <McText text={display} /> : name}
+      {plain && name && !plain.includes(name) && <span className="block text-[11px] text-muted">{name}</span>}
+    </li>
+  );
+});
 
 function ActivityRow({
   icon: Icon,

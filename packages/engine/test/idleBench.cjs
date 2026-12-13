@@ -2,9 +2,11 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { performance } = require('node:perf_hooks');
 const Module = require('node:module');
-const { attachPacketFilter } = require('../src/utils/packetFilter');
-const { mixin: status } = require('../src/instance/status');
-const attachCombat = require('../src/modules/combat');
+const { resolve } = require('node:path');
+const engine = Module.createRequire(resolve(process.env.STEVEDECK_BASELINE || resolve(__dirname, '..'), 'package.json'));
+const { attachPacketFilter } = engine('./src/utils/packetFilter');
+const { mixin: status } = engine('./src/instance/status');
+const attachCombat = engine('./src/modules/combat');
 
 const clients = 8;
 const adapter = { getServerAdapter: () => null };
@@ -14,7 +16,7 @@ Module._load = function (request, ...args) {
     return load.call(this, request, ...args);
 };
 
-function scenario(index, dense) {
+function scenario(index, dense, highIds) {
     const client = new EventEmitter();
     const self = { id: 0, position: {
         x: 0, y: 64, z: 0,
@@ -28,9 +30,10 @@ function scenario(index, dense) {
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
         return (seed / 4294967296 - 0.5) * (dense ? 8 : 96);
     }
-    for (let id = 1; id <= 384; id++) {
-        const type = id % 5 === 0 ? 'player' : 'mob';
-        const name = id % 6 === 0 ? 'armor_stand' : type;
+    for (let ordinal = 1; ordinal <= 384; ordinal++) {
+        const id = highIds ? 900001 + 47 * ordinal : ordinal;
+        const type = ordinal % 5 === 0 ? 'player' : 'mob';
+        const name = ordinal % 6 === 0 ? 'armor_stand' : type;
         const position = { x: coordinate(), y: 64, z: coordinate(), offset() { return this; } };
         bot.entities[id] = { id, name, type, position, health: 20 };
     }
@@ -78,8 +81,8 @@ async function combat(group, rounds) {
     }
 }
 
-async function measure(name, run, dense, rounds) {
-    const group = Array.from({ length: clients }, (_, index) => scenario(index, dense));
+async function measure(name, run, dense, rounds, highIds = false) {
+    const group = Array.from({ length: clients }, (_, index) => scenario(index, dense, highIds));
     await run(group, 20);
     const checksum = () => group.reduce((sum, item) => sum + item.checksum(), 0);
     const samples = [];
@@ -102,6 +105,7 @@ async function main() {
     await measure('packets', packets, false, 20000);
     await measure('combat-sparse', combat, false, 200);
     await measure('combat-dense', combat, true, 200);
+    if (process.argv.includes('--high-ids')) await measure('combat-high-ids', combat, true, 200, true);
 }
 
 main().finally(() => { Module._load = load; }).catch(error => {

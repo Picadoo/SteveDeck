@@ -5,12 +5,16 @@ const { isFatalKick, isForgeRequiredKick, isMaintenanceKick, isVersionMismatchKi
 const { fml } = require('./forge');
 const { isChatBlocked } = require('../utils/chatSafety');
 const { interactiveSegments } = require('../utils/chatSegments');
+const { KEEP_ALIVE_ERROR, describeTimeout } = require('./connectionHealth');
+const { noteThrottle } = require('./reconnectQueue');
+const { watchWorldEntities } = require('./worldEntities');
 
 module.exports.mixin = {
     setupEvents() {
         if (!this.bot) return;
         const bot = this.bot;
         const epoch = this._epoch;
+        const detachWorldEntities = watchWorldEntities(bot);
 
         // 优化消息处理逻辑
         const onMessage = (jsonMsg, position) => {
@@ -18,12 +22,9 @@ module.exports.mixin = {
             const raw = (typeof jsonMsg.toMotd === "function" ? jsonMsg.toMotd() : jsonMsg.toString()).replace(/\u001b\[[0-9;]*m/g, '');
             if (!raw.trim()) return;
 
-            // actionbar（物品栏上方文本，position=game_info）：存最新值（供 AI 观测），
-            // 并作为一条日志推到「日志」页和聊天并排显示。去重(文本变才发)+节流(≥1.5s)防 HUD 每 tick 刷屏。
             if (position === 'game_info') {
                 const abText = raw.replace(/§./gi, '').trim();
                 this._actionBar = { text: abText, at: Date.now() };
-                // lite 假人或无 UI 客户端观看时：actionbar 只存值（AI 观测仍可用），不广播日志
                 if (this.config.settings?.lite || !this.hasWatchers()) return;
                 if (abText && abText !== this._lastAbText && Date.now() - (this._lastAbAt || 0) > 1500) {
                     this._lastAbText = abText;
@@ -85,7 +86,7 @@ module.exports.mixin = {
                 this.uiLog('⚠️ 与服务器连接已断开', { level: 'warn', important: true });
             }
             // 先清理 bot 引用并调度重连，再推送权威离线快照，避免 buildSummary 读到尚未清空的旧 bot 误推 online:true
-            this.cleanup();
+            this.cleanup(bot);
             this.handleReconnect();
             this.io.to(this._room).to('admin').emit('status', {
                 user: this.config.username,
@@ -104,7 +105,18 @@ module.exports.mixin = {
         let benignSuppressed = 0;
         const BENIGN_PARSE_ERR = /varint is too big|PartialReadError|Chunk size is|Read error for|unexpected buffer end/i;
         const onError = (err) => {
+            if (this.bot !== bot || this._epoch !== epoch) return;
             const msg = err?.message ? err.message : String(err);
+            const heartbeat = KEEP_ALIVE_ERROR.exec(msg);
+            if (heartbeat && this._hasSpawned) {
+                if (this._lastDisconnectReason && this._lastDisconnectReason.reason !== 'error') return;
+                const detail = describeTimeout(this, Number(heartbeat[1]), true);
+                this._lastDisconnectReason = { reason: 'timeout', detail };
+                logger.warn(`[${this.config.username}] ${detail}`);
+                logger.flush();
+                this.uiLog(`⚠️ ${detail}`, { level: 'warn', important: true });
+                return;
+            }
             const isAutoVer = !this.config.version || this.config.version === 'auto';
             if (isAutoVer && /Unsupported protocol version|reading 'minecraftVersion'/i.test(msg)) {
                 if (this._versionRetry) return;
@@ -173,6 +185,7 @@ module.exports.mixin = {
         // 解析踢出原因：命中"不可恢复"关键词则标记，handleReconnect 据此停止重连（避免无意义重连）
         const onKicked = (reason) => {
             const text = extractText(reason).replace(/§./gi, '').trim();
+            noteThrottle(this, text);
             logger.warn(`[${this.config.username}] 被踢出: ${text || '(无原因)'}`);
             logger.flush();
             this._lastDisconnectReason = { reason: 'kick', detail: text || '被服务器踢出' };
@@ -343,6 +356,7 @@ module.exports.mixin = {
         // 提供给 cleanup()：先摘掉我们自己的核心监听（尤其是 onEnd），再让 mineflayer 触发内部 'end' 清理
         // （清除 physics 20Hz 定时器等），避免 removeAllListeners() 误杀 mineflayer 内部清理回调。
         this._detachCoreEvents = () => {
+            detachWorldEntities?.();
             bot.removeListener('message', onMessage);
             bot.removeListener('end', onEnd);
             bot.removeListener('error', onError);

@@ -1,5 +1,6 @@
 // 脚本动作：物品/背包类（equip/equip_best_weapon/equip_best_tool/deposit/drop/drop_all/use_item/swap_hands）
 const { customName } = require('../../utils/items');
+const { useItemBatch } = require('../../utils/useItemBatch');
 
 module.exports = {
     async equip(deps, step, _ctx) {
@@ -144,6 +145,7 @@ module.exports = {
     },
 
     async use_item(deps, step, ctx) {
+        if (step.batch !== undefined) return useItemBatch(deps, step.batch, ctx);
         const { bot, emitLog } = deps;
         if (ctx.aborted || !bot.entity || bot.currentWindow || bot.health <= 0) return;
         if (step.expectedName && customName(bot.heldItem) !== step.expectedName) {

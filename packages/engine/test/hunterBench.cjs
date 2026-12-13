@@ -41,6 +41,7 @@ function fixture(source = current, counts) {
         uiLog(message) { messages.push(message); }, makeMovements: () => ({}),
     };
     const dependencies = {
+        '../utils/entityList': require('../src/utils/entityList'),
         vec3: Vec3, '../utils/taskRun': taskRun, '../utils/entityName': names,
         '../utils/monitorParse': require('../src/utils/monitorParse'),
         '../adapters': { getServerAdapter: () => null },

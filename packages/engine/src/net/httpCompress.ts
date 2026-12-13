@@ -78,7 +78,7 @@ export function createHttpCompressMiddleware(): RequestHandler {
       next();
       return;
     }
-    if (req.headers.range || req.path.startsWith("/api/ai/agent/")) {
+    if (req.headers.range) {
       next();
       return;
     }

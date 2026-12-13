@@ -2,6 +2,7 @@
 // 用于识别模组服把“火花”映射到哪个粒子 ID。
 const { queueObservation } = require('../storage');
 const { dataPath } = require('../config/paths');
+const { maintenance } = require('../instance/maintenance');
 
 module.exports = (inst) => {
     if (!inst.config.settings?.particleObserve) return;
@@ -81,11 +82,11 @@ module.exports = (inst) => {
         return [name, fn];
     });
     bot.on('messagestr', onMessage);
-    const timer = setInterval(() => write(false), 1000);
+    const stopWriting = maintenance.every(inst, 'particles', 1000, () => write(false));
     write(true);
     inst.getParticleObservation = () => ({ username: inst.config.username, counts: { ...counts }, channels: { ...channels }, events: { ...events }, hints: hints.slice(-20), samples: samples.slice(-30), eventSamples: eventSamples.slice(-30), file });
     inst.cleanupHooks.push(() => {
-        clearInterval(timer);
+        stopWriting();
         bot._client.removeListener('world_particles', onParticle);
         bot._client.removeListener('custom_payload', onPayload);
         for (const [name, fn] of extraListeners) bot._client.removeListener(name, fn);

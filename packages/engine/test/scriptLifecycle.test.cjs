@@ -70,22 +70,30 @@ test('tryStartScript 同步校验，失败不改续跑标记，旧入口仍返�
     assert.equal(bot.listenerCount('spawn'), 0);
 });
 
-test('Agent 临时命名脚本仍查库和占槽，启动与停止均保留已有 activeScript', async (context) => {
+test('临时命名脚本仍查库和占槽，启动与停止均保留已有 activeScript', async (context) => {
     const { inst } = fixture(context);
     inst.config.settings.activeScript = 'previous';
     let saves = 0;
     inst.saveConfig = () => { saves++; };
-    inst.preloadScripts({ agent: { loop: true, steps: [{ do: 'wait_spawn' }] } });
+    inst.preloadScripts({ preview: { loop: true, steps: [{ do: 'wait_spawn' }] } });
     const opts = { temporary: true };
     assert.match(inst.tryStartScript('missing', opts).error, /不存在/);
-    assert.deepEqual(inst.tryStartScript('agent', opts), { success: true });
-    assert.equal(inst._runningScript.name, 'agent');
+    assert.deepEqual(inst.tryStartScript('preview', opts), { success: true });
+    assert.equal(inst._runningScript.name, 'preview');
     assert.equal(inst.getScriptRuntimeSnapshot().draft, false);
-    assert.match(inst.tryStartScript('agent', opts).error, /运行/);
+    assert.match(inst.tryStartScript('preview', opts).error, /运行/);
     assert.equal(inst.config.settings.activeScript, 'previous');
     inst.stopScript();
     await flush();
     assert.equal(inst._runningScript, null);
+    assert.equal(inst.config.settings.activeScript, 'previous');
+    assert.equal(saves, 0);
+    assert.deepEqual(inst.tryStartScript('preview', opts), { success: true });
+    inst._worldEpoch++;
+    inst.bot.emit('spawn');
+    await flush();
+    assert.equal(inst._runningScript, null);
+    assert.equal(inst.bot.listenerCount('spawn'), 0);
     assert.equal(inst.config.settings.activeScript, 'previous');
     assert.equal(saves, 0);
 });

@@ -83,6 +83,7 @@ module.exports = {
         if (loc.command) {
             if (isChatBlocked(loc.command)) { emitLog('地点前置指令被安全过滤拦截'); return; }
             emitLog(`前置指令: ${loc.command}（等待传送…）`);
+            botInstance.markAutoGuiIntent?.(`脚本：${ctx.name}`, 10000);
             bot.chat(loc.command);
             const moved = await waitForTeleport(bot, { timeoutMs: 8000 });
             if (ctx.aborted || !bot.entity) return; // 传送等待期间停止/断连

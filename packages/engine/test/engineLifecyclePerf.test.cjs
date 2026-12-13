@@ -33,8 +33,9 @@ test("20 号健康检查只计数，lite 不加载脚本，无人观看仍记录
 });
 
 test("空任务不轮询，增加与删除定时任务时使用同一计时器", (context) => {
-  const start = context.mock.method(global, "setInterval", () => ({}));
-  const stop = context.mock.method(global, "clearInterval", () => {});
+  const start = context.mock.method(global, "setTimeout", () => ({}));
+  const stop = context.mock.method(global, "clearTimeout", () => {});
+  const intervals = context.mock.method(global, "setInterval", () => ({}));
   const inst = { config: { settings: { schedules: [] } } };
   mountScheduler(inst);
   assert.equal(start.mock.callCount(), 0);
@@ -42,6 +43,7 @@ test("空任务不轮询，增加与删除定时任务时使用同一计时器",
   inst.refreshScheduler();
   inst.refreshScheduler();
   assert.equal(start.mock.callCount(), 1);
+  assert.equal(intervals.mock.callCount(), 0);
   inst.config.settings.schedules.length = 0;
   inst.refreshScheduler();
   inst.cleanupHooks[0]();

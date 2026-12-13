@@ -28,8 +28,8 @@ android {
         applicationId = "com.stevedeck.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 115
-        versionName = "0.1.15"
+        versionCode = 116
+        versionName = "0.1.16"
         if (preview) applicationIdSuffix = ".preview"
         manifestPlaceholders["appLabel"] = if (preview) "SteveDeck Preview" else "@string/app_name"
         buildConfigField("int", "DEFAULT_ENGINE_PORT", if (preview) "8724" else "8723")

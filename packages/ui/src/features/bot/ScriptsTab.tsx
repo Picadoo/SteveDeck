@@ -729,7 +729,7 @@ function ScriptsTab({ bot }: { bot: BotSummary }) {
           >
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
-                <span>粘贴别人分享或 AI 生成的脚本 JSON，支持导入 .json 文件：</span>
+                <span>粘贴脚本 JSON，或选择 .json 文件导入</span>
                 <label className="cursor-pointer rounded-md border border-border bg-surface-2 px-2.5 py-1 text-fg hover:border-accent/60">
                   选择 .json 文件
                   <input type="file" accept=".json,application/json" onChange={onImportFile} className="hidden" />

@@ -156,7 +156,8 @@ function createStepExecutor(env) {
                 }
 
                 // 叶子动作：支持失败自动重试（step.retry 次，间隔 step.retryDelay 秒），默认不重试 → 行为不变
-                const maxRetry = clickActions.has(step.do) ? 0 : Math.max(0, Number(step.retry) || 0);
+                const batchUse = step.do === 'use_item' && step.batch !== undefined;
+                const maxRetry = batchUse || clickActions.has(step.do) ? 0 : Math.max(0, Number(step.retry) || 0);
                 const retryDelay = (Number(step.retryDelay) || 1) * 1000;
                 let attempt = 0;
                 while (active(ctx)) {
@@ -176,6 +177,10 @@ function createStepExecutor(env) {
                 if (!active(ctx)) return;
                 env.emitLog(`步骤 ${i + 1} (${step.do}) 出错: ${err.message}`);
                 env.emitError(pathStr, step.do, err.message);
+                if (step.do === 'use_item' && step.batch !== undefined) {
+                    ctx.aborted = true;
+                    return;
+                }
             }
         }
     }

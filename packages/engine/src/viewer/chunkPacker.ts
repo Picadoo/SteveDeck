@@ -94,30 +94,41 @@ interface StateReader {
   get(index: number): number;
 }
 
-type NativePack = (packet: ArrayBuffer) => ArrayBuffer | undefined;
+type NativeOperation = (packet: ArrayBuffer) => ArrayBuffer | undefined;
 
-function createNativePack() {
+interface NativeViewer {
+  packSection?: NativeOperation;
+  packWideSection?: NativeOperation;
+  deflateRaw?: NativeOperation;
+}
+
+function loadNativeViewer(): NativeViewer | undefined {
   if (process.env.STEVEDECK_VIEWER_PACK !== "rust" || endianness() !== "LE") return;
-  let pack: NativePack;
   try {
-    pack = require(`../../native/block-scan/${process.platform}-${process.arch}.node`).packSection;
-    if (typeof pack !== "function") return;
+    return require(`../../native/block-scan/${process.platform}-${process.arch}.node`);
   } catch { return; }
-  const dataStart = 1 + 16;
-  const packet = new Uint32Array(dataStart + 512);
+}
+
+function createNativePack(pack: NativeOperation | undefined, maxBits: 4 | 8) {
+  if (typeof pack !== "function") return;
+  const dataStart = 1 + (1 << maxBits);
+  const packet = new Uint32Array(dataStart + 128 * maxBits);
   const packed = Buffer.from(packet.buffer, dataStart * 4);
-  return (words: Uint32Array, lookup: Uint16Array, isOpaque: Uint8Array, sy: number): Buffer | number | undefined => {
-    packet[0] = 4;
-    for (let index = 0; index < 16; index++) {
+  return (reader: StateReader, lookup: Uint16Array, isOpaque: Uint8Array, sy: number): Buffer | number | undefined => {
+    const width = reader.bitsPerValue!;
+    const capacity = 1 << width;
+    const stride = maxBits === 4 ? 0 : reader.valuesPerLong ?? 0;
+    packet[0] = width | (stride << 8);
+    for (let index = 0; index < capacity; index++) {
       const visual = lookup[index];
       packet[index + 1] = visual | (isOpaque[visual] ? 0x10000 : 0);
     }
-    packet.set(words, dataStart);
+    packet.set(reader.data, dataStart);
     try {
       if (pack(packet.buffer) !== packet.buffer) return;
     } catch { return; }
     const count = packet[0];
-    if (count < 1 || count > 16) return;
+    if (count < 1 || count > capacity) return;
     for (let index = 1; index <= count; index++) if (packet[index] > 65535) return;
     if (count === 1) return packet[1];
     const bits = bitsForPalette(count);
@@ -132,8 +143,40 @@ function createNativePack() {
   };
 }
 
-const nativePack = createNativePack();
+function createNativeDeflate(deflate?: NativeOperation) {
+  if (typeof deflate !== "function" || process.env.STEVEDECK_VIEWER_DEFLATE === "node") return;
+  let scratch: Buffer | undefined;
+  return (header: Buffer, sections: Buffer[]): Buffer | undefined => {
+    let size = header.length;
+    for (const section of sections) size += section.length;
+    if (size > 512 * 1024) return;
+    const needed = 8 + size * 2 + 1024;
+    if (!scratch || scratch.length < needed) {
+      let capacity = 16 * 1024;
+      while (capacity < size) capacity *= 2;
+      scratch = Buffer.from(new ArrayBuffer(8 + capacity * 2 + 1024));
+    }
+    const packet = scratch;
+    packet.writeUInt32LE(size, 0);
+    packet.writeUInt32LE(0, 4);
+    let offset = 8 + header.copy(packet, 8);
+    for (const section of sections) offset += section.copy(packet, offset);
+    try {
+      if (deflate(packet.buffer) !== packet.buffer) return;
+      const written = packet.readUInt32LE(4);
+      if (written < 2 || written > size + 1024 || packet.readUInt32LE(0) !== size) return;
+      return Buffer.from(packet.subarray(offset, offset + written));
+    } catch { return; }
+  };
+}
+
+const viewerAddon = loadNativeViewer();
+const nativePack = createNativePack(viewerAddon?.packSection, 4);
+const nativeWidePack = createNativePack(viewerAddon?.packWideSection, 8);
+const nativeDeflate = createNativeDeflate(viewerAddon?.deflateRaw);
 export const viewerPackBackend = nativePack ? "rust" : "js";
+export const viewerWidePackBackend = nativeWidePack ? "rust" : "js";
+export const viewerDeflateBackend = nativeDeflate ? "rust" : "node";
 
 function readIndexedSection(reader: StateReader, lookup: Uint16Array, isOpaque: Uint8Array, sy: number): number | Buffer {
   const bits = reader.bitsPerValue;
@@ -147,8 +190,9 @@ function readIndexedSection(reader: StateReader, lookup: Uint16Array, isOpaque: 
     let prefix = 0;
     while (prefix < words.length && words[prefix] === repeated) prefix++;
     if (prefix === words.length) return lookup[firstId];
-    if (bits === 4 && nativePack && !isOpaque[0]) {
-      const packed = nativePack(words, lookup, isOpaque, sy);
+    const pack = bits === 4 ? nativePack : nativeWidePack;
+    if (pack && !isOpaque[0]) {
+      const packed = pack(reader, lookup, isOpaque, sy);
       if (packed !== undefined) return packed;
     }
     const first = lookup[firstId];
@@ -164,6 +208,16 @@ function readIndexedSection(reader: StateReader, lookup: Uint16Array, isOpaque: 
       }
     }
     return changed ? -1 : first;
+  }
+  if (nativeWidePack && (bits === 5 || bits === 6 || bits === 7) && !isOpaque[0] &&
+      reader.valueMask === (1 << bits) - 1 && lookup.length > reader.valueMask &&
+      reader.constructor?.name === "BitArray" && !Object.hasOwn(reader, "get")) {
+    const stride = reader.valuesPerLong;
+    const expected = stride == null ? 128 * bits : 2 * Math.ceil(4096 / stride);
+    if ((stride == null || stride === Math.floor(64 / bits)) && reader.data.length === expected) {
+      const packed = nativeWidePack(reader, lookup, isOpaque, sy);
+      if (packed !== undefined) return packed;
+    }
   }
   const first = lookup[reader.get(0)] || 0;
   tmpVisuals[0] = first;
@@ -372,6 +426,6 @@ export function packChunkColumn(
   header.writeInt16LE(minY, 8);
   header.writeUInt16LE(encodedSections.length, 10);
 
-  const raw = Buffer.concat([header, ...encodedSections]);
-  return zlib.deflateRawSync(raw, { level: 6 });
+  return nativeDeflate?.(header, encodedSections)
+    ?? zlib.deflateRawSync(Buffer.concat([header, ...encodedSections]), { level: 6 });
 }

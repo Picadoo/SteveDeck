@@ -1,7 +1,7 @@
 /**
  * 统一脚本规范、静态校验（Lint）、录制步骤清洗与运行态快照契约。
- * 供 @mcbot/protocol、@mcbot/engine（脚本引擎/AI/规则包）与 @mcbot/ui（脚本工坊）共用，
- * 保持单一事实源并兼容 Node 18 --without-intl（无 \p{...} 正则、无 Intl 时区依赖）。
+ * 供 @mcbot/protocol、@mcbot/engine（脚本引擎/规则包）与 @mcbot/ui（脚本工坊）共用，
+ * 保持单一事实源并兼容 Node 18 --without-intl。
  */
 
 export const SCRIPT_DO_TYPES = [
@@ -301,7 +301,6 @@ export function validateConditionSyntax(cond: string): string | null {
 
 /**
  * 对脚本做静态合法性与风险检查（协议层单一事实源）。
- * 前后端工坊、脚本保存校验、AI 生成/MCP 工具均可直接复用。
  */
 export function validateBotScript(raw: unknown, ctx?: ScriptValidateContext): ScriptValidateResult {
   const issues: ScriptLintIssue[] = [];

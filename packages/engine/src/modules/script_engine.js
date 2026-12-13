@@ -1,5 +1,4 @@
 /**
- * 脚本引擎 - 双模式（AI JSON / 玩家可视化）
  * 支持：顺序执行、条件判断（含 && || !）、循环、子脚本调用（带参数）、触发器、变量插值
  */
 const { goals } = require('mineflayer-pathfinder');
@@ -20,6 +19,7 @@ const SPAWN_TIMEOUT = 30000;
 const GUI_WAIT_MS = 800;
 const GUI_POLL_MS = 200;
 const GUI_MAX_WAIT = 5000;
+const GUI_RESPONSE_MS = 10000;
 const WAIT_UNTIL_POLL = 500;
 const MAX_TOTAL_STEPS = 100000;  // 单次脚本运行总步数上限（死循环保险）
 const scriptCleanups = new WeakMap();
@@ -327,7 +327,6 @@ module.exports = (botInstance) => {
         'interact',
         'click_slot',
         'close_gui',
-        'wait_gui_item',
         'find_and_click_slot',
         'deposit',
         'use_item',
@@ -337,7 +336,6 @@ module.exports = (botInstance) => {
         'mod_click',
         'mod_refresh',
         'dragoncore_key',
-        'dragoncore_wait_gui',
     ]);
 
     async function executeAction(rawStep, ctx) {
@@ -350,11 +348,14 @@ module.exports = (botInstance) => {
         if (GUI_INTENT_ACTIONS.has(action) && typeof botInstance.withAutoGui === 'function') {
             const label = `脚本：${ctx.name}`;
             const world = botInstance._worldEpoch;
-            botInstance.markAutoGuiIntent?.(label, 3500);
+            botInstance.markAutoGuiIntent?.(label, GUI_RESPONSE_MS);
+            const intent = botInstance._autoGuiIntent;
             try {
                 await botInstance.withAutoGui(label, () => ctx.aborted ? undefined : fn(step, ctx));
             } finally {
-                if (!ctx.aborted && world === botInstance._worldEpoch) botInstance.markAutoGuiIntent?.(label, 2500);
+                if (intent && intent === botInstance._autoGuiIntent && !ctx.aborted && world === botInstance._worldEpoch) {
+                    intent.until = Date.now() + GUI_RESPONSE_MS;
+                }
             }
             return;
         }

@@ -31,7 +31,6 @@ async function main(): Promise<void> {
       process.exit(1);
     }, 3000);
     const saved = botManager.shutdown();
-    activeEngine?.cancelAiRequests?.();
     const closed = activeEngine?.io.close();
     activeEngine?.server.closeIdleConnections?.();
     void Promise.allSettled([saved, closed]).then(async ([state, server]) => {

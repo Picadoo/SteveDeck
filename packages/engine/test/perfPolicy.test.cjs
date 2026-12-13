@@ -7,6 +7,7 @@ const {
     resolveViewDistance,
     effectiveChunkRadius,
     disabledMineflayerPlugins,
+    attachPlayerLookup,
     pruneDistantChunks,
     isChunkPruningIdle,
     computeChunkPruneLimit,
@@ -15,6 +16,42 @@ const {
 const BotInstance = require('../src/BotInstance');
 const mountCombat = require('../src/modules/combat');
 const mountScriptEngine = require('../src/modules/script_engine');
+
+test('TAB 延迟批量更新走已有 UUID 索引，缺失或过期时保留原查找和清理行为', () => {
+    let scans = 0;
+    const bot = {
+        players: {}, uuidToUsername: {},
+        _playerFromUUID(uuid) {
+            scans++;
+            return Object.values(this.players).find(player => player.uuid === uuid);
+        },
+    };
+    const original = bot._playerFromUUID;
+    const inst = { bot, cleanupHooks: [] };
+    attachPlayerLookup(inst);
+    for (let index = 0; index < 500; index++) {
+        const name = `User${index}`;
+        const uuid = `uuid${index}`;
+        bot.players[name] = { username: name, uuid };
+        bot.uuidToUsername[uuid] = name;
+    }
+    for (const player of Object.values(bot.players)) assert.equal(bot._playerFromUUID(player.uuid), player);
+    assert.equal(scans, 0);
+    bot.uuidToUsername.uuid1 = 'User2';
+    assert.equal(bot._playerFromUUID('uuid1'), bot.players.User1);
+    assert.equal(bot._playerFromUUID('absent'), undefined);
+    assert.equal(scans, 2);
+    bot.players = { New: { uuid: 'uuid1' } };
+    bot.uuidToUsername = { uuid1: 'New' };
+    assert.equal(bot._playerFromUUID('uuid1'), bot.players.New);
+    inst.cleanupHooks[0]();
+    assert.equal(bot._playerFromUUID, original);
+    attachPlayerLookup(inst);
+    const external = () => null;
+    bot._playerFromUUID = external;
+    inst.cleanupHooks[1]();
+    assert.equal(bot._playerFromUUID, external);
+});
 
 test('resolveViewDistance：默认收敛视距并尊重显式配置', () => {
     assert.equal(resolveViewDistance({}, {}), 4);

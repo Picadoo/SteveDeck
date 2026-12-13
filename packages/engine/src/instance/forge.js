@@ -6,6 +6,7 @@
 const path = require('path');
 const logger = require('../utils/logger');
 const { installForgeWorld } = require('./forgeWorld');
+const { serverStatus } = require('./serverStatus');
 
 // pnpm 下引擎不能直接 require 传递依赖；借 mineflayer 的解析路径拿到 minecraft-protocol（用其 ping 探测 Forge 模组表）。
 let _mcp = null;
@@ -314,52 +315,21 @@ module.exports.fml = { vInt, vStr, buildModList, parseModList, parseForgePing, d
 // ===== BotInstance mixin =====
 module.exports.mixin = {
     // 连接前快速 SLP ping 探测服务器是否为 Forge/FML 并提取模组表；ping 失败/超时返回 null（不误判也不阻塞连接）。
-    probeForgeServer() {
-        return new Promise((resolve) => {
-            let done = false;
-            let timer = null;
-            const finish = (v) => {
-                if (done) return;
-                done = true;
-                if (timer) { clearTimeout(timer); timer = null; }
-                resolve(v);
-            };
+    async probeForgeServer() {
+        try {
             const mc = getMcp();
-            if (!mc || typeof mc.ping !== 'function') return finish(null);
-            const wantVersion = this.config.version && this.config.version !== 'auto' ? this.config.version : undefined;
-            const baseOpts = {
-                host: this.config.host,
-                port: this.config.port || 25565,
-                closeTimeout: 4000,
-                noPongTimeout: 1000,
-                ...require('../utils/botProxy').proxyOptions(this._connectionProxy, this.config, () => !done),
-            };
-            const runPing = (withVersion) => {
-                const opts = withVersion && wantVersion ? { ...baseOpts, version: wantVersion } : { ...baseOpts };
-                const pingRequest = mc.ping(opts, (err, res) => {
-                    if (err || !res) return finish(null);
-                    const parsed = parseForgePing(res);
-                    const detectedVersion = detectPingVersion(res);
-                    const pingMeta = {};
-                    if (detectedVersion) pingMeta.detectedVersion = detectedVersion;
-                    if (typeof res.version?.name === 'string' && res.version.name) pingMeta.pingVersionName = res.version.name;
-                    if (typeof res.version?.protocol === 'number') pingMeta.pingProtocol = res.version.protocol;
-                    finish(Object.keys(pingMeta).length ? { ...parsed, ...pingMeta } : parsed);
-                });
-                pingRequest?.catch?.(() => {});
-            };
-            try {
-                timer = setTimeout(() => finish(null), 5000); // 超时兜底
-                timer.unref?.();
-                try {
-                    runPing(true);
-                } catch (_verErr) {
-                    // 用户填了 minecraft-data 不认识的版本串时回退默认协议版本再 ping
-                    if (wantVersion) runPing(false);
-                    else finish(null);
-                }
-            } catch (_e) { finish(null); }
-        });
+            if (!mc) return null;
+            const result = await serverStatus(this, mc);
+            if (!result) return null;
+            const parsed = parseForgePing(result);
+            const detectedVersion = detectPingVersion(result);
+            if (detectedVersion) parsed.detectedVersion = detectedVersion;
+            if (typeof result.version?.name === 'string' && result.version.name) parsed.pingVersionName = result.version.name;
+            if (typeof result.version?.protocol === 'number') parsed.pingProtocol = result.version.protocol;
+            return parsed;
+        } catch {
+            return null;
+        }
     },
 
     // 兼容旧调用：仅返回探测到的模组表（无则 null）。

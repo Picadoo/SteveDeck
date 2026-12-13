@@ -16,8 +16,7 @@ import { getOrCreateToken } from "./config/token";
 import { buildConnectionInfo } from "./net/connectionInfo";
 import { botManager } from "./botManager";
 import { registerHandlers } from "./api/handlers";
-import { buildObservation } from "./ai/observe";
-import { loadAiConfig, saveAiConfig } from "./ai/generate";
+import { buildObservation } from "./utils/observe";
 import { registerAiRoutes } from "./api/aiRoutes";
 import { loadNotifyConfig, saveNotifyConfig, sendNotification } from "./notify/webhook";
 import { registerTextureRoutes } from "./textures/icons";
@@ -58,7 +57,6 @@ function isLoopbackRemote(ip: string | undefined): boolean {
 
 export interface EngineHandle {
   app: express.Express;
-  cancelAiRequests?(): void;
   server: http.Server;
   io: IOServer;
   port: number;
@@ -73,7 +71,6 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
   const app = express();
   app.use(cors());
   app.use(createHttpCompressMiddleware());
-  app.use(express.json({ limit: "2mb" }));
 
   // 鉴权限流(CORE-6)：挂在所有「需要令牌」的 HTTP 路由前，按来源 IP 限速令牌尝试，
   // 给暴力猜令牌设上界。阈值放宽到 120/min——正常前端轮询(快照/感知/视角)远低于此，
@@ -99,6 +96,8 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
   // 鉴权路由统一守卫：先限流(挡爆破)再校验令牌。所有需令牌的 HTTP 端点都挂这一组，
   // 避免逐个路由漏挂限流（之前仅 /api/connection-info 有限流）。
   const authGuard: express.RequestHandler[] = [authLimiter, requireToken];
+  registerAiRoutes(app, authGuard);
+  app.use(express.json({ limit: "2mb" }));
 
   // 网页客户端检测（挂载在所有路由之后，见文件下方）：找得到 UI 构建产物则
   // 手机/平板浏览器打开 http://<引擎>:<端口>/ 即是完整客户端（零安装）。
@@ -220,7 +219,6 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
   // 版本就近回退（1.16.5/1.20.4 等无同名目录时不再全量 404）+ 命名规则管线（词序/结构后缀/颜色系等）。
   registerTextureRoutes(app);
 
-  // ===== AI 接口：感知世界状态 + 提交脚本 =====
   app.get("/api/observe/:id", authGuard, (req: Request, res: Response): void => {
     const obs = buildObservation(String(req.params.id));
     if (!obs) {
@@ -230,8 +228,6 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
     res.json(obs);
   });
 
-  // 主动探索：用背包里某个名字的物品打开 GUI，抓取完整内容后关闭，返回结构（AI 可据此搞清服务器定制菜单）。
-  // GET /api/explore/:id?item=自助菜单   或不带 item → 列出可探查的菜单候选物品
   app.post("/api/explore/:id", authGuard, async (req: Request, res: Response): Promise<void> => {
     const inst = botManager.getInstance(String(req.params.id));
     if (!inst) {
@@ -252,21 +248,6 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
     } catch (e: any) {
       res.status(400).json({ error: String(e?.message ?? e) });
     }
-  });
-
-  // AI 直连配置：key 只存引擎数据目录，读取永不回传明文（仅 hasKey）
-  app.get("/api/ai/config", authGuard, (_req: Request, res: Response): void => {
-    const c = loadAiConfig();
-    res.json({ baseUrl: c.baseUrl, model: c.model, hasKey: !!c.apiKey });
-  });
-  app.post("/api/ai/config", authGuard, (req: Request, res: Response): void => {
-    const b = req.body || {};
-    const saved = saveAiConfig({
-      baseUrl: typeof b.baseUrl === "string" ? b.baseUrl : undefined,
-      model: typeof b.model === "string" ? b.model : undefined,
-      apiKey: typeof b.apiKey === "string" ? b.apiKey : undefined,
-    });
-    res.json({ baseUrl: saved.baseUrl, model: saved.model, hasKey: !!saved.apiKey });
   });
 
   // ===== Webhook 挂机通知：死亡/被踢/掉线(放弃重连)/上线 推送到钉钉/飞书/企业微信/Discord/Server酱/Bark =====
@@ -330,14 +311,32 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
     res.json({ ok: true, packs: botManager.refreshRulePacks() });
   });
 
-  const cancelAiRequests = registerAiRoutes(app, authGuard);
-
   // ===== 网页客户端：UI 构建产物直接从引擎端口送出（注册在所有 API 路由之后，不抢路径）=====
   if (uiDist) {
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      let pathname: string;
+      try {
+        pathname = decodeURIComponent(req.path);
+      } catch {
+        res.sendStatus(400);
+        return;
+      }
+      if (/\.map$/i.test(pathname)) {
+        res.sendStatus(404);
+        return;
+      }
+      next();
+    });
     // 3D 视角图集与 Vite 哈希资源强缓存（30 天内 0 重复请求）
     app.use("/viewer", express.static(path.join(uiDist, "viewer"), { maxAge: "30d", immutable: true }));
     app.use("/assets", express.static(path.join(uiDist, "assets"), { maxAge: "30d", immutable: true }));
-    app.use(express.static(uiDist, { maxAge: "1h", index: "index.html" }));
+    app.use(express.static(uiDist, {
+      maxAge: "1h",
+      index: "index.html",
+      setHeaders(res, file) {
+        if (file.endsWith(".html")) res.setHeader("Cache-Control", "no-cache");
+      },
+    }));
     // SPA 回退：非 API/socket/贴图 的 GET+期望 HTML 请求一律回 index.html（刷新/深链不 404）。
     // 启动时读入内存缓存，避免每次页面刷新同步读盘（express5 sendFile 对绝对路径有怪异 NotFound）。
     const indexHtmlPath = path.join(uiDist, "index.html");
@@ -355,7 +354,7 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
       if (!String(req.headers.accept || "").includes("text/html")) return next();
       try {
         const html = cachedIndexHtml ?? fs.readFileSync(indexHtmlPath);
-        res.type("html").send(html);
+        res.set("Cache-Control", "no-cache").type("html").send(html);
       } catch {
         next();
       }
@@ -446,5 +445,5 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
 
   botManager.startAll();
 
-  return { app, server, io, port, token, cancelAiRequests };
+  return { app, server, io, port, token };
 }

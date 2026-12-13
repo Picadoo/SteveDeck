@@ -1,6 +1,7 @@
 const Vec3 = require('vec3');
 const { createTaskRun, watchWorld, clearOwnedGoal, manualKeyHeld } = require('../utils/taskRun');
 const { ensureMonitorKey } = require('../utils/monitorParse');
+const { entityList } = require('../utils/entityList');
 const initialKills = () => 0;
 
 module.exports = (botInstance) => {
@@ -184,7 +185,7 @@ module.exports = (botInstance) => {
         if (!bot.entity) return [];
         const radius = botInstance.mobHunterTask.playerDetectRadius;
         const out = [];
-        for (const e of Object.values(bot.entities)) {
+        for (const e of entityList(bot.entities)) {
             if (e.type !== 'player' || e.username === bot.username) continue;
             try {
                 if (bot.entity.position.distanceTo(e.position) <= radius) out.push(e);
@@ -326,7 +327,7 @@ module.exports = (botInstance) => {
         const maxDistance = task.singleTargetFocus ? 64 : 32;
         const myPos = bot.entity.position;
 
-        const entities = Object.values(bot.entities);
+        const entities = entityList(bot.entities);
         const terms = targetTerms();
         const players = [];
         const candidates = [];
@@ -501,7 +502,7 @@ module.exports = (botInstance) => {
         const nowHurt = Date.now();
         if (nowHurt - playerCacheAt >= PLAYER_CACHE_TTL) {
             playerCacheAt = nowHurt;
-            playerCache = Object.values(bot.entities).filter(
+            playerCache = entityList(bot.entities).filter(
                 (e) => e.type === 'player' && e.username !== bot.username && e.position,
             );
         }

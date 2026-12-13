@@ -170,6 +170,10 @@ function getAllRulePacks() {
   return [...ensureCache().values()].map((e) => e.pack);
 }
 
+function hasRulePacks() {
+  return ensureCache().size > 0;
+}
+
 function getRulePack(id) {
   const entry = ensureCache().get(String(id || ""));
   return entry ? entry.pack : null;
@@ -289,6 +293,7 @@ module.exports = {
   reloadRulePacks,
   listRulePacks,
   getAllRulePacks,
+  hasRulePacks,
   getRulePack,
   getRulePackRev,
   saveRulePack,

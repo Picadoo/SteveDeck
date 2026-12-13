@@ -82,19 +82,21 @@ function attachPacketFilter(inst) {
     if (client._stevedeckPacketFiltered) return () => {};
 
     const origEmit = client.emit;
+    let owner = inst;
     client._stevedeckPacketFiltered = true;
-    client.emit = function filteredEmit(...args) {
-        if (shouldDropClientPacket(inst, args[0], args[1])) {
+    function filteredEmit(...args) {
+        if (shouldDropClientPacket(owner, args[0], args[1])) {
             return false;
         }
         return origEmit.apply(this, args);
-    };
+    }
+    client.emit = filteredEmit;
 
     const detach = () => {
-        if (client._stevedeckPacketFiltered) {
-            client.emit = origEmit;
-            delete client._stevedeckPacketFiltered;
-        }
+        if (!owner) return;
+        owner = null;
+        if (client.emit === filteredEmit) client.emit = origEmit;
+        delete client._stevedeckPacketFiltered;
     };
     inst.cleanupHooks = inst.cleanupHooks || [];
     inst.cleanupHooks.push(detach);

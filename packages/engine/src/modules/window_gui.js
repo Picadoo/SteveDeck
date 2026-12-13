@@ -282,8 +282,6 @@ module.exports = (botInstance) => {
     return false;
   };
 
-  // 【AI 主动探索】用背包里某个名字的物品打开 GUI，抓取完整内容后关闭，返回结构。
-  // 让 AI/用户无需逐个手点就能搞清服务器定制菜单里有什么（物品名/lore/槽位）——主动探查而非被动观察。
   botInstance.exploreMenuItem = async (keyword, opts = {}) => {
     if (!current()) throw new Error("连接已失效");
     const run = async () => {
@@ -306,6 +304,7 @@ module.exports = (botInstance) => {
           bot.once("windowOpen", onOpen);
           openTimer = setTimeout(() => operation.cancel("使用后未弹出界面（可能不是菜单物品，或服务器有延迟）"), timeout);
         });
+        if (opts.keep) botInstance.markManualGuiIntent?.(timeout);
         let [win] = await operation.wait(Promise.all([opened, bot.activateItem()]));
         clearTimeout(openTimer);
         const checkWindow = () => {
@@ -333,6 +332,7 @@ module.exports = (botInstance) => {
           const onNext = (next) => { win = next; };
           bot.once("windowOpen", onNext);
           try {
+            if (opts.keep) botInstance.markManualGuiIntent?.();
             await operation.wait(botInstance.clickWindowSlot(slot, 0, 0, win.id, true));
             await operation.delay(500);
           } finally {
@@ -364,7 +364,6 @@ module.exports = (botInstance) => {
     return run();
   };
 
-  // 【AI 主动探索】列出背包里疑似「菜单/可右键打开」的物品（有自定义名），作为探查候选。
   botInstance.listMenuCandidates = () => {
     try {
       return bot.inventory
@@ -407,7 +406,7 @@ module.exports = (botInstance) => {
   };
 
   // 打开坐标处容器：先寻路靠近再开
-  botInstance.openContainerAt = async (x, y, z) => {
+  botInstance.openContainerAt = async (x, y, z, opts = {}) => {
     if (!current()) throw new Error("连接已失效");
     const world = botInstance._worldEpoch;
     const initialWindow = bot.currentWindow;
@@ -428,6 +427,7 @@ module.exports = (botInstance) => {
     }
     const operation = beginOperation(12000, "打开容器超时（12 秒），可能距离过远或该方块不可交互");
     try {
+      if (opts?.manual) botInstance.markManualGuiIntent?.(12000);
       const win = await operation.wait(bot.openContainer(block));
       if (!liveWindow(win)) throw new Error("容器窗口已切换或关闭");
       return serializeCurrent(win);
@@ -465,7 +465,10 @@ module.exports = (botInstance) => {
     if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; } // 取消即将发出的关闭：换子菜单不闪烁
     windowWorlds.set(win, botInstance._worldEpoch);
     if (pendingClick && !pendingClick.active()) pendingClick.cancel();
-    activeWinAutomatedBy = resolveAutoSource();
+    if (boundWin !== win) {
+      activeWinAutomatedBy = resolveAutoSource();
+      botInstance._manualGuiUntil = 0;
+    }
     bindWindow(win);
     emit(ServerEvents.WINDOW_OPEN, { window: serializeCurrent(win) });
     botInstance.io.to(botInstance._room).to("admin").emit("log", {

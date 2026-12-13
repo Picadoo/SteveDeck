@@ -1,11 +1,10 @@
 import { botManager } from "../botManager";
-import type { BotConfig, RulePack, WindowState } from "@mcbot/protocol";
-import type { BotInstance } from "../types/botInstance";
-import { maxHealthOf } from "../utils/botStats";
-import { safeText } from "./safety";
+import { maxHealthOf } from "./botStats";
+import { safeText } from "./safeText";
+import type { Observation } from "@mcbot/protocol";
 
 // 物品/装备摘要助手（CJS 工具，引擎以 require 复用）
-const { itemBrief, enchantNames, customName } = require("../utils/items");
+const { itemBrief, enchantNames, customName } = require("./items");
 
 /** 其他实体（怪/NPC/Boss）当前血量：优先 entity.health，否则按注册表/下标从元数据取。取不到返回 null */
 function entityHealth(bot: any, e: any): number | null {
@@ -86,6 +85,36 @@ function txtC(v: any): string | null {
     /* ignore */
   }
   return null;
+}
+
+type TabPlayer = { username?: string; listed?: boolean | number; displayName?: unknown };
+type TabTeam = { displayName?: (username: string) => unknown };
+
+function tabPlayers(
+  players: Record<string, TabPlayer> | undefined,
+  teams: Record<string, TabTeam> | undefined,
+  clean: (text: string) => string,
+): NonNullable<Observation["playersDisplay"]> {
+  const rows: NonNullable<Observation["playersDisplay"]> = [];
+  if (!players) return rows;
+  for (const key in players) {
+    if (!Object.hasOwn(players, key)) continue;
+    const player = players[key];
+    const username = player?.username;
+    if (typeof username !== "string" || !username.trim() || player.listed === false || player.listed === 0) continue;
+    const name = clean(username);
+    let display = null;
+    try {
+      display = txtC(player.displayName);
+      if (!display || display === username || !display.replace(/§./g, "").trim()) {
+        display = txtC(teams?.[username]?.displayName?.(username));
+      }
+    } catch {
+      display = null;
+    }
+    rows.push({ name, display: display && display !== username ? clean(display) : name });
+  }
+  return rows;
 }
 
 /** 取实体的自定义名牌（去色码），无则 null */
@@ -246,42 +275,7 @@ function addNearest<Item extends { distance: number }>(items: Item[], item: Item
   if (items.length > limit) items.pop();
 }
 
-function promptActions(inst: BotInstance, cfg: BotConfig, clean: (value: unknown) => string) {
-  const gui: { slot: number; name: string }[] = [];
-  const ruleActions: { kind: string; label: string }[] = [];
-  const labelOf = (value: unknown) => {
-    const text = clean(value).replace(/§./g, "").trim();
-    if (!text || text === "[已隐藏]" || text.length > 64 || /[\/\\@:\r\n]/.test(text)) return "";
-    return text;
-  };
-  try {
-    const window: WindowState | null = inst.getWindow?.();
-    if (window && Array.isArray(window.slots)) {
-      const size = window.inventoryStart ?? (window.slots.length > 36 ? window.slots.length - 36 : window.slots.length);
-      for (let index = 0; index < Math.min(size, window.slots.length, 90) && gui.length < 12; index++) {
-        const item = window.slots[index];
-        const name = labelOf(item?.name);
-        if (name) gui.push({ slot: index, name });
-      }
-    }
-  } catch {}
-  try {
-    const { resolveRulePacksForBot } = require("../rulePacks/store");
-    const active: RulePack[] = resolveRulePacksForBot(cfg);
-    for (const pack of active) {
-      for (const action of pack.quickActions || []) {
-        if (!["script", "cmd", "mod_key"].includes(action.kind)) continue;
-        const label = labelOf(action.label);
-        if (label) ruleActions.push({ kind: action.kind, label });
-        if (ruleActions.length === 12) break;
-      }
-      if (ruleActions.length === 12) break;
-    }
-  } catch {}
-  return { ...(gui.length && { gui }), ...(ruleActions.length && { ruleActions }) };
-}
-
-export function buildObservation(id: string, forPrompt = false): any {
+export function buildObservation(id: string): any {
   const inst = botManager.getInstance(id);
   const cfg = botManager.getConfig(id);
   if (!cfg) return null;
@@ -291,7 +285,7 @@ export function buildObservation(id: string, forPrompt = false): any {
   // biome-ignore lint/complexity/useOptionalChain: 换成 bot?.entity 会断掉 TS 的别名收窄链（inst 变 possibly undefined）
   const online = !!(inst && bot && bot.entity);
   const secrets = [cfg.loginPassword || "", inst?.config?.password || "", cfg.host];
-  const clean = (text: unknown) => safeText(typeof text === "string" ? text : "", forPrompt ? 160 : 512, secrets);
+  const clean = (text: unknown) => safeText(typeof text === "string" ? text : "", 512, secrets);
   const locations = inst?.savedLocations || cfg.settings?.savedLocations || [];
 
   const obs: any = {
@@ -301,8 +295,8 @@ export function buildObservation(id: string, forPrompt = false): any {
     inventorySlots: { total: 36, empty: 36, used: 0 },
     nearbyPlayers: [],
     nearbyEntities: [],
-    recentChat: forPrompt ? [] : botManager.getRecentChat(id).slice(-20).map(clean),
-    recentOps: forPrompt ? [] : botManager.getRecentOps(id).slice(-20).map(clean),
+    recentChat: botManager.getRecentChat(id).slice(-20).map(clean),
+    recentOps: botManager.getRecentOps(id).slice(-20).map(clean),
     modules: inst
       ? {
           combat: !!inst.combatConfig?.enabled,
@@ -313,14 +307,13 @@ export function buildObservation(id: string, forPrompt = false): any {
           runningScript: inst._runningScript?.name || (inst._customJs ? `JS:${inst._customJs.name}` : null),
         }
       : {},
-    savedLocations: locations.slice(0, forPrompt ? 24 : 128).map((location) => ({
+    savedLocations: locations.slice(0, 128).map((location) => ({
       id: location.id, name: clean(location.name), x: location.x, y: location.y, z: location.z,
       dimension: location.dimension, stepCount: location.steps?.length ?? 0,
     })),
   };
 
   if (!online) return obs;
-  if (forPrompt) Object.assign(obs, promptActions(inst, cfg, clean));
 
   const pos = bot.entity.position;
   const r1 = (v: number) => Math.round(v * 10) / 10;
@@ -352,7 +345,7 @@ export function buildObservation(id: string, forPrompt = false): any {
       legs: itemBrief(slots[7]),
       feet: itemBrief(slots[8]),
     },
-    equipmentDurability: forPrompt ? undefined : {
+    equipmentDurability: {
       mainHand: durabilityPct(bot.heldItem),
       offHand: durabilityPct(slots[45]),
       head: durabilityPct(slots[5]),
@@ -383,7 +376,7 @@ export function buildObservation(id: string, forPrompt = false): any {
         name: isRenamed ? `${custom}(${it.name})` : custom || it.displayName || it.name,
         count: it.count,
         enchants: enchantNames(it),
-        durabilityPct: forPrompt ? undefined : durabilityPct(it),
+        durabilityPct: durabilityPct(it),
       };
     });
     // slot 9-44 = main inventory (36 slots)
@@ -407,11 +400,11 @@ export function buildObservation(id: string, forPrompt = false): any {
       if (!Number.isFinite(d) || d > 48 || e.type === "object" || e.type === "orb" || e.type === "other") continue;
       const custom = clean(entityCustomName(e));
       if (e.name === "armor_stand" || /armor.?stand/i.test(String(e.name || e.kind || ""))) {
-        if (custom && !forPrompt) addNearest(holograms, { text: custom, distance: r1(d), pos: floorPos(e.position) }, 12);
+        if (custom) addNearest(holograms, { text: custom, distance: r1(d), pos: floorPos(e.position) }, 12);
         continue;
       }
-      const hp = forPrompt ? null : entityHealth(bot, e);
-      const maxHp2 = forPrompt ? null : entityMaxHealth(e);
+      const hp = entityHealth(bot, e);
+      const maxHp2 = entityMaxHealth(e);
       const item = {
         type: e.type,
         entityId: e.id,
@@ -452,13 +445,13 @@ export function buildObservation(id: string, forPrompt = false): any {
           maxHealth: item.maxHealth,
           distance: item.distance,
           pos: item.pos,
-        }, forPrompt ? 8 : 64);
+        }, 64);
       } else {
         if (item.hostile) {
           hostileCount++;
           if (!nearest || item.distance < nearest.distance) nearest = { name: item.name, distance: item.distance };
         }
-        addNearest(others, item, forPrompt ? 10 : 20);
+        addNearest(others, item, 20);
       }
     }
     obs.nearbyEntities = others;
@@ -467,7 +460,7 @@ export function buildObservation(id: string, forPrompt = false): any {
 
     // 附近告示牌：16 格内扫 sign 方块读文字（路牌/规则牌/传送说明是 RPG 服的重要信息源）。
     // 性能优化：① 用预计算的数值 ID 数组走 palette 快路径；② 同整数坐标 15s 内复用缓存，静止挂机 0 开销。
-    if (!forPrompt) try {
+    try {
       const fp = floorPos(pos);
       const posKey = `${inst._connEpoch}:${inst._worldEpoch}:${bot.game?.dimension}:${fp.x},${fp.y},${fp.z}`;
       const nowMs = Date.now();
@@ -494,7 +487,7 @@ export function buildObservation(id: string, forPrompt = false): any {
     /* ignore */
   }
 
-  if (!forPrompt) try {
+  try {
     const sb = inst.getScoreboard?.();
     if (sb && (sb.items?.length || sb.sidebar?.length)) {
       const rows = (items: any[]) => items.slice(0, 20).map((item) => (
@@ -512,7 +505,7 @@ export function buildObservation(id: string, forPrompt = false): any {
     /* ignore */
   }
 
-  if (!forPrompt) try {
+  try {
     const tl = bot.tablist || {};
     const bars = Object.values(bot.bossBars || {})
       .slice(0, 16)
@@ -533,21 +526,7 @@ export function buildObservation(id: string, forPrompt = false): any {
     /* ignore */
   }
 
-  try {
-    if (!forPrompt) {
-      obs.playersDisplay = [];
-      for (const key in bot.players) {
-        const player = bot.players[key];
-        const display = clean(txtC(player?.displayName));
-        if (player?.username && display && display !== player.username) {
-          obs.playersDisplay.push({ name: player.username, display });
-          if (obs.playersDisplay.length === 12) break;
-        }
-      }
-    }
-  } catch {
-    /* ignore */
-  }
+  obs.playersDisplay = tabPlayers(bot.players, bot.teamMap, clean);
 
   try {
     obs.environment = {
@@ -577,8 +556,6 @@ export function buildObservation(id: string, forPrompt = false): any {
     const isRenamed = mh?.name && mh?.id && mh.name.toLowerCase().replace(/ /g, "_") !== String(mh.id).toLowerCase();
     const held = mh ? `手持${isRenamed ? `${clip(mh.name, 24)}(${mh.id})` : mh.name || mh.id}` : "";
     // summary 只放核心生存状态（一行看清死不死、危不危险、能不能继续挂）。
-    // 计分板/Boss栏/HUD/actionbar 在 JSON 的 serverText/scoreboard 里已经有完整数据，
-    // 不往 summary 里塞——AI 读 JSON 结构化数据比读一坨挤在一行的文字准确得多。
     obs.summary = [
       env ? `${env.timeOfDay}${env.raining ? "·雨" : ""}` : "",
       `生命${s.healthPct ?? "?"}% 饱食${s.food}`,

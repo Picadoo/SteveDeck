@@ -8,6 +8,7 @@ import {
   type BotSummary,
   type DataBundle,
   type LogLine,
+  type SavedLocationSummary,
   ServerEvents,
 } from "@mcbot/protocol";
 import {
@@ -32,6 +33,7 @@ import {
 import { DailyOnlineTracker } from "./utils/dailyOnline";
 import { SessionLogTracker } from "./utils/sessionLog";
 import { maxHealthOf } from "./utils/botStats";
+import { cancelAutomaticReconnect } from "./instance/reconnectQueue";
 
 import type { BotInstance, BotInstanceCtor } from "./types/botInstance";
 
@@ -43,6 +45,7 @@ const { getServerAdapter } = require("./adapters");
 const { validateAuthCommandTemplate } = require("./utils/chatSafety");
 const {
   getAllRulePacks,
+  hasRulePacks,
   getRulePackRev,
   reloadRulePacks: reloadRulePackStore,
   resolveRulePacksForBot,
@@ -133,6 +136,28 @@ export function sanitizeSavedLocations(v: unknown): any[] | undefined {
     out.push(cleaned);
   }
   return out;
+}
+
+function summarizeLocations(locations?: any[]): SavedLocationSummary[] {
+  if (!Array.isArray(locations) || !locations.length) return [];
+  const result = new Array<SavedLocationSummary>(locations.length);
+  let count = 0;
+  for (const location of locations) {
+    if (!location || typeof location !== "object" || !Number.isFinite(Number(location.x)) ||
+        !Number.isFinite(Number(location.y)) || !Number.isFinite(Number(location.z))) continue;
+    result[count++] = {
+      id: location.id,
+      name: location.name,
+      x: location.x,
+      y: location.y,
+      z: location.z,
+      dimension: location.dimension,
+      command: location.command,
+      stepCount: Array.isArray(location.steps) ? location.steps.length : 0,
+    };
+  }
+  if (count !== locations.length) result.length = count;
+  return result;
 }
 
 // API-7：settings 白名单。客户端传入的 settings 不再「整对象浅 spread 原样并入并落盘」，
@@ -636,6 +661,7 @@ class BotManager {
   // 从而支持同一用户名挂在不同服务器（addBot 允许同名不同 host）。
   private makeBroadcaster(botId?: string): EmitChain {
     const self = this;
+    const statusRoute = botId ? { _bid: botId } : undefined;
     const chain: EmitChain = {
       hasClients: () => self.hasClients(),
       to: () => chain,
@@ -706,9 +732,8 @@ class BotManager {
         }
         // 无人连接时的无损短路：跳过 status/模块透传的 BotSummary 构造与 Socket.IO 序列化/派发。
         if (!hasWatchers) return;
-        const p =
-          botId && payload && typeof payload === "object" ? { ...payload, _bid: botId } : payload;
-        const t = self.translate(event, p);
+        const bound = botId && payload && typeof payload === "object";
+        const t = event === "status" ? self.translate(event, bound ? statusRoute : payload) : null;
         if (t) self.io.emit(t.event, t.payload);
         else {
           // 防漂移护栏：透传事件必须是 UI 已知消费的（engine.ts 监听清单）。
@@ -719,7 +744,7 @@ class BotManager {
             warnedPassthrough.add(event);
             logger.warn(`[broadcast] 透传了 UI 未知事件 "${event}"——若是新增事件请加入 PASSTHROUGH_EVENTS 白名单，否则它没有任何前端消费者`);
           }
-          self.io.emit(event, p); // 模块专属事件原样透传（Phase 4 UI 消费）
+          self.io.emit(event, bound ? { ...payload, _bid: botId } : payload); // 模块专属事件原样透传（Phase 4 UI 消费）
         }
       },
       // 借真实 IOServer 暴露连接数：广播壳本身不持连接，hasWatchers() 据此判断「是否有人在看」。
@@ -757,11 +782,16 @@ class BotManager {
   }
 
   buildSnapshot(): BotSummary[] {
-    return this.configs.map((c) => this.buildSummary(c));
+    if (this.configs.length < 2) return this.configs.map((cfg) => this.buildSummary(cfg));
+    if (!hasRulePacks()) return this.configs.map((cfg) => this.summarize(cfg));
+    const revisions = new Map<string, string>();
+    return this.configs.map((cfg) => this.summarize(cfg, resolveRulePacksForBot(cfg), revisions));
   }
 
   private isReconnecting(inst: BotInstance | undefined, online: boolean): boolean {
-    return !!inst && inst.reconnectAttempts > 0 && !online && !inst.isExplicitlyQuitting && !inst._fatalReason;
+    return !!inst && !online && !inst.isExplicitlyQuitting && !inst.destroyed && !inst._fatalReason &&
+      inst.config.settings?.autoReconnect !== false && inst._reconnectMode !== "exhausted" &&
+      (inst.reconnectAttempts > 0 || !!inst._reconnectMode);
   }
 
   healthCounts(): { total: number; online: number; reconnecting: number } {
@@ -776,23 +806,34 @@ class BotManager {
   }
 
   buildSummary(cfg: BotConfig): BotSummary {
+    return this.summarize(cfg, resolveRulePacksForBot(cfg));
+  }
+
+  private summarize(
+    cfg: BotConfig,
+    packs?: { id: string; name: string }[],
+    revisions?: Map<string, string>,
+  ): BotSummary {
     const inst = this.bots.get(cfg.id);
     const bot = inst?.bot;
     // 显式带上 inst：TS 靠这个别名条件把后文的 inst 收窄为非空（bot 存在必然 inst 存在）
     // biome-ignore lint/complexity/useOptionalChain: 换成 bot?.entity 会断掉 TS 的别名收窄链（inst 变 possibly undefined）
     const online = !!(inst && bot && bot.entity);
     this.dailyOnline.syncOne(cfg.id, online);
-    const activeRulePacks = resolveRulePacksForBot(cfg).map((p: any) => ({
-      id: p.id,
-      name: p.name,
-      rev: getRulePackRev(p.id),
-    }));
+    const activeRulePacks = packs?.length ? packs.map(({ id, name }) => {
+      let rev = revisions?.get(id);
+      if (rev === undefined) {
+        rev = getRulePackRev(id) as string;
+        revisions?.set(id, rev);
+      }
+      return { id, name, rev };
+    }) : undefined;
     return {
       id: cfg.id,
       username: cfg.username,
       host: cfg.host,
       serverAdapter: getServerAdapter(cfg)?.summary?.(cfg),
-      ...(activeRulePacks.length ? { activeRulePacks } : {}),
+      ...(activeRulePacks && { activeRulePacks }),
       connEpoch: inst?._connEpoch || 0,
       // 在线时报真实协商版本（auto 模式下 cfg.version 只是 "auto"，贴图地址等要用真版本）
       version: (online && bot.version) || (cfg.version !== "auto" ? cfg.version : undefined),
@@ -836,18 +877,7 @@ class BotManager {
       fatalReason: (inst?._fatalReason) || null,
       // 瘦身：summary 只带地点元信息（列表展示用），完整 steps 在编辑/录制时经 ack 单独获取——
       // 移动中每 2s 一次的 BOT_STATUS 若携带录制好的到达脚本（可达数 KB/地点）纯属重复广播。
-      savedLocations: ((inst?.savedLocations || cfg.settings?.savedLocations || []) as any[])
-        .filter((l: any) => l && typeof l === "object" && Number.isFinite(Number(l.x)) && Number.isFinite(Number(l.y)) && Number.isFinite(Number(l.z)))
-        .map((l: any) => ({
-          id: l.id,
-          name: l.name,
-          x: l.x,
-          y: l.y,
-          z: l.z,
-          dimension: l.dimension,
-          command: l.command,
-          stepCount: Array.isArray(l.steps) ? l.steps.length : 0,
-        })),
+      savedLocations: summarizeLocations(inst?.savedLocations || cfg.settings?.savedLocations),
     };
   }
 
@@ -1017,7 +1047,11 @@ class BotManager {
   refreshRulePacks(): any[] {
     const list = reloadRulePackStore();
     this.eachInstance((inst) => inst.reloadRulePacks?.());
-    this.io?.emit(ServerEvents.BOTS_SNAPSHOT, { bots: this.buildSnapshot() });
+    if (this.io && this.hasClients()) {
+      this.io.emit(ServerEvents.BOTS_SNAPSHOT, { bots: this.buildSnapshot() });
+    } else if (this.io) {
+      for (const { id } of this.configs) this.dailyOnline.syncOne(id, !!this.bots.get(id)?.bot?.entity);
+    }
     return list;
   }
 
@@ -1118,7 +1152,7 @@ class BotManager {
     }
     this.dailyOnline.remove(id);
     this.flushDailyOnline();
-    this.io.emit(ServerEvents.BOT_DELETED, { id });
+    if (this.hasClients()) this.io.emit(ServerEvents.BOT_DELETED, { id });
     return true;
   }
 
@@ -1240,6 +1274,7 @@ class BotManager {
       had.config.settings = cfg.settings;
       had.refreshScheduler?.();
       had.maxReconnectAttempts = cfg.settings.maxReconnectAttempts ?? 0;
+      if (cfg.settings.autoReconnect === false) cancelAutomaticReconnect(had);
       if (!!cfg.settings.allowDig !== !!previousSettings?.allowDig) had.applyMovements?.();
     }
     if (had && reconnect) {

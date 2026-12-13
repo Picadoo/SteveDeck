@@ -35,6 +35,7 @@ function loadBotProxy(id) {
 function proxyOptions(profile, destination, isCurrent = () => true, connected = () => {}) {
     if (!profile) return {};
     return { connect(client) {
+        const started = Date.now();
         let ended = false;
         const onEnd = () => { ended = true; };
         client.once('end', onEnd);
@@ -46,7 +47,8 @@ function proxyOptions(profile, destination, isCurrent = () => true, connected = 
             socket.setKeepAlive(true, 15000);
             socket.setNoDelay(true);
             client.setSocket(socket);
-            connected({ type: 'socks5', endpoint: `${profile.host}:${profile.port}`, connectedAt: Date.now() });
+            const connectedAt = Date.now();
+            connected({ type: 'socks5', endpoint: `${profile.host}:${profile.port}`, connectedAt, handshakeMs: Math.max(0, connectedAt - started) });
             client.emit('connect');
         }).catch(error => {
             if (ended || !isCurrent()) return;

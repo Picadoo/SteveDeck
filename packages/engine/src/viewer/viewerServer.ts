@@ -4,6 +4,7 @@ import type { Express, Request, Response } from "express";
 import type { Server as IOServer } from "socket.io";
 import type { HandshakeAuth } from "@mcbot/protocol";
 import { botManager } from "../botManager";
+import { entityList } from "../utils/entityList";
 import { getVersionVisualMap } from "./blockVisuals";
 import { canSendViewerData, ViewerChunks } from "./viewerChunks";
 import { createEntitySyncState, round2, round3, syncViewerEntities, type EntitySyncState } from "./entitySync";
@@ -398,7 +399,7 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
 
       // 视距内实体（以方圆 viewDistance*16 + 12 格为界，极省带宽）
       const maxDistSq = (s.viewDistance * 16 + 12) ** 2;
-      const rawEntities = Object.values(s.bot.entities || {}) as any[];
+      const rawEntities = entityList(s.bot.entities || {});
       const { added, moved, removed } = syncViewerEntities(
         s.entitySync,
         rawEntities,

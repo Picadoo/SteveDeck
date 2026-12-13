@@ -1,5 +1,8 @@
 // 状态推送与观众门控（从 BotInstance.js 抽出）：
-// updateStatus 每 2s 由 statusTimer 驱动；签名去重 + 30s 保活 + 无人观看跳过广播。
+
+function sameNumber(previous, current) {
+    return previous === current || (Number.isNaN(previous) && Number.isNaN(current));
+}
 
 module.exports.mixin = {
     // MODB-11：是否有客户端在「看」这个 bot——给周期性重活(背包NBT/计分板/监听推送)做门控，
@@ -51,9 +54,8 @@ module.exports.mixin = {
         const ping = typeof this.bot.player?.ping === 'number' ? this.bot.player.ping : null;
         // 变化检测：坐标取整+生命+饥饿+等级+延迟(25ms 桶)+全模块激活态+地点数作签名。
         // 静止挂机时避免每 2s 空推；无变化时最多 30s 保活推一次，不影响前端在线显示。
-        const pingBucket = ping == null ? 'x' : Math.round(ping / 25);
+        const pingBucket = ping == null ? null : Math.round(ping / 25);
         const cc = this.combatConfig;
-        const ccSig = `${cc.enabled ? 1 : 0}/${cc.range}/${cc.maxTargets}/${cc.antiKb ? 1 : 0}/${cc.attackPlayers ? 1 : 0}/${cc.attackMobs ? 1 : 0}`;
         const modBits =
             (this.fishingActive ? 1 : 0) |
             (this.autoMineTask?.active ? 2 : 0) |
@@ -62,15 +64,35 @@ module.exports.mixin = {
             (this.followTask?.active ? 16 : 0) |
             (this.trashCleanerTask?.active ? 32 : 0) |
             (this.autoChatTask?.active ? 64 : 0) |
-            (this.playerWatchTask?.active ? 128 : 0);
+            (this.playerWatchTask?.active ? 128 : 0) |
+            (cc.enabled ? 256 : 0) |
+            (cc.antiKb ? 512 : 0) |
+            (cc.attackPlayers ? 1024 : 0) |
+            (cc.attackMobs ? 2048 : 0);
         const scriptName = this._runningScript?.name || (this._customJs ? `JS:${this._customJs.name}` : '');
         const schedules = this.config.settings?.schedules;
         const schedulesLen = Array.isArray(schedules) ? schedules.length : 0;
-        const modSig = `${ccSig}|${modBits}|${scriptName}|${this.config.settings?.reconnectDelay || 5}|${schedulesLen}`;
-        const sig = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}|${Math.round(this.bot.health)}|${Math.round(this.bot.food)}|${this.bot.experience?.level || 0}|${pingBucket}|${this.savedLocations.length}|${modSig}`;
+        const reconnectDelay = this.config.settings?.reconnectDelay || 5;
+        const locationsLen = this.savedLocations.length;
+        const x = Math.floor(pos.x);
+        const y = Math.floor(pos.y);
+        const z = Math.floor(pos.z);
+        const health = Math.round(this.bot.health);
+        const food = Math.round(this.bot.food);
+        const level = this.bot.experience?.level || 0;
         const now = Date.now();
-        if (sig === this._lastStatusSig && now - this._lastStatusEmitAt < 30000) return;
-        this._lastStatusSig = sig;
+        const lastSig = this._lastStatusSig;
+        if (lastSig && now - this._lastStatusEmitAt < 30000 &&
+            sameNumber(lastSig.x, x) && sameNumber(lastSig.y, y) && sameNumber(lastSig.z, z) &&
+            sameNumber(lastSig.health, health) && sameNumber(lastSig.food, food) && lastSig.level === level &&
+            sameNumber(lastSig.pingBucket, pingBucket) && lastSig.locationsLen === locationsLen &&
+            lastSig.modBits === modBits && lastSig.range === cc.range && lastSig.maxTargets === cc.maxTargets &&
+            lastSig.scriptName === scriptName && lastSig.reconnectDelay === reconnectDelay &&
+            lastSig.schedulesLen === schedulesLen) return;
+        this._lastStatusSig = {
+            x, y, z, health, food, level, pingBucket, locationsLen, modBits,
+            range: cc.range, maxTargets: cc.maxTargets, scriptName, reconnectDelay, schedulesLen,
+        };
         this._lastStatusEmitAt = now;
         this.io.to(this._room).to('admin').emit('status', {
             user: this.config.username,

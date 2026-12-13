@@ -1,7 +1,7 @@
 import type { Socket } from "socket.io";
 import { ClientCommands } from "@mcbot/protocol";
-import { inspectScript, requireRunnable, saveLibraryScript, scriptKey, startCheckedScript } from "../ai/scripts";
-import { publicError } from "../ai/safety";
+import { prepareScriptForSave, requireRunnable, scriptErrorMessage, scriptKey } from "../utils/scriptValidation";
+import { safeText } from "../utils/safeText";
 import { botManager } from "../botManager";
 import { type Ack, ok, fail } from "./ack";
 
@@ -34,10 +34,14 @@ export function registerScriptHandlers(socket: Socket): void {
 
   socket.on(ClientCommands.SCRIPT_SAVE, (payload: { script: unknown }, ack?: Ack) => {
     try {
-      const { warnings } = saveLibraryScript(payload?.script, false);
+      const lib = botManager.loadScripts();
+      const { script, warnings } = prepareScriptForSave(payload?.script, Object.keys(lib));
+      lib[script.name] = script;
+      botManager.saveScripts(lib);
+      botManager.eachInstance((inst) => inst.preloadScripts?.(lib));
       ack?.(ok({ warnings }));
     } catch (error) {
-      ack?.(fail(publicError(error, "保存脚本失败")));
+      ack?.(fail(scriptErrorMessage(error, "保存脚本失败")));
     }
   });
 
@@ -58,17 +62,20 @@ export function registerScriptHandlers(socket: Socket): void {
 
   socket.on(ClientCommands.SCRIPT_START, (payload: { id: string; name: string }, ack?: Ack) => {
     const inst = botManager.getInstance(payload?.id);
-    if (!inst?.tryStartScript) return ack?.(fail("机器人未在线或脚本引擎未就绪"));
+    if (!inst?.tryStartScript || !inst.bot?.entity || inst.destroyed || inst.isExplicitlyQuitting) {
+      return ack?.(fail("机器人未在线或脚本引擎未就绪"));
+    }
     const key = scriptKey(payload?.name);
     try {
       const lib = botManager.loadScripts();
       if (!key || !Object.hasOwn(lib, key)) return ack?.(fail("脚本不存在"));
-      requireRunnable(inspectScript({ ...lib[key], name: key }));
+      requireRunnable({ ...lib[key], name: key });
       inst.preloadScripts?.(lib);
-      const result = startCheckedScript(inst, key);
-      ack?.(result.success ? ok() : fail(result.error || "脚本启动失败"));
+      const result = inst.tryStartScript(key);
+      if (result?.success === true) return ack?.(ok());
+      ack?.(fail(safeText(result?.error || "脚本启动失败", 180, [inst.config?.password || ""])));
     } catch (error) {
-      ack?.(fail(publicError(error, "脚本启动失败")));
+      ack?.(fail(scriptErrorMessage(error, "脚本启动失败")));
     }
   });
 

@@ -10,4 +10,6 @@ execFileSync('cargo', ['build', '--release', '--offline', '--locked', '--target-
 const destination = path.join(__dirname, `${process.platform}-${process.arch}.node`);
 copyFileSync(path.join(__dirname, 'target', 'release', library), destination);
 const addon = require(destination);
-if (typeof addon !== 'function' || typeof addon.packSection !== 'function') throw new Error('Rust 模块加载失败');
+if (![addon, addon.packSection, addon.packWideSection, addon.deflateRaw].every(method => typeof method === 'function')) {
+    throw new Error('Rust 模块加载失败');
+}

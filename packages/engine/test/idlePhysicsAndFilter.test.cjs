@@ -240,6 +240,35 @@ test('packetFilter：原始包、心跳与自定义事件完整转发，动态�
     assert.equal(client.emit, original);
 });
 
+test('packetFilter：旧清理函数不撤销新过滤器，后挂载的 emit 包装继续工作', () => {
+    const bot = makeMockBot();
+    const client = bot._client;
+    const instance = makeInst(bot, { lite: true });
+    const first = attachPacketFilter(instance);
+    first();
+    const second = attachPacketFilter(instance);
+    let delivered = 0;
+    client.on('world_particles', () => delivered++);
+    first();
+    assert.equal(client.emit('world_particles', {}), false);
+    const filtered = client.emit;
+    const wrapped = function (...args) { return filtered.apply(this, args); };
+    client.emit = wrapped;
+    second();
+    second();
+    assert.equal(client.emit, wrapped);
+    assert.equal(client.emit('world_particles', {}), true);
+    const next = makeInst(bot, { lite: false });
+    const third = attachPacketFilter(next);
+    second();
+    assert.equal(client.emit('world_particles', {}), true);
+    next.config.settings.lite = true;
+    assert.equal(client.emit('world_particles', {}), false);
+    assert.equal(delivered, 2);
+    third();
+    assert.equal(client.emit, wrapped);
+});
+
 test('packetFilter：lite 假人过滤高频他者实体包（含 metadata/velocity），保留自身包，且开启 3D 视角时自动放行', () => {
     const bot = makeMockBot();
     const inst = makeInst(bot, { lite: true });

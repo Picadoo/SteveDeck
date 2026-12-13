@@ -1,4 +1,39 @@
 const { createTaskRun, watchWorld } = require('../utils/taskRun');
+const { entityList } = require('../utils/entityList');
+
+function selectTargets(bot, cfg, valid) {
+    const candidates = [];
+    const pos = bot.entity.position;
+    let cutoff = cfg.range ** 2;
+    const limit = cfg.maxTargets;
+    const bounded = Number.isInteger(limit) && limit >= 1 && limit <= 10;
+    let full = false;
+    for (const target of entityList(bot.entities)) {
+        const point = target?.position;
+        if (!point) continue;
+        const distance = (pos.x - point.x) ** 2 + (pos.y - point.y) ** 2 + (pos.z - point.z) ** 2;
+        if (!(distance <= cutoff) || (full && distance === cutoff)) continue;
+        if (!valid(target)) continue;
+        if (!bounded) {
+            candidates.push({ target, distance });
+            continue;
+        }
+        let index = full ? limit - 1 : candidates.length;
+        const entry = full ? candidates[index] : {};
+        while (index > 0 && distance < candidates[index - 1].distance) {
+            candidates[index] = candidates[index - 1];
+            index--;
+        }
+        entry.target = target;
+        entry.distance = distance;
+        candidates[index] = entry;
+        full = candidates.length === limit;
+        if (full) cutoff = candidates[limit - 1].distance;
+    }
+    if (!candidates.length) return;
+    return bounded ? candidates
+        : candidates.sort((first, second) => first.distance - second.distance).slice(0, limit);
+}
 
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
@@ -65,32 +100,8 @@ module.exports = (botInstance) => {
                 if (target.type === 'player') return cfg.attackPlayers;
                 return cfg.attackMobs && ['mob', 'hostile', 'animal'].includes(target.type);
             };
-            const candidates = [];
-            const pos = bot.entity.position;
-            const rangeSquared = cfg.range ** 2;
-            const limit = cfg.maxTargets;
-            const bounded = Number.isInteger(limit) && limit >= 1 && limit <= 10;
-            for (const target of Object.values(bot.entities)) {
-                const point = target?.position;
-                if (!point) continue;
-                const distance = (pos.x - point.x) ** 2 + (pos.y - point.y) ** 2 + (pos.z - point.z) ** 2;
-                if (!(distance <= rangeSquared)) continue;
-                if (bounded && candidates.length === limit && distance >= candidates[limit - 1].distance) continue;
-                if (!valid(target)) continue;
-                if (!bounded) {
-                    candidates.push({ target, distance });
-                    continue;
-                }
-                let index = Math.min(candidates.length, limit - 1);
-                while (index > 0 && distance < candidates[index - 1].distance) {
-                    candidates[index] = candidates[index - 1];
-                    index--;
-                }
-                candidates[index] = { target, distance };
-            }
-            if (!candidates.length) return;
-            const selected = bounded ? candidates
-                : candidates.sort((first, second) => first.distance - second.distance).slice(0, limit);
+            const selected = selectTargets(bot, cfg, valid);
+            if (!selected) return;
             const batch = [];
             for (const { target } of selected) {
                 if (!ready()) break;

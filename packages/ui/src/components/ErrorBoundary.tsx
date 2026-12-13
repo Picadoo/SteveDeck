@@ -1,7 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { TriangleAlert, RotateCw } from "lucide-react";
 
-// 渲染错误边界：McText 解析服务器任意脏文本、AI 返回数据直渲、GUI 窗口渲染服务器菜单——
+// 渲染错误边界：McText 解析服务器任意脏文本、GUI 窗口渲染服务器菜单——
 // 任何一处抛错以前会白屏整个应用，挂机监控直接失联（人不在场发现不了）。
 // 用法：按区域包裹（App 主区域 / BotPanel 标签页），一个区域崩掉不连累侧栏与其他功能。
 // 给 key（如当前 tab 名）可在切换时自动重置错误态。

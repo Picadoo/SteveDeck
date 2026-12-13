@@ -688,7 +688,7 @@ export function connect(
   });
   socket.on(ServerEvents.WINDOW_OPEN, (p: { user: string; _bid?: string; window: WindowState }) => {
     const key = p._bid || p.user;
-    if (key) useStore.getState().setWindow(key, p.window);
+    if (key) useStore.getState().setWindow(key, p.window, "open");
   });
   socket.on(ServerEvents.WINDOW_CLOSE, (p: { user: string; _bid?: string; windowId?: number }) => {
     const key = p._bid || p.user;
@@ -702,7 +702,7 @@ export function connect(
   // 原地刷新：菜单点击/翻页后服务端更新了槽位但未重开窗口
   socket.on(ServerEvents.WINDOW_UPDATE, (p: { user: string; _bid?: string; window: WindowState }) => {
     const key = p._bid || p.user;
-    if (key) useStore.getState().setWindow(key, p.window);
+    if (key) useStore.getState().setWindow(key, p.window, "update");
   });
 
   // 脚本运行时反馈（进度/状态/报错/变量）——以前完全没订阅，脚本对用户是黑盒

@@ -165,10 +165,11 @@ export default function NearbyInteractModal({
     setActingKey(key);
     pushToast("正在走过去并打开…", "info");
     try {
+      const previous = useStore.getState().windows[myBotId];
       const r = await cmd.window.openAt(myBotId, c.x, c.y, c.z);
       if (botIdRef.current !== myBotId) return;
       if (r.ok && r.data) {
-        setWindow(myBotId, r.data);
+        if (previous === useStore.getState().windows[myBotId]) setWindow(myBotId, r.data);
         if (modalGenRef.current === myGen && openRef.current) onClose();
       } else {
         pushToast(r.error || "打开失败", "error");

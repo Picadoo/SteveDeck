@@ -1,5 +1,7 @@
 // 可视化脚本步骤与触发器定义（与 @mcbot/protocol SCRIPT_DO_TYPES / SCRIPT_TRIGGER_TYPES 一一对应）
 
+import type { ScriptStep } from "@mcbot/protocol";
+
 export type StepCategory = "basic" | "move" | "item" | "combat" | "gui" | "mod_gui" | "wait" | "var" | "flow";
 
 export const STEP_CATEGORIES: { id: StepCategory; label: string }[] = [
@@ -44,6 +46,7 @@ export interface StepTypeDef {
   label: string;
   category: StepCategory;
   fields: StepFieldDef[];
+  describe?: (step: ScriptStep) => { label: string; detail: string } | undefined;
   /** 含子步骤的控制块（if/repeat/while） */
   containers?: StepContainerDef[];
   /** 含 x/y/z 坐标拾取快捷按钮（fill current pos） */
@@ -51,6 +54,11 @@ export interface StepTypeDef {
   /** 收进「高级（不常用）」分组：手填坐标、单脉冲跳跃等不切实际/易错的步骤。
    *  引擎 case 仍保留，老脚本照常运行；只是不在常用调色板里推荐。 */
   advanced?: boolean;
+}
+
+function isNameList(value: unknown, limit: number): value is string[] {
+  return Array.isArray(value) && value.length <= limit &&
+    value.every((name) => typeof name === "string" && name.trim() !== "");
 }
 
 export const STEP_TYPES: StepTypeDef[] = [
@@ -112,7 +120,23 @@ export const STEP_TYPES: StepTypeDef[] = [
       { k: "location", label: "仓库地点名(可空=就近找箱)", type: "text", optional: true, picker: "location" },
     ],
   },
-  { do: "use_item", label: "使用手持物品", category: "item", fields: [] },
+  {
+    do: "use_item",
+    label: "使用手持物品",
+    category: "item",
+    fields: [],
+    describe({ batch }) {
+      if (batch === undefined) return;
+      const label = "批量使用物品";
+      const invalid = { label, detail: "请在 JSON 模式检查 batch 配置。" };
+      if (!batch || typeof batch !== "object" || !("items" in batch)) return invalid;
+      const { items } = batch;
+      const buttons = "buttons" in batch ? batch.buttons : undefined;
+      if (!isNameList(items, 32) || !items.length || (buttons !== undefined && !isNameList(buttons, 4))) return invalid;
+      const clicks = buttons?.length ? ` · 按序点击按钮 ${buttons.join(" → ")}` : "";
+      return { label, detail: `目标物品 ${items.join("、")}${clicks}（JSON 模式可编辑）` };
+    },
+  },
   {
     do: "dig",
     label: "挖最近的方块",

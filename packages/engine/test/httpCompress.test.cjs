@@ -96,9 +96,8 @@ test("httpCompress：大 JSON/流式 JS 启用 gzip 压缩且大幅减重，小�
   app.get("/icon.png", (_req, res) => {
     res.type("image/png").send(Buffer.alloc(2048, 0x89));
   });
-  app.get("/api/ai/agent/1", (_req, res) => {
+  app.get("/events", (_req, res) => {
     res.setHeader("Content-Type", "text/event-stream");
-    res.flushHeaders();
     res.write(`data: ${"x".repeat(1500)}\n\n`);
     res.end();
   });
@@ -140,7 +139,7 @@ test("httpCompress：大 JSON/流式 JS 启用 gzip 压缩且大幅减重，小�
     assert.equal(rPng.body.byteLength, 2048);
 
     // 5. SSE 流不压缩且可正常逐段接收
-    const rSse = await requestRaw(port, "/api/ai/agent/1", { "Accept-Encoding": "gzip" });
+    const rSse = await requestRaw(port, "/events", { "Accept-Encoding": "gzip" });
     assert.equal(rSse.headers["content-encoding"], undefined);
     assert.ok(rSse.body.toString("utf8").includes(`data: ${"x".repeat(1500)}`));
 

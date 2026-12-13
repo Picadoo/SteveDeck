@@ -22,6 +22,7 @@ test.after(() => {
 const pack = { id: "demo", name: "Demo", matchHost: ["*.test:25566"] };
 
 test("热缓存不访问文件系统，绑定随原地配置变更失效", (context) => {
+  assert.equal(store.hasRulePacks(), false);
   const summary = store.saveRulePack(pack);
   const config = { host: "play.test", port: 25566, settings: { rulePackIds: [], disabledRulePackIds: [] } };
   const resolve = () => store.resolveRulePacksForBot(config);
@@ -35,6 +36,7 @@ test("热缓存不访问文件系统，绑定随原地配置变更失效", (cont
   assert.equal(store.getRulePackRev(pack.id), summary.rev);
   assert.equal(store.getRulePack(pack.id).name, pack.name);
   assert.equal(store.getAllRulePacks().length, 1);
+  assert.equal(store.hasRulePacks(), true);
   assert.deepEqual(store.listRulePacks(), [summary]);
   assert.deepEqual(store.saveRulePack(pack), summary);
   config.port = 25565;

@@ -10,6 +10,9 @@ crate-type = ["cdylib"]
 [features]
 preview = []
 
+[dependencies]
+flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+
 [profile.release]
 lto = true
 codegen-units = 1

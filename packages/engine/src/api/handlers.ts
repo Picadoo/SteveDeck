@@ -4,7 +4,7 @@ import { botManager } from "../botManager";
 import { type Ack, ok, fail } from "./ack";
 import { registerModuleHandlers } from "./moduleHandlers";
 import { registerScriptHandlers } from "./scriptHandlers";
-import { buildObservation } from "../ai/observe";
+import { buildObservation } from "../utils/observe";
 
 const { isChatBlocked } = require("../utils/chatSafety");
 

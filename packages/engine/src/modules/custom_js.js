@@ -29,6 +29,12 @@ module.exports = (botInstance) => {
   }
 
   function buildApi(st) {
+    const guiAction = (run) => {
+      if (state === st && !st.cancelled && botInstance.bot === bot) {
+        botInstance.markAutoGuiIntent?.(`JS：${st.name}`, 10000);
+      }
+      return run();
+    };
     return {
       bot,
       mineflayer: require("mineflayer"),
@@ -36,14 +42,14 @@ module.exports = (botInstance) => {
       goals,
       log: (...a) =>
         emitLog(a.map((x) => (typeof x === "object" ? JSON.stringify(x) : String(x))).join(" ")),
-      chat: (msg) => bot.chat(String(msg)),
+      chat: (msg) => guiAction(() => bot.chat(String(msg))),
       sleep: (ms) => new Promise((r) => setTimeout(r, Math.max(0, Math.min(Number(ms) || 0, 600000)))),
       get stopped() {
         return st.cancelled;
       },
       pos: () => (bot.entity ? bot.entity.position.clone() : null),
       health: () => ({ health: bot.health, food: bot.food }),
-      observe: () => require("../ai/observe").buildObservation(botInstance.config.id),
+      observe: () => require("../utils/observe").buildObservation(botInstance.config.id),
       // 可选第 5 参 timeoutMs（默认 60s，上限 10min）：目标不可达时 goal_reached 永不触发，
       // 没有超时 await api.goto() 会永久挂起、监听器泄漏（MODB-1 修复：监听/定时器都登记进本次运行，停脚本必回收）
       goto: async (x, y, z, range = 1, timeoutMs = 60000) => {
@@ -71,9 +77,9 @@ module.exports = (botInstance) => {
       },
       runSteps: (steps, label) => botInstance.runSteps?.(steps, label, { draft: true }),
       // 容器 / GUI
-      openContainer: (x, y, z) => botInstance.openContainerAt(x, y, z),
-      clickSlot: (slot, button = 0, mode = 0) => botInstance.clickWindowSlot(slot, button, mode),
-      closeWindow: () => botInstance.closeGui(),
+      openContainer: (x, y, z) => guiAction(() => botInstance.openContainerAt(x, y, z)),
+      clickSlot: (slot, button = 0, mode = 0) => guiAction(() => botInstance.clickWindowSlot(slot, button, mode)),
+      closeWindow: () => guiAction(() => botInstance.closeGui()),
       window: () => botInstance.getWindow(),
       // 受控注册(MODB-1)：经 api 注册的监听/定时器会在脚本停止时被统一解绑；
       // 直接用 bot.on(...) / 全局 setInterval 不会被自动清理（请优先用这些包装版）。

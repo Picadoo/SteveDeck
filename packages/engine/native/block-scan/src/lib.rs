@@ -1,3 +1,4 @@
+mod deflate;
 #[cfg(not(test))]
 mod node;
 mod viewer;

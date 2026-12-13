@@ -5,6 +5,31 @@ const { EventEmitter } = require('node:events');
 const { botManager } = require('../src/botManager.ts');
 const { registerModuleHandlers } = require('../src/api/moduleHandlers.ts');
 
+test('读取脚本窗口不抢归属，手动使用物品、点击和开箱会标记玩家操作', async (context) => {
+    const socket = new EventEmitter();
+    const manual = context.mock.fn();
+    const inst = {
+        markManualGuiIntent: manual,
+        getWindow: () => ({ id: 2, automated: true }),
+        clickWindowSlot: async () => { assert.equal(manual.mock.callCount(), 1); },
+        useSlot: async () => { assert.equal(manual.mock.callCount(), 2); },
+        openContainerAt: async (x, y, z, options) => {
+            assert.deepEqual([x, y, z, options], [1, 2, 3, { manual: true }]);
+        },
+    };
+    context.mock.method(botManager, 'getInstance', () => inst);
+    registerModuleHandlers({}, socket);
+    const send = (module, action, args) => new Promise(resolve => {
+        socket.emit('module:action', { id: 'test', module, action, args }, resolve);
+    });
+    assert.equal((await send('window', 'get')).data.automated, true);
+    assert.equal(manual.mock.callCount(), 0);
+    assert.equal((await send('window', 'click', { slot: 1, windowId: 2 })).ok, true);
+    assert.equal((await send('inventory', 'use', { slot: 4 })).ok, true);
+    assert.equal((await send('window', 'openAt', { x: 1, y: 2, z: 3 })).ok, true);
+    assert.equal(manual.mock.callCount(), 2);
+});
+
 test('手动动作通过真实 Socket handler 命中目标，并将失败返回 UI', async () => {
     const socket = new EventEmitter();
     const calls = [];

@@ -87,6 +87,24 @@ function disabledMineflayerPlugins(settings) {
     return settings?.lite ? { ...LITE_DISABLED_PLUGINS } : { ...BASE_DISABLED_PLUGINS };
 }
 
+function attachPlayerLookup(inst) {
+    const bot = inst.bot;
+    const original = bot?._playerFromUUID;
+    if (typeof original !== 'function' || !bot.uuidToUsername) return;
+    function lookup(uuid) {
+        const name = bot.uuidToUsername?.[uuid];
+        if (typeof name === 'string' && bot.players && Object.hasOwn(bot.players, name)) {
+            const player = bot.players[name];
+            if (player && player.uuid === uuid) return player;
+        }
+        return original.call(this, uuid);
+    }
+    bot._playerFromUUID = lookup;
+    inst.cleanupHooks.push(() => {
+        if (bot._playerFromUUID === lookup) bot._playerFromUUID = original;
+    });
+}
+
 function attachServerViewDistance(inst) {
     const bot = inst.bot;
     const client = bot?._client;
@@ -249,6 +267,7 @@ module.exports = {
     resolveViewDistance,
     effectiveChunkRadius,
     disabledMineflayerPlugins,
+    attachPlayerLookup,
     attachServerViewDistance,
     pruneDistantChunks,
     isChunkRetentionBusy,

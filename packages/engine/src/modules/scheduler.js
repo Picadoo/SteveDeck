@@ -1,9 +1,10 @@
 const { isChatBlocked } = require('../utils/chatSafety'); // 与脚本引擎/复活指令一致：定时指令也过安全过滤，防黑名单旁路
+const { maintenance } = require('../instance/maintenance');
 
 module.exports = (botInstance) => {
     let lastMinute = ""; // 记录上一次执行的分钟，防止在一分钟内重复触发
 
-    let checkInterval = null;
+    let stopChecking = null;
     const check = () => {
         const bot = botInstance.bot;
         // 只有机器人在线且已进入世界才执行
@@ -50,20 +51,21 @@ module.exports = (botInstance) => {
         });
     };
     const refresh = () => {
+        if (botInstance.refreshScheduler !== refresh) return;
         const schedules = botInstance.config.settings?.schedules;
         if (Array.isArray(schedules) && schedules.length > 0) {
-            if (!checkInterval) checkInterval = setInterval(check, 10000);
-        } else if (checkInterval) {
-            clearInterval(checkInterval);
-            checkInterval = null;
+            if (!stopChecking) stopChecking = maintenance.every(botInstance, 'schedules', 10000, check);
+        } else if (stopChecking) {
+            stopChecking();
+            stopChecking = null;
         }
     };
     botInstance.refreshScheduler = refresh;
     refresh();
     botInstance.cleanupHooks = botInstance.cleanupHooks || [];
     botInstance.cleanupHooks.push(() => {
-        if (checkInterval) clearInterval(checkInterval);
-        checkInterval = null;
+        stopChecking?.();
+        stopChecking = null;
         if (botInstance.refreshScheduler === refresh) delete botInstance.refreshScheduler;
     });
 };

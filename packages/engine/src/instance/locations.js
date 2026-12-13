@@ -94,6 +94,7 @@ module.exports.mixin = {
             if (isChatBlocked(location.command)) {
                 return { success: false, error: '到达指令被安全过滤拦截' };
             }
+            this.markManualGuiIntent?.();
             this.bot.chat(location.command);
             this.io.to(this._room).to('admin').emit('log', {
                 user: this.config.username,

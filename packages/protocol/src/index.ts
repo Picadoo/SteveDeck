@@ -8,7 +8,7 @@ import type { ScriptStep } from "./scriptSchema";
 export * from "./scriptSchema";
 
 // v2: 新增 dig/place/craft/interact/note/stop 动作、food_below/mob_nearby/damage 触发器、
-//     goto_location 到达链、AI 生成 warnings 字段。约定：动作/触发器/接口形状变化必须升此号，
+//     goto_location 到达链和脚本校验 warnings 字段。约定：动作/触发器/接口形状变化必须升此号，
 //     UI 据此对比 engine:info 提示「引擎旧于客户端」。
 export const PROTOCOL_VERSION = 2;
 
@@ -802,7 +802,6 @@ export interface ScriptSummary {
   category?: string;
 }
 
-/** 给 AI 的脚本规范文本（引擎直连生成与 UI「复制提示词」共用，单一事实源）。 */
 export const SCRIPT_SPEC = `脚本格式：
 { "name":"...", "enabled":true, "description":"可选说明", "loop":false, "loopDelay":0, "trigger":{"type":"manual"}, "steps":[ {"do":"chat","msg":"hi"}, {"do":"wait","s":2} ] }
 单步可选通用字段：disabled(true=临时禁用跳过)、cond(条件守卫)、retry(失败重试次数)、retryDelay(重试间隔秒)。
@@ -819,7 +818,6 @@ GUI菜单：wait_gui_item(item,timeout) find_and_click_slot(item,button=0左1右
 可用 trigger.type：manual interval(value=秒) schedule(value=HH:MM) chat_match(value=关键词) health_below(value=数) food_below(value=数) mob_nearby(value=距离格数) damage(受到伤害) respawn player_nearby inventory_full
 条件(cond)语法：health<10 food<8 inventory_full inventory_has 物品名 inventory_count 物品名>32 players_nearby no_players_nearby holding 物品名 gui_open gui_closed gui_has 关键词 alive dead var 名字>5；支持 && || ! 和括号`;
 
-// ==================== AI 感知 ====================
 
 /** 单件装备/手持物的精简描述 */
 export interface EquipItem {
@@ -877,7 +875,7 @@ export interface Observation {
     vehicle?: string | null;
     dimension: string | null;
     gameMode: string | null;
-    /** 周身方块快照：脚下/脚部/头部 + 光照 + 群系（AI 导航/生存决策用） */
+    /** 周身方块、光照和群系快照 */
     blocks?: {
       below: string;
       atFeet: string;
@@ -905,7 +903,7 @@ export interface Observation {
     /** 耐久剩余百分比（无耐久为 null） */
     durabilityPct?: number | null;
   }[];
-  /** 主背包槽位统计（36 格；AI 判断「该去清包了吗」） */
+  /** 主背包槽位统计（36 格） */
   inventorySlots?: { total: number; empty: number; used: number };
   /** realPlayer: 真实玩家（在线列表里有）；否则多为玩家型 NPC（Citizens 等）。health/maxHealth 服务器下发才有 */
   nearbyPlayers: {
@@ -939,7 +937,7 @@ export interface Observation {
   threats?: { hostileCount: number; nearest: { name: string; distance: number } | null };
   /** 环境（时间/天气） */
   environment?: { timeOfDay: string; isDay: boolean; raining: boolean; thundering: boolean };
-  /** 一句话情景摘要（供 AI 快速读取） */
+  /** 一句话情景摘要 */
   summary?: string;
   /** 服务器聊天 */
   recentChat: string[];
@@ -960,9 +958,6 @@ export interface Observation {
   playersDisplay?: { name: string; display: string }[];
 }
 
-/** 把完整感知快照压成 AI 提示词友好的紧凑版：
- *  背包按名合并、实体/玩家只留名字+距离、全息/告示牌只留文字、砍掉朝向/耐久/延迟等
- *  对「写脚本」没用的字段。完整版给前端展示，紧凑版进 prompt——省 token 也省模型注意力。 */
 export function compactObservation(obs: Observation): Record<string, unknown> {
   const s = obs.self;
   // 背包按「显示名(物品id)」合并数量，丢槽位/耐久细节

@@ -27,13 +27,13 @@ import LiveTab from "./LiveTab";
 import LocationsTab from "./LocationsTab";
 import ScriptsTab from "./ScriptsTab";
 import InventoryTab from "./InventoryTab";
-import AiTab from "./AiTab";
 import QuickCommands from "./QuickCommands";
 import NearbyInteractModal, { type NearbyTab } from "./NearbyInteractModal";
 import ErrorBoundary from "@/components/ErrorBoundary";
 import { cn } from "@/lib/cn";
 
-type Tab = "overview" | "live" | "modules" | "scripts" | "inventory" | "locations" | "ai" | "console";
+const TABS = ["overview", "live", "modules", "scripts", "inventory", "locations", "console"] as const;
+type Tab = (typeof TABS)[number];
 
 const METRICS_COLLAPSED_KEY = "mcbot.headerMetrics.collapsed";
 function loadMetricsCollapsed(): boolean {
@@ -56,7 +56,8 @@ export default function BotPanel() {
   const pushToast = useStore((s) => s.pushToast);
   const chatHistory = useStore((s) => s.chatHistory);
   const pushCmd = useStore((s) => s.pushCmd);
-  const [tab, setTab] = useState<Tab>("overview");
+  const [selectedTab, setTab] = useState<Tab>("overview");
+  const tab = TABS.includes(selectedTab) ? selectedTab : "overview";
   const [chat, setChat] = useState("");
   const [histIdx, setHistIdx] = useState(-1);
   const [showHist, setShowHist] = useState(false);
@@ -297,16 +298,13 @@ export default function BotPanel() {
         <TabButton active={tab === "scripts"} onClick={() => setTab("scripts")}>脚本</TabButton>
         <TabButton active={tab === "inventory"} onClick={() => setTab("inventory")}>背包</TabButton>
         <TabButton active={tab === "locations"} onClick={() => setTab("locations")}>地点</TabButton>
-        <TabButton active={tab === "ai"} onClick={() => setTab("ai")}>AI</TabButton>
         <TabButton active={tab === "console"} onClick={() => setTab("console")}>日志</TabButton>
       </div>
 
-      {/* 服务器打开的窗口/GUI：脚本自动打开时展示为不挡屏提示条，人工打开时弹窗 */}
       <GuiWindow bot={bot} />
 
       {/* 内容。标签页级边界：单个 tab 渲染崩溃不连累其他 tab/聊天栏；key 含 tab 使切换标签自动重置错误态。
-          key 必须同时含 bot.id：只按 tab 的话切换机器人不重挂载，各 tab 的本地状态（AI 目标草稿、
-          JS 编辑器内容、感知数据、模块配置）会跨 bot 串号——A 的草稿显示在 B 名下、保存进 B。 */}
+          key 必须同时含 bot.id，避免切换机器人时复用上一台的 JS 编辑器内容、感知数据和模块配置。 */}
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         {(tab === "live" || (!viewerCloseOnTabSwitch && liveMountedBotId === bot.id)) && (
           <div className={tab === "live" ? undefined : "hidden"}>
@@ -322,7 +320,6 @@ export default function BotPanel() {
             {tab === "scripts" && <ScriptsTab bot={bot} />}
             {tab === "inventory" && <InventoryTab bot={bot} />}
             {tab === "locations" && <LocationsTab bot={bot} />}
-            {tab === "ai" && <AiTab bot={bot} />}
             {tab === "console" && <Console botId={bot.id} />}
           </ErrorBoundary>
         )}

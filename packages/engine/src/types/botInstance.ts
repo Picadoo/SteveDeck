@@ -1,7 +1,7 @@
 // BotInstance 的类型契约（手写 .d.ts 式接口）。
 //
 // 背景：BotInstance 本体与全部功能模块是无类型 JS，方法靠模块在 spawn 后运行时挂载
-// （require('./modules/x')(this)），没有编译期契约。TS 层（API/server/AI）此前全用
+// （require('./modules/x')(this)），没有编译期契约。TS 层（API/server）此前全用
 // `inst: any` + 可选链盲调——方法名拼错编译期零报错，运行时静默变 `undefined?.()` 什么都不发生。
 //
 // 这个接口就是那份契约：**方法名与字段名是强校验的**（TS 层引用不存在的名字会直接编译失败），
@@ -61,6 +61,7 @@ export interface BotInstance {
   };
   _fatalReason?: string | null;
   _maintenanceKick?: boolean;
+  _reconnectMode?: "retry" | "maintenance" | "exhausted" | null;
   _actionBar?: { text: string; at: number } | null;
   _connEpoch?: number;
   _worldEpoch?: number;
@@ -124,7 +125,7 @@ export interface BotInstance {
   markAutoGuiIntent?(label: string, ttlMs?: number): void;
   clearAutoGuiIntent?(): void;
   markManualGuiIntent?(ttlMs?: number): void;
-  openContainerAt(x: number, y: number, z: number): Promise<any> | any;
+  openContainerAt(x: number, y: number, z: number, opts?: { manual?: boolean }): Promise<any> | any;
   exploreMenuItem(item: string, opts?: { keep?: boolean; clickPath?: string[] }): Promise<any>;
   listMenuCandidates(): any[];
   scanContainers(): any;
@@ -224,7 +225,7 @@ export interface BotInstance {
   startViewer(firstPerson?: boolean, viewDistance?: number): { mode?: string; port?: number; reused?: boolean; firstPerson?: boolean; viewDistance?: number };
   stopViewer(): boolean;
 
-  // ===== 供 AI 观测/工具复用 =====
+  // ===== 供本地观测和工具复用 =====
   getMcData(): any;
 }
 

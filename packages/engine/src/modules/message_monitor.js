@@ -7,6 +7,7 @@
 // 规则持久化在 settings.monitorRules（跨重启）；统计为本次引擎会话累计，跨「重连」保留、引擎重启或手动重置才清。
 
 const { validatePattern } = require("../utils/safePattern");
+const { maintenance } = require("../instance/maintenance");
 const { parseNum, stripColor, monitorText, ensureMonitorKey } = require("../utils/monitorParse");
 const { ServerEvents } = require("@mcbot/protocol"); // 事件名统一走协议常量，杜绝两端字符串漂移
 const { createRulePackRuntime } = require("../rulePacks/runtime");
@@ -241,15 +242,13 @@ module.exports = (botInstance) => {
       if (dirty && botInstance.hasWatchers()) pushStats();
     }, 1500);
   };
-  let periodicTimer = null;
+  let stopPeriodic;
   if (extension?.periodic) {
-    periodicTimer = setInterval(() => {
+    stopPeriodic = maintenance.every(botInstance, "monitor", 10000, () => {
       if ((dirty || Date.now() - lastIncomePush >= 10000) && botInstance.hasWatchers()) {
         pushStats();
       }
-    }, 10000);
-    botInstance.timers = botInstance.timers || [];
-    botInstance.timers.push(periodicTimer);
+    });
   }
 
   // ===== 对外 API =====
@@ -325,7 +324,7 @@ module.exports = (botInstance) => {
     if (botInstance.reloadRulePacks === reloadRulePacksFn) botInstance.reloadRulePacks = undefined;
     bot.removeListener("message", onMessage);
     if (pushDebounce) { clearTimeout(pushDebounce); pushDebounce = null; }
-    if (periodicTimer) { clearInterval(periodicTimer); periodicTimer = null; }
+    stopPeriodic?.();
     packRuntime.close();
     try {
       extension?.save?.();

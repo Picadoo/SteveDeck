@@ -1,5 +1,6 @@
-use super::{scan, viewer};
+use super::{deflate, scan, viewer};
 use std::ffi::{c_char, c_void};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::null_mut;
 
 type Handle = *mut c_void;
@@ -49,11 +50,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-unsafe fn dispatch<const SIZE: usize>(
-    env: Handle,
-    info: Handle,
-    apply: fn(&mut [u32; SIZE]) -> bool,
-) -> Handle {
+unsafe fn with_buffer(env: Handle, info: Handle, apply: impl FnOnce(&mut [u8]) -> bool) -> Handle {
     let mut argc = 1;
     let mut arg = null_mut();
     let mut data: Handle = null_mut();
@@ -64,17 +61,28 @@ unsafe fn dispatch<const SIZE: usize>(
         || napi_is_arraybuffer(env, arg, &mut regular) != 0
         || !regular
         || napi_get_arraybuffer_info(env, arg, &mut data, &mut length) != 0
-        || length != std::mem::size_of::<[u32; SIZE]>()
+        || length > isize::MAX as usize
         || data.is_null()
-        || !data.cast::<u32>().is_aligned()
     {
         return null_mut();
     }
-    if apply(&mut *data.cast::<[u32; SIZE]>()) {
+    let bytes = std::slice::from_raw_parts_mut(data.cast::<u8>(), length);
+    if catch_unwind(AssertUnwindSafe(|| apply(bytes))).unwrap_or(false) {
         arg
     } else {
         null_mut()
     }
+}
+
+unsafe fn dispatch<const SIZE: usize>(
+    env: Handle,
+    info: Handle,
+    apply: fn(&mut [u32; SIZE]) -> bool,
+) -> Handle {
+    with_buffer(env, info, |bytes| {
+        let data = bytes.as_mut_ptr().cast::<[u32; SIZE]>();
+        bytes.len() == std::mem::size_of::<[u32; SIZE]>() && data.is_aligned() && apply(&mut *data)
+    })
 }
 
 unsafe extern "C" fn scan_section(env: Handle, info: Handle) -> Handle {
@@ -85,10 +93,17 @@ unsafe extern "C" fn pack_section(env: Handle, info: Handle) -> Handle {
     dispatch(env, info, viewer::pack)
 }
 
+unsafe extern "C" fn pack_wide_section(env: Handle, info: Handle) -> Handle {
+    dispatch(env, info, viewer::pack_wide)
+}
+
+unsafe extern "C" fn deflate_raw(env: Handle, info: Handle) -> Handle {
+    with_buffer(env, info, deflate::compress)
+}
+
 #[no_mangle]
 unsafe extern "C" fn napi_register_module_v1(env: Handle, _exports: Handle) -> Handle {
     let mut function = null_mut();
-    let mut pack = null_mut();
     if napi_create_function(
         env,
         c"scan".as_ptr(),
@@ -97,17 +112,27 @@ unsafe extern "C" fn napi_register_module_v1(env: Handle, _exports: Handle) -> H
         null_mut(),
         &mut function,
     ) != 0
-        || napi_create_function(
-            env,
-            c"packSection".as_ptr(),
-            11,
-            pack_section,
-            null_mut(),
-            &mut pack,
-        ) != 0
-        || napi_set_named_property(env, function, c"packSection".as_ptr(), pack) != 0
     {
         return null_mut();
+    }
+    for (name, callback) in [
+        (c"packSection", pack_section as Callback),
+        (c"packWideSection", pack_wide_section as Callback),
+        (c"deflateRaw", deflate_raw as Callback),
+    ] {
+        let mut method = null_mut();
+        if napi_create_function(
+            env,
+            name.as_ptr(),
+            name.to_bytes().len(),
+            callback,
+            null_mut(),
+            &mut method,
+        ) != 0
+            || napi_set_named_property(env, function, name.as_ptr(), method) != 0
+        {
+            return null_mut();
+        }
     }
     function
 }

@@ -5,6 +5,8 @@ const { setImmediate: flush } = require('node:timers/promises');
 const { ServerEvents } = require('@mcbot/protocol');
 const installScript = require('../src/modules/script_engine');
 const installWindow = require('../src/modules/window_gui');
+const installCustomJs = require('../src/modules/custom_js');
+const BotInstance = require('../src/BotInstance');
 
 function makeWindow(id = 4, label = '前往大厅') {
     const item = { name: 'paper', displayName: label, count: 1 };
@@ -56,6 +58,97 @@ function fixture(context) {
     context.after(dispose);
     return { win, bot, inst, clicks, events, closed, tick, open, dispose };
 }
+
+test('脚本结束后迟到的指令菜单保持自动归属，超时后不影响普通窗口', async (context) => {
+    const { inst, bot, tick, open, events } = fixture(context);
+    Object.setPrototypeOf(inst, BotInstance.prototype);
+    bot.chat = () => {};
+    assert.equal(inst.runSteps([{ do: 'cmd', text: 'menu' }], '指令开窗').success, true);
+    await tick(4500);
+    assert.equal(inst._runningScript, null);
+    open(makeWindow());
+    assert.equal(events.filter(event => event.event === ServerEvents.WINDOW_OPEN).at(-1).window.automatedBy, '脚本：指令开窗');
+    await tick(12000);
+    assert.equal(inst.getWindow().automated, true);
+    open(makeWindow());
+    assert.equal(inst.getWindow().automated, false);
+});
+
+test('脚本等待时的迟到子菜单不抢焦点，玩家主动开窗和原地刷新仍为手动', async (context) => {
+    const { inst, bot, tick, open } = fixture(context);
+    Object.setPrototypeOf(inst, BotInstance.prototype);
+    bot.chat = () => {};
+    inst.runSteps([{ do: 'cmd', text: 'menu' }, { do: 'wait', s: 60 }], '多级菜单');
+    await tick(15000);
+    open(makeWindow());
+    assert.equal(inst.getWindow().automatedBy, '脚本：多级菜单');
+    inst.markManualGuiIntent();
+    const manual = makeWindow();
+    open(manual);
+    assert.equal(inst.getWindow().automated, false);
+    assert.equal(inst.getAutoGuiSource(), '脚本：多级菜单');
+    open(manual);
+    assert.equal(inst.getWindow().automated, false);
+    await tick(9000);
+    manual.emit('updateSlot', 1);
+    await tick(150);
+    assert.equal(inst.getWindow().automated, false);
+    bot.closeWindow(manual);
+    open(makeWindow());
+    assert.equal(inst.getWindow().automatedBy, '脚本：多级菜单');
+});
+
+test('玩家在脚本等待 GUI 期间主动交互时，新窗口归玩家，旧动作收尾不覆盖手动标记', async (context) => {
+    const { inst, tick, open } = fixture(context);
+    Object.setPrototypeOf(inst, BotInstance.prototype);
+    let finish;
+    inst._scriptActions.interact = () => new Promise(resolve => { finish = resolve; });
+    inst.runSteps([{ do: 'interact', target: 'example' }], '交互');
+    await tick(1);
+    inst.markManualGuiIntent();
+    assert.equal(inst.getAutoGuiSource(), null);
+    finish();
+    await tick(10);
+    open(makeWindow());
+    assert.equal(inst.getWindow().automated, false);
+});
+
+test('自定义 JS 指令结束后迟到的窗口仍属自动任务，玩家可立即接管新窗口', async (context) => {
+    const { inst, bot, tick, open, closed } = fixture(context);
+    Object.setPrototypeOf(inst, BotInstance.prototype);
+    installCustomJs(inst);
+    const previous = process.env.ENGINE_ALLOW_JS;
+    context.after(() => {
+        if (previous === undefined) delete process.env.ENGINE_ALLOW_JS;
+        else process.env.ENGINE_ALLOW_JS = previous;
+    });
+    process.env.ENGINE_ALLOW_JS = '1';
+    bot.chat = () => {};
+    assert.equal(inst.runCustomJs('开菜单', 'api.chat("/menu")').ok, true);
+    await tick(5000);
+    assert.equal(inst._customJs, null);
+    const menu = makeWindow();
+    open(menu);
+    assert.equal(inst.getWindow().automatedBy, 'JS：开菜单');
+    inst.markManualGuiIntent();
+    assert.equal(inst.getWindow().automated, true);
+    open(makeWindow());
+    assert.equal(inst.getWindow().automated, false);
+    assert.equal(closed.length, 0);
+});
+
+test('玩家主动保留的探查菜单在脚本运行期间仍能查看', async (context) => {
+    const { inst, bot, open, tick } = fixture(context);
+    Object.setPrototypeOf(inst, BotInstance.prototype);
+    inst._runningScript = { name: '后台任务' };
+    bot.activateItem = () => open(makeWindow());
+    const pending = inst.exploreMenuItem('clock', { keep: true });
+    await tick(1600);
+    assert.equal((await pending).window.automated, false);
+    assert.equal(inst.getWindow().automated, false);
+    open(makeWindow());
+    assert.equal(inst.getWindow().automatedBy, '脚本：后台任务');
+});
 
 test('两种脚本点击等待原窗口稳定，切换同编号窗口时不发包也不重试', async (context) => {
     const { inst, clicks, tick, open, events } = fixture(context);
