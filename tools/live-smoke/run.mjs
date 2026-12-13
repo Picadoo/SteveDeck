@@ -191,16 +191,24 @@ let engine = null;
     const logCountBefore = state.logs.length;
     await server.stop();
     let sawReconnectPlan = false;
-    for (let i = 0; i < 30; i++) {
+    for (let poll = 0; poll < 30; poll++) {
+        const current = findBot(id);
+        if (current?.online === false && current.reconnecting === true) {
+            sawReconnectPlan = true;
+            break;
+        }
         await delay(500);
-        if (state.logs.slice(logCountBefore).some((l) => /将在 .*秒后重连/.test(String(l.text)))) { sawReconnectPlan = true; break; }
     }
-    check('断线后排定自动重连（指数退避日志）', sawReconnectPlan);
+    check('断线后进入自动重连状态', sawReconnectPlan);
+    const sawCountdown = state.logs.slice(logCountBefore).some(
+        (line) => line.level === 'warn' && /\d+(?:\.\d+)?\s*秒后重连/.test(line.text),
+    );
+    check('断线后收到重连倒计时警告', sawCountdown);
 
     console.log('  [场景] 重启服务器，验证自动连回…');
     server = await startServer(); // 世界已生成，秒级就绪
     const back = await waitOnline(id, 90);
-    check('服务器恢复后自动连回（无人工干预）', !!back);
+    check('服务器恢复后自动连回并退出重连状态', back?.reconnecting === false);
 
     // restoreModules 延迟 3.5s 激活模块——多等一拍再验证战斗模块自动恢复
     await delay(6000);
