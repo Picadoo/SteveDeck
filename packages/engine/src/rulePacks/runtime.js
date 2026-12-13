@@ -5,9 +5,48 @@
 const path = require("path");
 const { isChatBlocked } = require("../utils/chatSafety");
 const { validatePattern } = require("../utils/safePattern");
-const { stripColor } = require("../utils/monitorParse");
+const { stripColor, ensureMonitorKey } = require("../utils/monitorParse");
 const { FORBIDDEN_KEYS } = require("./schema");
-const { getRulePack, loadBotRulePackStats, resolveRulePacksForBot, saveBotRulePackStats } = require("./store");
+const { getAllRulePacks, getRulePack, loadBotRulePackStats, resolveRulePacksForBot, rulePackScanIncomplete, saveBotRulePackStats } = require("./store");
+
+const RECENT_LIMIT = 2000;
+const RECENT_MS = 600000;
+const persistenceByBot = new WeakMap();
+const initialCount = () => 0;
+
+class RecentWindow {
+  constructor(saved, now) {
+    this.entries = [];
+    this.start = 0;
+    this.length = 0;
+    if (!Array.isArray(saved)) return;
+    for (const entry of saved) {
+      if (!Number.isFinite(entry?.at) || !Number.isFinite(entry.count) || typeof entry.item !== "string") continue;
+      if (entry.at > now || now - entry.at >= RECENT_MS) continue;
+      this.push(entry.at, entry.count, entry.item);
+    }
+  }
+
+  prune(now, reserve = 0) {
+    while (this.length && (this.length + reserve > RECENT_LIMIT || now - this.entries[this.start].at >= RECENT_MS)) {
+      this.entries[this.start] = undefined;
+      this.start = (this.start + 1) % RECENT_LIMIT;
+      this.length--;
+    }
+  }
+
+  push(at, count, item) {
+    this.prune(at, 1);
+    this.entries[(this.start + this.length) % RECENT_LIMIT] = { at, count, item };
+    this.length++;
+  }
+
+  *[Symbol.iterator]() {
+    for (let index = 0; index < this.length; index++) {
+      yield this.entries[(this.start + index) % RECENT_LIMIT];
+    }
+  }
+}
 
 function loadNotifyModule() {
   try {
@@ -127,7 +166,10 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   let packRules = [];
   let classifyByRuleId = new Map();
   let pricingSpecs = [];
-  let reactions = [];
+  let chatReactions = [];
+  let idleReactions = [];
+  let ruleReactions = new Map();
+  let hasMessageWork = false;
   const lastHitAt = new Map();
   const reactionCooldowns = new Map();
   const reactionHits = new Map();
@@ -135,12 +177,20 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   let idleTimer = null;
   let persistTimer = null;
   let closed = false;
+  let persistIds = new Set();
+  let pendingWrite = null;
+  const persistence = persistenceByBot.get(botInstance) || { dirty: false, savedIds: new Set(), paused: new Map() };
+  persistenceByBot.set(botInstance, persistence);
+  botInstance.retryRulePackSave = undefined;
 
-  const toNullDict = (src) => {
+  const toNullDict = (src, limit = Infinity) => {
     const out = Object.create(null);
     if (src && typeof src === "object" && !Array.isArray(src)) {
-      for (const k of Object.keys(src)) {
-        if (!FORBIDDEN_KEYS.has(k)) out[k] = src[k];
+      let count = 0;
+      for (const key of Object.keys(src)) {
+        if (FORBIDDEN_KEYS.has(key)) continue;
+        out[key] = src[key];
+        if (++count >= limit) break;
       }
     }
     return out;
@@ -149,75 +199,81 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   botInstance._rulePackBucketStates = toNullDict(botInstance._rulePackBucketStates);
   const bucketStates = botInstance._rulePackBucketStates;
 
-  function ensureBucketState(ruleId, spec, now) {
-    if (FORBIDDEN_KEYS.has(ruleId)) return null;
-    if (!Object.hasOwn(bucketStates, ruleId)) {
-      bucketStates[ruleId] = {
-        startedAt: now,
-        escapes: 0,
-        buckets: Object.create(null),
-        recent: [],
-      };
-    }
-    const st = bucketStates[ruleId];
-    if (!st.buckets || Object.getPrototypeOf(st.buckets) !== null) {
-      st.buckets = toNullDict(st.buckets);
-    }
-    if (spec) {
-      for (const b of spec.buckets) {
-        if (FORBIDDEN_KEYS.has(b.key)) continue;
-        if (!Object.hasOwn(st.buckets, b.key)) {
-          st.buckets[b.key] = { label: b.label, total: 0, byName: Object.create(null) };
-        } else {
-          st.buckets[b.key].label = b.label;
-          if (!st.buckets[b.key].byName || Object.getPrototypeOf(st.buckets[b.key].byName) !== null) {
-            st.buckets[b.key].byName = toNullDict(st.buckets[b.key].byName);
-          }
-        }
-      }
-      if (!FORBIDDEN_KEYS.has(spec.defaultBucket) && !Object.hasOwn(st.buckets, spec.defaultBucket)) {
-        st.buckets[spec.defaultBucket] = { label: spec.defaultLabel, total: 0, byName: Object.create(null) };
-      }
-    }
-    return st;
+  function hasBucketData(state) {
+    return state && (state.escapes || state.recent.length || Object.values(state.buckets).some((bucket) => bucket.total));
   }
 
-  function hasAnyPersistRule() {
-    const manual = Array.isArray(botInstance._monitorRules) ? botInstance._monitorRules : [];
-    return manual.some((r) => !!r?.persist) || packRules.some((r) => !!r?.persist);
+  function syncBucketState(ruleId, spec, now, previous) {
+    const state = bucketStates[ruleId] ??= {
+      startedAt: now,
+      escapes: 0,
+      buckets: Object.create(null),
+      recent: new RecentWindow(),
+    };
+    if (!(state.recent instanceof RecentWindow)) state.recent = new RecentWindow(state.recent, now);
+    if (!state.buckets || Object.getPrototypeOf(state.buckets) !== null) state.buckets = toNullDict(state.buckets);
+    const labels = new Map(spec.buckets.map((bucket) => [bucket.key, bucket.label]));
+    if (!labels.has(spec.defaultBucket)) labels.set(spec.defaultBucket, spec.defaultLabel);
+    spec.primaryBucket = pricingForRule(ruleId)?.bucketKey || spec.buckets[0]?.key;
+    const primaryChanged = previous
+      ? previous.primaryBucket !== spec.primaryBucket
+      : !Object.hasOwn(state.buckets, spec.primaryBucket);
+    let changed = false;
+    if (primaryChanged && state.recent.length) {
+      state.recent = new RecentWindow();
+      changed = true;
+    }
+    for (const key of Object.keys(state.buckets)) {
+      if (labels.has(key)) continue;
+      delete state.buckets[key];
+      changed = true;
+    }
+    for (const [key, label] of labels) {
+      const bucket = state.buckets[key] ??= { total: 0, byName: Object.create(null) };
+      bucket.label = label;
+      if (!bucket.byName || Object.getPrototypeOf(bucket.byName) !== null) {
+        bucket.byName = toNullDict(bucket.byName, 500);
+      }
+    }
+    if (changed && persistIds.has(ruleId) && (pendingWrite?.ids ?? persistence.savedIds).has(ruleId)) markDirty();
   }
 
-  function loadPersistedStatsOnce() {
-    if (botInstance._rulePackStatsLoaded) return;
-    if (!hasAnyPersistRule()) return;
-    botInstance._rulePackStatsLoaded = true;
+  function markDirty() {
+    persistence.dirty = true;
+    if (pendingWrite) pendingWrite.changed = true;
+    if (!persistTimer) syncPersistTimer();
+  }
+
+  function loadPersistedStatsOnce(pausedIds, retainMissing) {
     const botId = botInstance.config?.id;
-    if (!botId) return;
+    if (!botId || botInstance._rulePackStatsLoaded || !persistIds.size) return;
     const saved = loadBotRulePackStats(botId);
+    botInstance._rulePackStatsLoaded = true;
     if (!saved || typeof saved !== "object") return;
+    if (retainMissing) {
+      for (const source of [saved.monitorStats, saved.bucketStates]) {
+        for (const id of Object.keys(source || {})) retainMissing(id);
+      }
+    }
 
-    const persistIds = new Set(
-      [...(Array.isArray(botInstance._monitorRules) ? botInstance._monitorRules : []), ...packRules]
-        .filter((r) => r?.persist)
-        .map((r) => r.id),
-    );
     if (saved.monitorStats && typeof saved.monitorStats === "object") {
       if (!botInstance._monitorStats || Object.getPrototypeOf(botInstance._monitorStats) !== null) {
         botInstance._monitorStats = toNullDict(botInstance._monitorStats);
       }
       for (const [id, st] of Object.entries(saved.monitorStats)) {
-        if (FORBIDDEN_KEYS.has(id) || !persistIds.has(id) || Object.hasOwn(botInstance._monitorStats, id)) continue;
+        if (FORBIDDEN_KEYS.has(id) || (!persistIds.has(id) && !pausedIds.has(id)) || Object.hasOwn(botInstance._monitorStats, id)) continue;
         if (st && typeof st === "object") {
           const cleanSt = { ...st };
-          if (cleanSt.byKey && typeof cleanSt.byKey === "object") cleanSt.byKey = toNullDict(cleanSt.byKey);
+          if (cleanSt.byKey && typeof cleanSt.byKey === "object") cleanSt.byKey = toNullDict(cleanSt.byKey, 500);
           botInstance._monitorStats[id] = cleanSt;
+          persistence.savedIds.add(id);
         }
       }
     }
     if (saved.bucketStates && typeof saved.bucketStates === "object") {
       const now = Date.now();
       for (const [id, b] of Object.entries(saved.bucketStates)) {
-        if (!FORBIDDEN_KEYS.has(id) && persistIds.has(id) && !Object.hasOwn(bucketStates, id) && b && typeof b === "object") {
+        if (!FORBIDDEN_KEYS.has(id) && (persistIds.has(id) || pausedIds.has(id)) && !Object.hasOwn(bucketStates, id) && b && typeof b === "object") {
           const cleanBuckets = toNullDict(b.buckets);
           for (const bk of Object.keys(cleanBuckets)) {
             const entry = cleanBuckets[bk];
@@ -225,7 +281,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
               cleanBuckets[bk] = {
                 label: typeof entry.label === "string" ? entry.label : bk,
                 total: Number.isFinite(Number(entry.total)) ? Number(entry.total) : 0,
-                byName: toNullDict(entry.byName),
+                byName: toNullDict(entry.byName, 500),
               };
             } else {
               delete cleanBuckets[bk];
@@ -235,33 +291,63 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
             startedAt: Number.isFinite(Number(b.startedAt)) ? Number(b.startedAt) : now,
             escapes: Number.isFinite(Number(b.escapes)) ? Number(b.escapes) : 0,
             buckets: cleanBuckets,
-            recent: Array.isArray(b.recent) ? b.recent : [],
+            recent: new RecentWindow(b.recent, now),
           };
+          persistence.savedIds.add(id);
         }
       }
     }
   }
 
-  function save() {
-    if (closed || !hasAnyPersistRule()) return;
+  function flushStats(periodic, retry = false) {
     const botId = botInstance.config?.id;
-    if (!botId) return;
-    const persistIds = new Set(
-      [...(Array.isArray(botInstance._monitorRules) ? botInstance._monitorRules : []), ...packRules]
-        .filter((r) => r?.persist)
-        .map((r) => r.id),
-    );
-    const monitorStats = {};
-    for (const id of persistIds) {
-      if (botInstance._monitorStats && Object.hasOwn(botInstance._monitorStats, id)) {
-        monitorStats[id] = botInstance._monitorStats[id];
+    if ((closed && !retry) || !botId || !persistence.dirty || (periodic && pendingWrite)) return;
+    const now = Date.now();
+    const monitorStats = Object.create(null);
+    const savedBuckets = Object.create(null);
+    const snapshotIds = new Set();
+    function collect(id, stats, state) {
+      if (stats) {
+        monitorStats[id] = stats;
+        snapshotIds.add(id);
+      }
+      if (state && (snapshotIds.has(id) || hasBucketData(state))) {
+        state.recent.prune(now);
+        savedBuckets[id] = { ...state, recent: Array.from(state.recent) };
+        snapshotIds.add(id);
       }
     }
-    const savedBuckets = {};
-    for (const id of persistIds) {
-      if (Object.hasOwn(bucketStates, id)) savedBuckets[id] = bucketStates[id];
+    for (const id of persistIds) collect(id, botInstance._monitorStats?.[id], bucketStates[id]);
+    for (const [id, paused] of persistence.paused) collect(id, paused.stats, paused.state);
+    if (!snapshotIds.size && !persistence.savedIds.size && !pendingWrite) {
+      persistence.dirty = false;
+      syncPersistTimer();
+      return;
     }
-    saveBotRulePackStats(botId, { version: 1, updatedAt: Date.now(), monitorStats, bucketStates: savedBuckets });
+    if (pendingWrite) {
+      for (const id of pendingWrite.ids) persistence.savedIds.add(id);
+    }
+    const attempt = { ids: snapshotIds, changed: false };
+    pendingWrite = attempt;
+    const finish = (success) => {
+      if (pendingWrite !== attempt) return;
+      pendingWrite = null;
+      if (success !== true) return;
+      persistence.savedIds = attempt.ids;
+      persistence.dirty = attempt.changed;
+      syncPersistTimer();
+    };
+    const data = { version: 1, updatedAt: now, monitorStats, bucketStates: savedBuckets };
+    const result = saveBotRulePackStats(botId, data, periodic);
+    if (result && typeof result.then === "function") {
+      result.then(finish, () => finish(false));
+    } else {
+      finish(result);
+    }
+  }
+
+  function save() {
+    flushStats(false);
   }
 
   function findBundledScript(name) {
@@ -343,7 +429,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
 
   function syncTimers() {
     if (closed) return;
-    const needsIdle = reactions.some((r) => r.rx.trigger.type === "idle_zero");
+    const needsIdle = idleReactions.length > 0;
     if (needsIdle && !idleTimer) {
       idleTimer = setInterval(() => {
         checkIdleWatchdogs(Date.now());
@@ -354,10 +440,14 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
       idleTimer = null;
     }
 
-    const needsPersist = hasAnyPersistRule();
+    syncPersistTimer();
+  }
+
+  function syncPersistTimer() {
+    const needsPersist = !closed && persistence.dirty && !!botInstance.config?.id;
     if (needsPersist && !persistTimer) {
       persistTimer = setInterval(() => {
-        save();
+        flushStats(true);
       }, 30000);
       persistTimer.unref?.();
     } else if (!needsPersist && persistTimer) {
@@ -368,9 +458,8 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
 
   function checkIdleWatchdogs(now) {
     if (closed || !botInstance.bot?.entity) return;
-    for (const item of reactions) {
+    for (const item of idleReactions) {
       const trig = item.rx.trigger;
-      if (trig.type !== "idle_zero") continue;
       const last = lastHitAt.get(trig.ruleId) ?? now;
       lastHitAt.set(trig.ruleId, last);
       const mins = (now - last) / 60000;
@@ -387,6 +476,69 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
     }
   }
 
+  function syncRuleStats(now, previousSpecs) {
+    const manual = Array.isArray(botInstance._monitorRules) ? botInstance._monitorRules : [];
+    const activeRules = new Map(packRules.map((rule) => [rule.id, rule]));
+    for (const rule of manual) {
+      if (rule?.id) activeRules.set(rule.id, rule);
+    }
+    const previousIds = persistIds;
+    persistIds = new Set();
+    for (const [id, rule] of activeRules) {
+      if (rule.persist && !FORBIDDEN_KEYS.has(id)) persistIds.add(id);
+    }
+    const pausedIds = new Set();
+    for (const pack of getAllRulePacks()) {
+      for (const rule of pack.monitorRules || []) {
+        if (rule.persist && !activeRules.has(rule.id) && !FORBIDDEN_KEYS.has(rule.id)) pausedIds.add(rule.id);
+      }
+    }
+    const retainMissing = rulePackScanIncomplete() ? (id) => {
+      if (!activeRules.has(id) && !FORBIDDEN_KEYS.has(id)) pausedIds.add(id);
+    } : null;
+    if (retainMissing) {
+      previousIds.forEach(retainMissing);
+      for (const id of persistence.paused.keys()) retainMissing(id);
+    }
+    loadPersistedStatsOnce(pausedIds, retainMissing);
+    for (const [id, paused] of persistence.paused) {
+      if (pausedIds.has(id)) continue;
+      persistence.paused.delete(id);
+      if (!persistIds.has(id)) continue;
+      if (paused.stats) (botInstance._monitorStats ??= Object.create(null))[id] = paused.stats;
+      if (paused.state) bucketStates[id] = paused.state;
+    }
+    for (const id of pausedIds) {
+      if (!previousIds.has(id) && !persistence.savedIds.has(id)) continue;
+      const stats = botInstance._monitorStats?.[id];
+      const state = bucketStates[id];
+      if (stats || hasBucketData(state)) persistence.paused.set(id, { stats, state });
+    }
+    for (const id of Object.keys(botInstance._monitorStats || {})) {
+      if (!activeRules.has(id)) delete botInstance._monitorStats[id];
+    }
+    for (const id of classifyByRuleId.keys()) {
+      if (!activeRules.has(id)) classifyByRuleId.delete(id);
+    }
+    const trackedIds = pendingWrite?.ids ?? persistence.savedIds;
+    for (const id of Object.keys(bucketStates)) {
+      if (classifyByRuleId.has(id)) continue;
+      delete bucketStates[id];
+      if (trackedIds.has(id) && !persistence.paused.has(id)) markDirty();
+    }
+    for (const [ruleId, spec] of classifyByRuleId) {
+      syncBucketState(ruleId, spec, now, previousSpecs.get(ruleId));
+    }
+    for (const id of persistIds) {
+      if (previousIds.has(id) || trackedIds.has(id)) continue;
+      if (botInstance._monitorStats?.[id] || hasBucketData(bucketStates[id])) markDirty();
+    }
+    for (const id of trackedIds) {
+      if (!persistIds.has(id) && !persistence.paused.has(id)) markDirty();
+    }
+    if (!persistIds.size) save();
+  }
+
   function reload() {
     if (closed) return { activePacks: [], packRules: [] };
     const now = Date.now();
@@ -397,10 +549,13 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
     const seenRuleIds = new Set();
     const validReactionKeys = new Set();
     const validIdleRuleIds = new Set();
+    const previousSpecs = classifyByRuleId;
     packRules = [];
     classifyByRuleId = new Map();
     pricingSpecs = [];
-    reactions = [];
+    chatReactions = [];
+    idleReactions = [];
+    ruleReactions = new Map();
 
     for (const pack of activePacks) {
       for (const r of pack.monitorRules || []) {
@@ -438,6 +593,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
           bucketKey: pack.pricing.bucketKey || null,
           prices: pack.pricing.prices || {},
           regexPrices,
+          priceCache: regexPrices.length ? new Map() : null,
         });
       }
       for (const rx of pack.reactions || []) {
@@ -451,13 +607,16 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
           reactionHits.delete(key);
         }
         validReactionKeys.add(key);
-        reactions.push({
-          key,
-          packId: pack.id,
-          rx,
-          chatRe: rx.trigger.type === "chat_regex" ? compilePattern(rx.trigger.pattern, username) : null,
-        });
-        if (rx.trigger.type === "idle_zero") {
+        const item = { key, packId: pack.id, rx };
+        if (rx.trigger.type === "chat_regex") {
+          const chatRe = compilePattern(rx.trigger.pattern, username);
+          if (chatRe) chatReactions.push({ ...item, chatRe });
+        } else if (rx.trigger.type === "rule_hit") {
+          const group = ruleReactions.get(rx.trigger.ruleId);
+          if (group) group.push(item);
+          else ruleReactions.set(rx.trigger.ruleId, [item]);
+        } else if (rx.trigger.type === "idle_zero") {
+          idleReactions.push(item);
           validIdleRuleIds.add(rx.trigger.ruleId);
           if (changed || !lastHitAt.has(rx.trigger.ruleId)) {
             lastHitAt.set(rx.trigger.ruleId, now);
@@ -474,22 +633,13 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
         reactionHits.delete(k);
       }
     }
-    const activeRuleIds = new Set(validIdleRuleIds);
-    for (const ruleId of classifyByRuleId.keys()) activeRuleIds.add(ruleId);
-    for (const r of packRules) activeRuleIds.add(r.id);
-    if (Array.isArray(botInstance._monitorRules)) {
-      for (const r of botInstance._monitorRules) {
-        if (r?.id) activeRuleIds.add(r.id);
-      }
-    }
-    for (const ruleId of Array.from(lastHitAt.keys())) {
-      if (!activeRuleIds.has(ruleId)) lastHitAt.delete(ruleId);
+    for (const ruleId of lastHitAt.keys()) {
+      if (!validIdleRuleIds.has(ruleId)) lastHitAt.delete(ruleId);
     }
 
-    loadPersistedStatsOnce();
-    for (const [ruleId, spec] of classifyByRuleId.entries()) {
-      ensureBucketState(ruleId, spec, now);
-    }
+    syncRuleStats(now, previousSpecs);
+    hasMessageWork = chatReactions.length > 0 ||
+      [...classifyByRuleId.values()].some((spec) => spec.escapeRe);
     syncTimers();
     return { activePacks, packRules };
   }
@@ -497,10 +647,19 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   function unitPriceFor(pricing, itemName) {
     if (!pricing) return null;
     if (Object.hasOwn(pricing.prices, itemName)) return pricing.prices[itemName];
+    const cache = pricing.priceCache;
+    if (!cache) return null;
+    const saved = cache.get(itemName);
+    if (saved !== undefined) return saved;
+    let price = null;
     for (const rp of pricing.regexPrices) {
-      if (rp.re.test(itemName)) return rp.price;
+      if (rp.re.test(itemName)) {
+        price = rp.price;
+        break;
+      }
     }
-    return null;
+    if (cache.size < 256 && itemName.length <= 120) cache.set(itemName, price);
+    return price;
   }
 
   function pricingForRule(ruleId) {
@@ -512,19 +671,22 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   }
 
   function classifyMatch(spec, matchInfo, now) {
-    const winTitle = plainTitle(botInstance.bot?.currentWindow);
-    const fishStats = typeof botInstance.getFishingStats === "function" ? botInstance.getFishingStats() : null;
-    const fishingActive = !!botInstance.fishingActive;
-    const biteAt = fishStats?.lastReelEvidence?.bite ? fishStats.lastReelEvidence.at : null;
+    let winTitle;
+    let biteAt;
     const item = String(matchInfo.key || matchInfo.rawVal || "").trim();
     const text = String(matchInfo.text || "");
 
     for (const b of spec.buckets) {
       if (b.itemRe && !b.itemRe.test(item)) continue;
-      if (b.winRe && !b.winRe.test(winTitle)) continue;
       if (b.lineRe && !b.lineRe.test(text)) continue;
-      if (typeof b.fishingActive === "boolean" && b.fishingActive !== fishingActive) continue;
+      if (typeof b.fishingActive === "boolean" && b.fishingActive !== !!botInstance.fishingActive) continue;
+      if (b.winRe && !b.winRe.test(winTitle ??= plainTitle(botInstance.bot?.currentWindow))) continue;
       if (b.recentBiteSec !== undefined && b.recentBiteSec > 0) {
+        if (biteAt === undefined) {
+          const evidence = typeof botInstance.getFishingStats === "function"
+            ? botInstance.getFishingStats()?.lastReelEvidence : null;
+          biteAt = evidence?.bite ? evidence.at ?? null : null;
+        }
         const ageMs = biteAt != null && now >= biteAt ? now - biteAt : Infinity;
         if (ageMs > b.recentBiteSec * 1000) continue;
       }
@@ -534,19 +696,19 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   }
 
   function onMessage(_jsonMsg, text, now) {
-    if (closed) return false;
+    if (closed || !hasMessageWork) return false;
     let changed = false;
     for (const [ruleId, spec] of classifyByRuleId.entries()) {
       if (spec.escapeRe?.test(text)) {
-        const st = ensureBucketState(ruleId, spec, now);
+        const st = bucketStates[ruleId];
         if (st) {
           st.escapes = (st.escapes || 0) + 1;
+          if (persistIds.has(ruleId)) markDirty();
           changed = true;
         }
       }
     }
-    for (const item of reactions) {
-      if (item.rx.trigger.type !== "chat_regex" || !item.chatRe) continue;
+    for (const item of chatReactions) {
       const m = item.chatRe.exec(text);
       if (m) {
         executeAction(
@@ -564,12 +726,13 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
 
   function onRuleMatch(rule, matchInfo, now) {
     if (closed || FORBIDDEN_KEYS.has(rule.id)) return;
-    lastHitAt.set(rule.id, now);
+    if (persistIds.has(rule.id)) markDirty();
+    if (lastHitAt.has(rule.id)) lastHitAt.set(rule.id, now);
     const spec = classifyByRuleId.get(rule.id);
     let hitBucketKey = null;
 
     if (spec) {
-      const st = ensureBucketState(rule.id, spec, now);
+      const st = bucketStates[rule.id];
       hitBucketKey = classifyMatch(spec, matchInfo, now);
       if (st && hitBucketKey && !FORBIDDEN_KEYS.has(hitBucketKey)) {
         if (!Object.hasOwn(st.buckets, hitBucketKey)) {
@@ -582,21 +745,18 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
         const count = typeof matchInfo.val === "number" && Number.isFinite(matchInfo.val) ? matchInfo.val : 1;
         const itemName = String(matchInfo.key || matchInfo.rawVal || rule.label || "未命名").trim();
         bucket.total += count;
-        if (!FORBIDDEN_KEYS.has(itemName) && (Object.hasOwn(bucket.byName, itemName) || Object.keys(bucket.byName).length < 500)) {
-          bucket.byName[itemName] = (Object.hasOwn(bucket.byName, itemName) ? bucket.byName[itemName] : 0) + count;
+        if (!FORBIDDEN_KEYS.has(itemName)) {
+          const previous = ensureMonitorKey(bucket.byName, itemName, initialCount);
+          if (previous !== undefined) bucket.byName[itemName] = previous + count;
         }
-        const pricing = pricingForRule(rule.id);
-        const primaryBucket = pricing?.bucketKey || spec.buckets[0]?.key;
-        if (!primaryBucket || hitBucketKey === primaryBucket) {
-          st.recent.push({ at: now, count, item: itemName });
-          st.recent = st.recent.filter((e) => now - e.at < 600000).slice(-2000);
-        }
+        if (!spec.primaryBucket || hitBucketKey === spec.primaryBucket) st.recent.push(now, count, itemName);
       }
     }
 
-    for (const item of reactions) {
+    const matching = ruleReactions.get(rule.id);
+    if (!matching) return;
+    for (const item of matching) {
       const trig = item.rx.trigger;
-      if (trig.type !== "rule_hit" || trig.ruleId !== rule.id) continue;
       if (trig.bucketKey && hitBucketKey !== trig.bucketKey) continue;
       const prev = reactionHits.get(item.key) || 0;
       const nextCount = prev + 1;
@@ -627,7 +787,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
       const pricing = pricingForRule(ruleId);
       if (!spec && !(pricing && pricing.ruleId === ruleId)) continue;
 
-      const st = spec ? ensureBucketState(ruleId, spec, now) : null;
+      const st = spec ? bucketStates[ruleId] : null;
       const bucketsOut = [];
       let totalValue = 0;
       let hasPricing = false;
@@ -695,12 +855,12 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
       const startedAt = st?.startedAt || now;
       const windowMinutes = Math.max(1 / 60, Math.min(10, (now - startedAt) / 60000));
       if (st) {
-        st.recent = st.recent.filter((e) => now - e.at < 600000);
-        for (const e of st.recent) {
-          recentItems += e.count;
-          const unit = unitPriceFor(pricing, e.item);
+        st.recent.prune(now);
+        for (const entry of st.recent) {
+          recentItems += entry.count;
+          const unit = unitPriceFor(pricing, entry.item);
           if (unit != null) {
-            recentValue += e.count * unit;
+            recentValue += entry.count * unit;
             recentHasPrice = true;
           }
         }
@@ -762,27 +922,34 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
   }
 
   function reset() {
+    if (closed) return;
+    persistence.paused.clear();
     const now = Date.now();
     for (const k of Object.keys(bucketStates)) delete bucketStates[k];
     lastHitAt.clear();
     for (const [ruleId, spec] of classifyByRuleId.entries()) {
-      ensureBucketState(ruleId, spec, now);
-      lastHitAt.set(ruleId, now);
+      syncBucketState(ruleId, spec, now);
     }
-    for (const item of reactions) {
-      if (item.rx.trigger.type === "idle_zero") {
-        lastHitAt.set(item.rx.trigger.ruleId, now);
-      }
+    for (const item of idleReactions) {
+      lastHitAt.set(item.rx.trigger.ruleId, now);
     }
     reactionCooldowns.clear();
     reactionHits.clear();
+    if (persistence.savedIds.size || pendingWrite) markDirty();
     save();
     pushStats();
   }
 
   function close() {
-    if (closed) return;
+    if (closed) return !persistence.dirty;
     save();
+    if (persistence.dirty) {
+      botInstance.retryRulePackSave = () => {
+        flushStats(false, true);
+        if (!persistence.dirty) botInstance.retryRulePackSave = undefined;
+        return !persistence.dirty;
+      };
+    }
     closed = true;
     if (idleTimer) {
       clearInterval(idleTimer);
@@ -792,6 +959,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
       clearInterval(persistTimer);
       persistTimer = null;
     }
+    return !persistence.dirty;
   }
 
   reload();
@@ -800,9 +968,7 @@ function createRulePackRuntime(botInstance, callbacks = {}) {
     reload,
     getActivePacks: () => activePacks,
     getPackRules: () => packRules,
-    hasMessageWork: () =>
-      reactions.some((r) => r.rx.trigger.type === "chat_regex") ||
-      [...classifyByRuleId.values()].some((s) => !!s.escapeRe),
+    hasMessageWork: () => hasMessageWork,
     onMessage,
     onRuleMatch,
     enrich,

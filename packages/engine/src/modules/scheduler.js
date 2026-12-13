@@ -3,14 +3,15 @@ const { isChatBlocked } = require('../utils/chatSafety'); // 与脚本引擎/复
 module.exports = (botInstance) => {
     let lastMinute = ""; // 记录上一次执行的分钟，防止在一分钟内重复触发
 
-    const checkInterval = setInterval(() => {
+    let checkInterval = null;
+    const check = () => {
         const bot = botInstance.bot;
         // 只有机器人在线且已进入世界才执行
         if (!bot?.entity) return;
 
         // 获取当前账号的定时配置：空表直接返回，避免无任务时每 10s 分配 Date 与字符串
         const schedules = botInstance.config.settings?.schedules;
-        if (!schedules || schedules.length === 0) return;
+        if (!Array.isArray(schedules) || schedules.length === 0) return;
 
         const now = new Date();
         const currentTime = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
@@ -22,9 +23,9 @@ module.exports = (botInstance) => {
         lastMinute = currentTime;
 
         schedules.forEach(s => {
-            if (s.time === currentTime) {
+            if (s?.time === currentTime) {
                 const command = s.command || s.cmd; // UI 发 command；兼容旧数据 cmd
-                if (!command) return;
+                if (typeof command !== 'string' || !command) return;
                 // 安全过滤：定时指令同样不得绕过命令黑名单（与 script_engine/respawnCommand 一致）
                 if (isChatBlocked(command)) {
                     botInstance.io.to(botInstance._room).to('admin').emit('log', {
@@ -35,7 +36,10 @@ module.exports = (botInstance) => {
                     });
                     return;
                 }
-                bot.chat(command);
+                try { bot.chat(command); } catch (error) {
+                    botInstance.uiLog?.(`定时任务发送失败: ${error.message}`);
+                    return;
+                }
                 botInstance.io.to(botInstance._room).to('admin').emit('log', {
                     user: botInstance.config.username,
                     ownerId: botInstance.config.ownerId,
@@ -44,15 +48,22 @@ module.exports = (botInstance) => {
                 });
             }
         });
-    }, 10000); // 10秒检查一次，比1分钟检查一次更稳
-
-    // 修复内存泄漏: 保存定时器ID
-    botInstance.timers = botInstance.timers || [];
-    botInstance.timers.push(checkInterval);
-
-    // 添加清理钩子（不再单独监听 end 事件，由 cleanup 统一处理）
+    };
+    const refresh = () => {
+        const schedules = botInstance.config.settings?.schedules;
+        if (Array.isArray(schedules) && schedules.length > 0) {
+            if (!checkInterval) checkInterval = setInterval(check, 10000);
+        } else if (checkInterval) {
+            clearInterval(checkInterval);
+            checkInterval = null;
+        }
+    };
+    botInstance.refreshScheduler = refresh;
+    refresh();
     botInstance.cleanupHooks = botInstance.cleanupHooks || [];
     botInstance.cleanupHooks.push(() => {
-        clearInterval(checkInterval);
+        if (checkInterval) clearInterval(checkInterval);
+        checkInterval = null;
+        if (botInstance.refreshScheduler === refresh) delete botInstance.refreshScheduler;
     });
 };

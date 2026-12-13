@@ -6,6 +6,24 @@ const zlib = require("zlib");
 const { getVersionVisualMap, BlockShape } = require("../dist/viewer/blockVisuals.js");
 const { packChunkColumn } = require("../dist/viewer/chunkPacker.js");
 
+test("方块视觉映射按版本共享，超限淘汰冷版本且旧会话仍能读取原调色板", (context) => {
+  const modules = require("node:module");
+  const load = modules._load;
+  context.mock.method(modules, "_load", function (key, ...args) {
+    if (key === "minecraft-data") return () => ({ blocksArray: [{ id: 1, name: "stone" }] });
+    return load.call(this, key, ...args);
+  });
+  const limit = process.env.MCBOT_LOW_MEMORY === "1" ? 4 : 12;
+  const hot = getVersionVisualMap("fixture-hot");
+  const old = getVersionVisualMap("fixture-cold");
+  for (let index = 2; index < limit; index++) getVersionVisualMap(`fixture-${index}`);
+  assert.strictEqual(getVersionVisualMap("fixture-hot"), hot);
+  getVersionVisualMap("fixture-next");
+  assert.strictEqual(getVersionVisualMap("fixture-hot"), hot);
+  assert.notStrictEqual(getVersionVisualMap("fixture-cold"), old);
+  assert.ok(old.stateToVisual[16] > 0);
+});
+
 test("getVersionVisualMap：1.8.8 ~ 1.21.4 全版本映射与调色板体积极简", () => {
   for (const ver of ["1.8.8", "1.12.2", "1.16.5", "1.20.1", "1.21.4"]) {
     const vm = getVersionVisualMap(ver);

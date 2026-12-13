@@ -5,10 +5,10 @@
 //      所以一批挖完后统一等一小会儿复核，被改回的算失败，不会误记收获、也不会往原地补种。
 // 本模块不认识任何具体服务器：任务、落脚点、移动、换手持、记账全部由调用方通过钩子提供。
 const { Vec3 } = require('vec3');
+const { createTaskRun, confirmationDelay, digBlock, cancelled } = require('../utils/taskRun');
 
 const EYE_HEIGHT = 1.62;
 const DEFAULT_REACH = 4.2; // 略小于原版 4.5，给反作弊和站位误差留余量
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const keyOf = (p) => `${p.x},${p.y},${p.z}`;
 const colKey = (x, z) => x * 131072 + z; // 数字键比字符串键快，农场坐标远小于 ±65536
 
@@ -185,7 +185,44 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
         band: 7,
         ...options,
     };
-    const check = hooks.check || (() => {});
+    o.placeConcurrency = Math.max(1, Math.floor(Number(o.placeConcurrency)) || 1);
+    let run;
+    let activeBot;
+    const completed = new Set();
+    const taskKey = task => `${task.kind}:${keyOf(task.pos)}`;
+    const check = () => {
+        run.check();
+        if (getBot() !== activeBot || !activeBot?.entity?.position) throw cancelled();
+        hooks.check?.();
+    };
+    const exclusive = async (operation, ...args) => {
+        if (run) throw Error('扫田任务正在运行');
+        activeBot = getBot();
+        run = createTaskRun(o.botInstance, activeBot);
+        const cancel = () => { if (!o.botInstance || !run.current()) run.cancel(); };
+        activeBot?.on?.('spawn', cancel);
+        completed.clear();
+        attempts.clear();
+        badStands.clear();
+        try {
+            check();
+            return await operation(...args);
+        } finally {
+            activeBot?.removeListener?.('spawn', cancel);
+            run.cancel();
+            run = activeBot = null;
+        }
+    };
+    const pendingTasks = tasks => {
+        const seen = new Set();
+        return tasks.filter(task => {
+            const key = taskKey(task);
+            if (seen.has(key) || completed.has(key)) return false;
+            seen.add(key);
+            return true;
+        });
+    };
+    const sleep = ms => run.sleep(ms);
     const stats = { stops: 0, moves: 0, harvested: 0, planted: 0, reverted: 0, failed: 0, unreachable: 0, startedAt: Date.now() };
     const attempts = new Map(); // 任务被选中却没完成的次数，防止死循环
     const badStands = new Map(); // 落脚格 -> 失败次数
@@ -208,38 +245,62 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
         return eyeDistanceFrom(eye, t.pos) <= reachOf(t) + 0.15 && canReach(feetOf(bot), t) && lineOfSight(eye, t);
     }
 
+    function readTarget(bot, task) {
+        check();
+        const pos = vec(task.pos);
+        const block = bot.blockAt(pos);
+        const below = bot.blockAt(pos.offset(0, -1, 0));
+        if (!block || (task.kind === 'plant' && !below) || !reachableNow(bot, task)) return null;
+        if (hooks.valid && !hooks.valid(task, block, below)) return null;
+        if (!hooks.valid && (task.kind === 'plant') !== (block.type === 0 || block.name === 'air')) return null;
+        return { block, below };
+    }
+
     async function harvestBatch(bot, list, followUps) {
         const dug = [];
         for (const t of list) {
-            check();
-            const block = bot.blockAt(vec(t.pos));
-            const below = bot.blockAt(vec(t.pos).offset(0, -1, 0));
-            if (!block || (hooks.valid && !hooks.valid(t, block, below))) continue;
-            if (!reachableNow(bot, t)) continue;
-            await hooks.equip?.(t);
-            check();
+            const before = readTarget(bot, t);
+            if (!before) continue;
+            const name = before.block.name;
             try {
-                await bot.dig(block, true);
+                if (hooks.equip) await run.wait(() => hooks.equip(t), 8000, '切换工具');
             } catch (err) {
+                check();
+                if (hooks.isFatal?.(err)) throw err;
+                stats.failed++;
+                hooks.onFail?.(t, 'equip-failed', err);
+                continue;
+            }
+            const current = readTarget(bot, t);
+            if (!current || current.block.name !== name) continue;
+            try {
+                await digBlock(run, bot, current.block, true);
+            } catch (err) {
+                check();
+                if (hooks.isFatal?.(err)) throw err;
+                if (err.code === 'TASK_TIMEOUT') completed.add(taskKey(t));
                 stats.failed++;
                 hooks.onFail?.(t, 'dig-failed', err);
                 continue;
             }
-            dug.push({ t, name: block.name, metadata: block.metadata });
+            check();
+            dug.push({ t, name });
             if (o.digGapMs) await sleep(o.digGapMs);
         }
         if (!dug.length) return 0;
         // 服务器拒绝挖掘时会补发方块更新把作物改回去；等一下再统一复核。
-        await sleep(o.confirmMs);
+        await sleep(options.confirmMs ?? confirmationDelay(bot, o.confirmMs));
         let done = 0;
         for (const d of dug) {
+            check();
             const now = bot.blockAt(vec(d.t.pos));
-            if (now && now.name === d.name) {
+            if (!now || now.name === d.name) {
                 stats.reverted++;
                 hooks.onFail?.(d.t, 'reverted');
                 continue;
             }
             done++;
+            completed.add(taskKey(d.t));
             stats.harvested++;
             attempts.delete(keyOf(d.t.pos));
             const next = hooks.onHarvest?.(d.t, now);
@@ -252,37 +313,43 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
     // 不走 mineflayer 默认的「先等一个 tick 转头」，直接带朝向发包。
     const UP = new Vec3(0, 1, 0);
     // mineflayer 种不上时要等满 5 秒才报错；服务器正常回应只要几十毫秒，等 placeTimeoutMs 没回应就算失败
-    const placeOnce = (bot, below) => {
-        let timer;
-        const place = typeof bot._placeBlockWithOptions === 'function'
+    const placeOnce = (bot, below) =>
+        run.wait(() => typeof bot._placeBlockWithOptions === 'function'
             ? bot._placeBlockWithOptions(below, UP, { swingArm: 'right', forceLook: true })
-            : bot.placeBlock(below, UP); // 等到服务器发来方块更新才返回，不是本地预测
-        place.catch(() => {}); // 超时后它迟到的报错不再有人等
-        return Promise.race([place, new Promise((_, reject) => { timer = setTimeout(() => reject(Error('补种未确认')), o.placeTimeoutMs); })])
-            .finally(() => clearTimeout(timer));
-    };
+            : bot.placeBlock(below, UP), options.placeTimeoutMs ?? confirmationDelay(bot, o.placeTimeoutMs), '补种');
     async function plantBatch(bot, list) {
-        let done = 0, group;
+        let done = 0, group, failure;
         const inflight = new Set();
-        const settle = () => Promise.all([...inflight]);
+        const settle = async () => {
+            await Promise.all(inflight);
+            if (failure) throw failure;
+            check();
+        };
         const placeOne = async (t, below) => {
             try {
                 await placeOnce(bot, below);
             } catch (err) {
+                check();
+                if (hooks.isFatal?.(err)) throw err;
+                if (err.code === 'TASK_TIMEOUT') completed.add(taskKey(t));
                 stats.failed++;
                 hooks.onFail?.(t, 'place-failed', err);
                 return;
             }
-            if (hooks.onPlant?.(t, bot.blockAt(vec(t.pos))) === false) {
+            check();
+            const now = bot.blockAt(vec(t.pos));
+            if (!now || now.type === 0 || now.name === 'air' || hooks.onPlant?.(t, now) === false) {
                 stats.failed++;
                 return;
             }
+            completed.add(taskKey(t));
             done++;
             stats.planted++;
             attempts.delete(keyOf(t.pos));
         };
         try {
             for (const t of list) {
+                if (failure) throw failure;
                 check();
                 let block = bot.blockAt(vec(t.pos));
                 let below = bot.blockAt(vec(t.pos).offset(0, -1, 0));
@@ -290,7 +357,9 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
                 if (!reachableNow(bot, t)) continue;
                 if (hooks.prepare && (!hooks.needsPrepare || hooks.needsPrepare(t, block, below))) {
                     await settle();
-                    await hooks.prepare(t, block, below);
+                    const target = readTarget(bot, t);
+                    if (!target) continue;
+                    await run.wait(() => hooks.prepare(t, target.block, target.below), 10000, '补种准备');
                     group = undefined; // 锄地换过手持
                     check();
                     block = bot.blockAt(vec(t.pos));
@@ -302,9 +371,10 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
                 // 换手持失败（例如这种种子刚好用完）只跳过这一株，不让整轮中断
                 const equip = async () => {
                     try {
-                        await hooks.equip?.(t);
+                        if (hooks.equip) await run.wait(() => hooks.equip(t), 8000, '切换种子');
                         return true;
                     } catch (err) {
+                        check();
                         if (hooks.isFatal?.(err)) throw err;
                         stats.failed++;
                         hooks.onFail?.(t, 'equip-failed', err);
@@ -319,6 +389,7 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
                 if (inflight.size && (!held || (typeof held.count === 'number' && held.count <= inflight.size))) {
                     await settle();
                     if (o.restockWaitMs) await sleep(o.restockWaitMs);
+                    check();
                     // 在途的落地后种子可能已经用完：重新复核再换手持
                     block = bot.blockAt(vec(t.pos));
                     below = bot.blockAt(vec(t.pos).offset(0, -1, 0));
@@ -327,8 +398,13 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
                     check();
                 }
                 while (inflight.size >= o.placeConcurrency) await Promise.race(inflight);
-                const p = placeOne(t, below).finally(() => inflight.delete(p));
-                inflight.add(p);
+                if (failure) throw failure;
+                const current = readTarget(bot, t);
+                if (!current || current.block.name !== block.name) continue;
+                const placement = placeOne(t, current.below)
+                    .catch(error => { failure ??= error; })
+                    .finally(() => inflight.delete(placement));
+                inflight.add(placement);
                 if (o.placeGapMs) await sleep(o.placeGapMs);
             }
         } finally {
@@ -339,6 +415,8 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
 
     // 在当前位置把够得着的任务做完：先收割，再补种（含收割后立即补的同格）。
     async function actHere(tasks) {
+        check();
+        tasks = pendingTasks(tasks);
         const bot = getBot();
         const eye = eyeOf(bot);
         const byDistance = (a, b) => eyeDistanceFrom(eye, a.pos) - eyeDistanceFrom(eye, b.pos);
@@ -346,11 +424,12 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
         const plant = tasks.filter((t) => t.kind === 'plant');
         const followUps = [];
         const harvested = await harvestBatch(bot, harvest, followUps);
+        check();
         const seen = new Set(plant.map((t) => keyOf(t.pos)));
         for (const t of followUps) if (!seen.has(keyOf(t.pos))) { seen.add(keyOf(t.pos)); plant.push(t); }
         // 同一种子的排在一起：一站最多换几次手持（小麦/甜菜隔行种时按距离排会每株都换）
         plant.sort((a, b) => (groupOf(a) < groupOf(b) ? -1 : groupOf(a) > groupOf(b) ? 1 : byDistance(a, b)));
-        const planted = await plantBatch(bot, plant);
+        const planted = await plantBatch(bot, pendingTasks(plant));
         return { harvested, planted };
     }
 
@@ -364,9 +443,9 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
         for (let stop = 0; stop < maxStops; stop++) {
             check();
             if (limits.deadline && Date.now() > limits.deadline) return { ...stats, reason: 'deadline' };
-            await hooks.between?.();
+            if (hooks.between) await run.wait(() => hooks.between(), 30000, '站间等待');
             check();
-            const tasks = getTasks().filter((t) => (attempts.get(keyOf(t.pos)) || 0) < o.maxAttempts);
+            const tasks = pendingTasks(getTasks()).filter((t) => (attempts.get(keyOf(t.pos)) || 0) < o.maxAttempts);
             if (!tasks.length) return { ...stats, reason: 'done' };
             const bot = getBot();
             const from = feetOf(bot);
@@ -383,9 +462,11 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
             for (const t of plan.tasks) attempts.set(keyOf(t.pos), (attempts.get(keyOf(t.pos)) || 0) + 1);
             if (plan.travel > 0) {
                 try {
-                    await hooks.moveTo(plan.stand);
+                    await run.wait(() => hooks.moveTo(plan.stand), 30000, '移动');
+                    check();
                     stats.moves++;
                 } catch (err) {
+                    check();
                     if (hooks.isFatal?.(err)) throw err;
                     const k = keyOf(plan.stand);
                     badStands.set(k, (badStands.get(k) || 0) + 1);
@@ -400,6 +481,7 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
             }
             stats.stops++;
             await actHere(plan.tasks);
+            check();
             for (const t of plan.tasks) {
                 if ((attempts.get(keyOf(t.pos)) || 0) >= o.maxAttempts) hooks.onFail?.(t, 'stuck');
             }
@@ -421,10 +503,10 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
         const ordered = d(route[route.length - 1]) < d(route[0]) ? [...route].reverse() : route; // 从离自己近的一头开始
         for (const stand of ordered) {
             check();
-            await hooks.between?.();
+            if (hooks.between) await run.wait(() => hooks.between(), 30000, '站间等待');
             check();
             if ((badStands.get(keyOf(stand)) || 0) >= o.maxMoveFailures) continue;
-            const hits = getTasks().filter((t) => (attempts.get(keyOf(t.pos)) || 0) < o.maxAttempts
+            const hits = pendingTasks(getTasks()).filter((t) => (attempts.get(keyOf(t.pos)) || 0) < o.maxAttempts
                 && eyeDistance(stand, t.pos) <= reachOf(t) && canReach(stand, t));
             if (!hits.length) continue;
             const here = feetOf(getBot());
@@ -433,9 +515,11 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
             if (away && hits.length < o.routeMinBatch) continue;
             if (away) {
                 try {
-                    await hooks.moveTo(stand);
+                    await run.wait(() => hooks.moveTo(stand), 30000, '移动');
+                    check();
                     stats.moves++;
                 } catch (err) {
+                    check();
                     if (hooks.isFatal?.(err)) throw err;
                     badStands.set(keyOf(stand), (badStands.get(keyOf(stand)) || 0) + 1);
                     // 这个点去不了：它负责的格子交给调用方延后，下一圈不再反复撞同一处
@@ -451,7 +535,12 @@ function createFarmSweeper(botOrGetter, hooks = {}, options = {}) {
         return { ...stats, reason: 'route-done' };
     }
 
-    return { sweep, sweepRoute, actHere, stats, planNext, isStand };
+    return {
+        sweep: (getTasks, limits = {}) => exclusive(sweep, getTasks, limits),
+        sweepRoute: (route, getTasks) => exclusive(sweepRoute, route, getTasks),
+        actHere: tasks => exclusive(actHere, tasks),
+        stats, planNext, isStand,
+    };
 }
 
 /**

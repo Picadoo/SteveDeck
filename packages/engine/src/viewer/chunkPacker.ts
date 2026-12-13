@@ -21,6 +21,7 @@ import type { VersionVisualMap } from "./blockVisuals";
 // 复用临时缓冲区（单线程 Node.js 安全，避免频繁 GC）
 const tmpVisuals = new Uint16Array(4096);
 const tmpLocalIdx = new Uint16Array(4096);
+const tmpPalette = new Uint16Array(256);
 let tmpV2L = new Int16Array(2048).fill(-1);
 const tmpPos = new Vec3(0, 0, 0);
 
@@ -83,6 +84,68 @@ function bitsForPalette(len: number): number {
   return 16;
 }
 
+interface StateReader {
+  capacity: number;
+  get(index: number): number;
+}
+
+function readIndexedSection(reader: StateReader, lookup: Uint16Array): number {
+  const first = lookup[reader.get(0)] || 0;
+  tmpVisuals[0] = first;
+  let changed = 0;
+  for (let index = 1; index < 4096; index++) {
+    const visual = lookup[reader.get(index)] || 0;
+    tmpVisuals[index] = visual;
+    changed |= first ^ visual;
+  }
+  return changed ? -1 : first;
+}
+
+function readSection(section: any, states: Uint16Array): number | undefined {
+  const data = section?.data;
+  if (!data) return;
+  if (Buffer.isBuffer(data) && data.length >= 8192 && typeof section.getBlockStateId === "function") {
+    const first = states[data.readUInt16LE(0)] || 0;
+    let changed = 0;
+    for (let index = 0; index < 4096; index++) {
+      const visual = states[data.readUInt16LE(index * 2)] || 0;
+      tmpVisuals[index] = visual;
+      changed |= first ^ visual;
+    }
+    return changed ? -1 : first;
+  }
+  const modern = typeof section.get === "function" && typeof data.get === "function";
+  if (modern && data.capacity === 4096 && Number.isInteger(data.value) && !data.data) {
+    return states[data.value] || 0;
+  }
+  if (!modern && typeof section.getBlock !== "function") return;
+  const reader = modern ? data.data : data;
+  if (reader?.capacity !== 4096 || typeof reader.get !== "function" || !(reader.data instanceof Uint32Array)) return;
+  const palette = modern ? data.palette : section.palette;
+  if (palette == null) return readIndexedSection(reader, states);
+  if (!Array.isArray(palette) || !palette.length || palette.length > tmpPalette.length) return;
+  const first = states[palette[0]] || 0;
+  let changed = 0;
+  for (let index = 0; index < palette.length; index++) {
+    const visual = states[palette[index]] || 0;
+    tmpPalette[index] = visual;
+    changed |= first ^ visual;
+  }
+  if (!changed) return first;
+  tmpPalette.fill(0, palette.length);
+  return readIndexedSection(reader, tmpPalette);
+}
+
+function scanSection(column: any, sy: number, visualMap: VersionVisualMap): number {
+  let changed = 0;
+  for (let index = 0; index < 4096; index++) {
+    const visual = getVisualIdAt(column, index & 15, sy + (index >> 8), (index >> 4) & 15, visualMap);
+    tmpVisuals[index] = visual;
+    changed |= tmpVisuals[0] ^ visual;
+  }
+  return changed ? -1 : tmpVisuals[0];
+}
+
 /**
  * 将一个 prismarine-chunk column 编码为 deflateRaw 压缩二进制 Buffer。
  * 若整个区块为空（无任何非空气方块），仍返回 0-section 头以便客户端清除旧区块。
@@ -97,6 +160,8 @@ export function packChunkColumn(
   const worldHeight = typeof column?.worldHeight === "number" ? column.worldHeight : 256;
   const numSections = Math.floor(worldHeight / 16);
   const sectionsArr = Array.isArray(column?.sections) ? column.sections : null;
+  const directRead = sectionsArr && !Object.hasOwn(column, "getBlockStateId") &&
+    typeof column.getBlockStateId === "function" && !visualMap.stateToVisual[0];
   const isOpaque = visualMap.isOpaque;
 
   const encodedSections: Buffer[] = [];
@@ -106,20 +171,23 @@ export function packChunkColumn(
     if (sectionsArr && !sectionsArr[si]) continue;
 
     const sy = minY + si * 16;
-    let hasNonAir = false;
-
-    let i = 0;
-    for (let dy = 0; dy < 16; dy++) {
-      const y = sy + dy;
-      for (let dz = 0; dz < 16; dz++) {
-        for (let dx = 0; dx < 16; dx++) {
-          const vid = getVisualIdAt(column, dx, y, dz, visualMap);
-          tmpVisuals[i++] = vid;
-          if (vid !== 0) hasNonAir = true;
-        }
-      }
+    let uniform: number | undefined;
+    if (directRead) {
+      try {
+        uniform = readSection(sectionsArr[si], visualMap.stateToVisual);
+      } catch {}
     }
-    if (!hasNonAir) continue;
+    uniform ??= scanSection(column, sy, visualMap);
+    if (uniform === 0) continue;
+    if (uniform > 0) {
+      const single = Buffer.allocUnsafe(7);
+      single.writeInt16LE(sy, 0);
+      single.writeUInt16LE(1, 2);
+      single[4] = 0;
+      single.writeUInt16LE(uniform, 5);
+      encodedSections.push(single);
+      continue;
+    }
 
     // 内部完全不可见实心体归并（仅替换 1..14 内部且 6 邻居全为实心的方块）：
     // 绝不影响任何可见表面或边界剔除，同时把地下实心矿石/杂岩压成与外壳一致的单一颜色，deflate 体积骤降！

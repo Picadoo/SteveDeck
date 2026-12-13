@@ -1,6 +1,36 @@
+const { createTaskRun, watchWorld, cancelled } = require('../utils/taskRun');
+const gotoWithTimeout = require('../utils/gotoWithTimeout');
+
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
     let mcData = null;
+    let pending;
+    let disposed = false;
+    const clear = () => {
+        pending?.run.cancel();
+        pending = null;
+        mcData = null;
+    };
+    watchWorld(botInstance, clear);
+    botInstance.cleanupHooks.push(() => { disposed = true; clear(); });
+
+    const perform = (key, target, action) => {
+        if (disposed || botInstance.bot !== bot) throw cancelled();
+        if (pending?.run.current() && pending.key === key && pending.target === target) return pending.promise;
+        pending?.run.cancel();
+        const run = createTaskRun(botInstance, bot);
+        const entry = pending = { key, target, run };
+        entry.promise = action(run).finally(() => { if (pending === entry) pending = null; });
+        return entry.promise;
+    };
+
+    const checkEntity = (run, target, range) => {
+        run.check();
+        if (!bot.entity?.position || bot.entities?.[target.id] !== target || !target.position || target.isValid === false) {
+            throw Error('目标实体不存在或已离开');
+        }
+        if (!(bot.entity.position.distanceTo(target.position) <= range)) throw Error('目标实体距离过远');
+    };
 
     // 取带颜色的名字（兼容 ChatMessage / 字符串）
     const nameMotd = (v) => {
@@ -38,7 +68,7 @@ module.exports = (botInstance) => {
 
         const out = [];
         for (const entity of Object.values(bot.entities)) {
-            if (entity === bot.entity) continue;
+            if (!entity?.position || entity === bot.entity || entity.isValid === false) continue;
             if (['object', 'item', 'xp_orb', 'orb'].includes(entity.type)) continue;
             const dist = bot.entity.position.distanceTo(entity.position);
             if (dist >= 32) continue;
@@ -80,90 +110,57 @@ module.exports = (botInstance) => {
         const policy = require('../adapters').getServerAdapter(botInstance.config)?.npcPolicy;
         const custom = policy?.metadataName === true;
         const rawInput = String(input ?? '').trim();
-        const byExactId = /^\d+$/.test(rawInput) ? bot.entities?.[Number(rawInput)] : null;
-        const target = (byExactId && byExactId !== bot.entity)
-            ? byExactId
+        if (!rawInput) throw Error('请指定交互目标');
+        const eligible = entity => entity?.position && entity !== bot.entity && entity.isValid !== false
+            && !(policy?.excludeRealPlayers && entity.type === 'player' && bot.players?.[entity.username] && /^[A-Za-z0-9_]{1,16}$/.test(entity.username || ''));
+        const target = /^\d+$/.test(rawInput)
+            ? bot.entities?.[Number(rawInput)]
             : bot.nearestEntity((entity) => {
-                if (entity === bot.entity) return false;
-                if (policy?.excludeRealPlayers && entity.type === 'player' && bot.players?.[entity.username] && /^[A-Za-z0-9_]{1,16}$/.test(entity.username || '')) return false;
-                const name = (policy?.metadataName ? nameMotd(entity.customName ?? entity.metadata?.[2] ?? entity.username) : entity.customName || entity.username || "").replace(/§./gi, '').toLowerCase();
-                return name.includes(rawInput.toLowerCase()) || entity.id.toString() === rawInput;
+                if (!eligible(entity)) return false;
+                const name = nameMotd(entity.customName ?? (custom ? entity.metadata?.[2] : null) ?? entity.username);
+                return name.replace(/§./gi, '').toLowerCase().includes(rawInput.toLowerCase());
             });
 
-        if (!target) {
+        if (!eligible(target)) {
             const msg = `未找到目标: "${rawInput}"`;
-            botInstance.io.to(botInstance._room).to('admin').emit('log', {
-                user: bot.username,
-                ownerId: botInstance.config.ownerId,
-                msg
-            });
+            botInstance.uiLog?.(msg);
             throw new Error(msg);
         }
 
-        try {
+        return perform(`npc:${target.id}`, target, async run => {
             if (policy?.requireEmptyCursor && bot.inventory?.selectedItem) throw Error('鼠标上还有物品，请先放回');
             const dist = bot.entity.position.distanceTo(target.position);
             // 已经在 3.6 格交互范围内（含隔柜台场景）直接转身右键，0 延迟免寻路
             if (dist > 3.6) {
                 const { goals } = require('mineflayer-pathfinder');
-                const gotoWithTimeout = require('../utils/gotoWithTimeout');
-                botInstance.io.to(botInstance._room).to('admin').emit('log', {
-                    user: bot.username,
-                    ownerId: botInstance.config.ownerId,
-                    msg: `正在同步坐标并靠近...`
-                });
+                botInstance.uiLog?.('正在同步坐标并靠近...');
 
                 const nearGoal = new goals.GoalNear(target.position.x, target.position.y, target.position.z, 2.5);
                 // GoalNear 会结束（GoalFollow 是持续跟随、不收敛），靠近到约 2.5 格。
                 // 加 15s 超时：NPC 不可达（隔墙/异层）时 goto 会无限重试、永久挂住整个交互流；超时即停。
-                if (custom) {
-                    try {
-                        await gotoWithTimeout(bot, nearGoal, 15000, { botInstance, noDig: true });
-                    } catch (_e) {
-                        throw Error('NPC 不可达，已停止');
-                    } finally {
-                        try {
-                            if (bot.pathfinder?.goal === nearGoal) bot.pathfinder.setGoal(null);
-                        } catch (_e2) { /* ignore */ }
-                    }
-                    if (!bot.entity || !bot.entities[target.id] || bot.entity.position.distanceTo(target.position) > 3.5) {
-                        throw Error('未靠近 NPC，未发送交互');
-                    }
-                } else {
-                    try {
-                        await gotoWithTimeout(bot, nearGoal, 15000, { botInstance, noDig: true });
-                    } catch (_e) {
-                        /* 走不到也尝试直接交互，停下别再推进 */
-                    } finally {
-                        try {
-                            if (bot.pathfinder?.goal === nearGoal) bot.pathfinder.setGoal(null);
-                        } catch (_e2) { /* ignore */ }
-                    }
+                try {
+                    await gotoWithTimeout(bot, nearGoal, 15000, { botInstance, noDig: true, taskRun: run });
+                } catch (error) {
+                    if (error.code === 'TASK_CANCELLED') throw error;
+                    throw Error('NPC 不可达，已停止');
                 }
             }
 
-            // 命中点取实体中心；模拟真实客户端右键：先 interact_at(mouse:2) 再 interact(mouse:0)
+            const range = custom && dist > 3.6 ? 3.5 : 3.6;
+            checkEntity(run, target, range);
             const at = target.position.offset(0, (target.height || 1.8) / 2, 0);
-            await bot.lookAt(at, true);
+            await run.wait(() => bot.lookAt(at, true), 3000, '转向');
+            checkEntity(run, target, range);
+            if (!eligible(target)) throw Error('交互目标已变化');
+            if (policy?.requireEmptyCursor && bot.inventory?.selectedItem) throw Error('鼠标上还有物品，请先放回');
             bot.swingArm('right');
-            if (!custom) try { await bot.activateEntityAt(target, at); } catch (_e) { /* 部分服不支持 at，忽略 */ }
-            try { await bot.activateEntity(target); } catch (_e) { /* 忽略 */ }
+            await run.wait(() => bot.activateEntity(target), 5000, '实体交互');
+            run.check();
 
             const label = nameMotd(target.customName ?? target.metadata?.[2]).replace(/§./gi, '').trim() || target.username || target.name || target.id;
-            botInstance.io.to(botInstance._room).to('admin').emit('log', {
-                user: bot.username,
-                ownerId: botInstance.config.ownerId,
-                msg: `已右键交互: ${label}`
-            });
+            botInstance.uiLog?.(`已右键交互: ${label}`);
             return { ok: true, id: target.id, label };
-        } catch (err) {
-            botInstance.io.to(botInstance._room).to('admin').emit('log', {
-                user: bot.username,
-                ownerId: botInstance.config.ownerId,
-                msg: `交互失败: ${err.message}`
-            });
-            throw err;
-        }
+        });
     };
 
     botInstance.interactWithBlock = async (x, y, z) => {
@@ -173,46 +170,53 @@ module.exports = (botInstance) => {
         const block = bot.blockAt?.(pos);
         if (!block || block.type === 0) throw new Error('目标位置为空气或区块未加载');
 
-        const center = block.position.offset(0.5, 0.5, 0.5);
-        const dist = bot.entity.position.distanceTo(center);
-        if (dist > 4.2) {
-            const { goals } = require('mineflayer-pathfinder');
-            const gotoWithTimeout = require('../utils/gotoWithTimeout');
-            const nearGoal = new goals.GoalNear(x, y, z, 3);
-            try {
-                await gotoWithTimeout(bot, nearGoal, 10000, { botInstance, noDig: true });
-            } catch (_e) {
-                throw new Error('目标方块不可达，已停止');
-            } finally {
+        return perform(`block:${x},${y},${z}`, block.type, async run => {
+            const center = block.position.offset(0.5, 0.5, 0.5);
+            if (bot.entity.position.distanceTo(center) > 4.2) {
+                const { goals } = require('mineflayer-pathfinder');
+                const nearGoal = new goals.GoalNear(x, y, z, 3);
                 try {
-                    if (bot.pathfinder?.goal === nearGoal) bot.pathfinder.setGoal(null);
-                } catch (_e2) { /* ignore */ }
+                    await gotoWithTimeout(bot, nearGoal, 10000, { botInstance, noDig: true, taskRun: run });
+                } catch (error) {
+                    if (error.code === 'TASK_CANCELLED') throw error;
+                    throw new Error('目标方块不可达，已停止');
+                }
             }
-            if (!bot.entity || bot.entity.position.distanceTo(center) > 4.8) {
-                throw new Error('距离方块过远，未能走近');
-            }
-        }
-
-        await bot.lookAt(center, true);
-        bot.swingArm('right');
-        await bot.activateBlock(block);
-        const label = block.displayName || block.name || `${x},${y},${z}`;
-        botInstance.uiLog?.(`已右键方块: ${label} (${x}, ${y}, ${z})`);
-        return { ok: true, name: label };
+            const readBlock = () => {
+                run.check();
+                if (!(bot.entity?.position?.distanceTo(center) <= 4.8)) throw Error('距离方块过远，未能走近');
+                const current = bot.blockAt(pos);
+                if (!current || current.type !== block.type || current.name !== block.name) throw Error('目标方块已变化');
+                return current;
+            };
+            readBlock();
+            await run.wait(() => bot.lookAt(center, true), 3000, '转向');
+            const current = readBlock();
+            bot.swingArm('right');
+            await run.wait(() => bot.activateBlock(current), 5000, '方块交互');
+            run.check();
+            const label = current.displayName || current.name || `${x},${y},${z}`;
+            botInstance.uiLog?.(`已右键方块: ${label} (${x}, ${y}, ${z})`);
+            return { ok: true, name: label };
+        });
     };
 
     botInstance.attackEntityById = async (entityId) => {
         if (!bot?.entity?.position) throw new Error('机器人不在线');
         const target = bot.entities?.[Number(entityId)];
-        if (!target || target === bot.entity) throw new Error('目标实体不存在或已离开');
+        if (!target?.position || target === bot.entity) throw new Error('目标实体不存在或已离开');
         const dist = bot.entity.position.distanceTo(target.position);
         if (dist > 4.8) {
             throw new Error(`距离太远（${dist.toFixed(1)}m），请先靠近`);
         }
-        const at = target.position.offset(0, (target.height || 1.8) / 2, 0);
-        await bot.lookAt(at, true);
-        bot.swingArm('right');
-        await Promise.resolve(bot.attack(target));
-        return { ok: true };
+        return perform(`attack:${target.id}`, target, async run => {
+            const at = target.position.offset(0, (target.height || 1.8) / 2, 0);
+            await run.wait(() => bot.lookAt(at, true), 3000, '转向');
+            checkEntity(run, target, 4.8);
+            if (target.health <= 0) throw Error('目标实体已死亡');
+            await run.wait(() => bot.attack(target), 3000, '攻击');
+            run.check();
+            return { ok: true };
+        });
     };
 };

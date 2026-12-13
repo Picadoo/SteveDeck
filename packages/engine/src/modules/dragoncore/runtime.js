@@ -4,11 +4,16 @@ const { createDragonDecoder, encodeDragonKey } = require('../dragoncore_codec');
 const { getProfile, keyName, PROTOCOL } = require('./profiles');
 const CHANNEL = 'dragoncore:main';
 const clients = new WeakMap();
+const ended = new WeakSet();
 function attachDragonCore(inst, client, seed) {
-    if (!client) throw Error('机器人没有可用的 Minecraft 连接');
+    if (!client || ended.has(client) || (inst.bot?._client && inst.bot._client !== client))
+        throw Error('机器人没有可用的 Minecraft 连接');
     const existing = clients.get(client) || (inst._dragonCoreClient === client ? inst._dragonCore : null);
-    if (existing) { clients.set(client, existing); return existing; }
-    const decode = createDragonDecoder(), decoded = new WeakMap(), events = new EventEmitter();
+    if (existing) return existing;
+    inst._dragonCore?.close?.();
+    const bot = inst.bot, epoch = inst._epoch, events = new EventEmitter();
+    let world = inst._worldEpoch, spawned = inst._hasSpawned ?? !!bot?.entity, spawning = false;
+    let decode = createDragonDecoder(), decoded = new WeakMap();
     const state = seed || { username: inst.config.username, startedAt: Date.now(), packets: [],
         dragonConfigs: Object.create(null), dragonSlots: Object.create(null), dragonKeys: [], errors: 0 };
     state.dragonConfigs = Object.assign(Object.create(null), state.dragonConfigs);
@@ -16,8 +21,43 @@ function attachDragonCore(inst, client, seed) {
     let configBytes = Object.values(state.dragonConfigs).reduce((sum, x) => sum + Buffer.byteLength(x.text), 0);
     let revision = 0, lastGui = null, currentGui = null, closed = false, registered = false;
     let errors = 0, lastError;
+    const active = () => !closed && !inst.destroyed && inst.bot === bot && inst._epoch === epoch
+        && bot?._client === client && !client.ended;
+    const clearLiveState = () => {
+        decode = createDragonDecoder();
+        decoded = new WeakMap();
+        registered = false;
+        currentGui = lastGui = null;
+        state.dragonSlots = Object.create(null);
+        state.dragonConfigs = Object.create(null);
+        state.dragonKeys = [];
+        state.packets = [];
+        configBytes = 0;
+    };
+    const resetWorld = () => {
+        world = inst._worldEpoch;
+        clearLiveState();
+        inst._menuChannelsRegistered = inst._vexVersionSent = false;
+        events.emit('reset');
+    };
+    const checkWorld = () => {
+        if (!active() || world === inst._worldEpoch) return;
+        if (spawning) world = inst._worldEpoch;
+        else resetWorld();
+    };
+    const onSpawn = () => {
+        if (!active()) return;
+        if (spawned) resetWorld();
+        spawned = spawning = true;
+        world = inst._worldEpoch;
+        queueMicrotask(() => {
+            checkWorld();
+            spawning = false;
+        });
+    };
     const decodePacket = p => {
-        if (!p || p.channel !== CHANNEL) return null;
+        if (!active() || p?.channel !== CHANNEL) return null;
+        checkWorld();
         if (decoded.has(p)) return decoded.get(p);
         // 同一数据包只解压一次；所有菜单观察者共享分片状态。
         decoded.set(p, null);
@@ -41,7 +81,7 @@ function attachDragonCore(inst, client, seed) {
             }
             if (packet.slot && packet.slot.identifier.length <= 120 && packet.slot.data.length <= 180000
                 && (Object.hasOwn(state.dragonSlots, packet.slot.identifier) || Object.keys(state.dragonSlots).length < 256))
-                state.dragonSlots[packet.slot.identifier] = { data: packet.slot.data, at };
+                state.dragonSlots[packet.slot.identifier] = { data: packet.slot.data, at, revision: revision + 1 };
             if (packet.gui) {
                 if (packet.gui.name.length > 512 || packet.gui.action.length > 32) throw Error('gui limit');
                 lastGui = { ...packet.gui, at, revision: revision + 1 };
@@ -52,21 +92,41 @@ function attachDragonCore(inst, client, seed) {
             state.packets.push({ at, channel: CHANNEL, opcode: packet.opcode, config: packet.config?.name,
                 slot: packet.slot?.identifier, gui: packet.gui, guiUpdate: packet.guiUpdate, bytes: packet.bytes, data: packet.text });
             if (state.packets.length > 40) state.packets.shift();
+            if (packet.gui) events.emit('gui', lastGui);
             events.emit('packet', packet);
         } catch (err) { state.errors++; errors++; lastError = String(err.message).slice(0, 200); state.lastError = lastError; }
     };
+    const close = () => {
+        if (closed) return;
+        closed = true;
+        ended.add(client);
+        clients.delete(client);
+        client.removeListener('custom_payload', listener);
+        client.removeListener('end', close);
+        bot?.removeListener?.('spawn', onSpawn);
+        events.emit('closed');
+        events.removeAllListeners();
+        clearLiveState();
+        if (inst._dragonCore === core) {
+            inst._dragonCore = inst._dragonCoreClient = inst._vexMenuState = null;
+            inst._menuChannelsRegistered = inst._vexVersionSent = false;
+        }
+    };
     const core = {
-        state, events, decodePacket,
+        get state() { checkWorld(); return state; },
+        events, decodePacket, close, active, checkWorld,
         get revision() { return revision; },
         inspect() {
+            checkWorld();
             const profile = getProfile(inst.config);
-            return { protocol: PROTOCOL, version: inst.bot?.version || inst.config.version, connected: !closed,
+            return { protocol: PROTOCOL, version: inst.bot?.version || inst.config.version, connected: active(),
                 profile: profile?.id || null, enabled: !!profile, revision, currentGui, lastGui,
                 keys: [...state.dragonKeys], configuredKeys: profile?.keys || [],
                 configs: Object.entries(state.dragonConfigs).map(([name, v]) => ({ name, bytes: Buffer.byteLength(v.text), at: v.at })),
                 slotKeys: Object.keys(state.dragonSlots), errors, historicalErrors: state.errors - errors, lastError };
         },
         config(name) {
+            checkWorld();
             if (typeof name !== 'string' || name.length > 512) throw Error('配置名无效');
             const normalized = name.replace(/\\/g, '/').toLowerCase();
             const entry = Object.entries(state.dragonConfigs).find(([n]) => n.toLowerCase() === normalized);
@@ -74,41 +134,70 @@ function attachDragonCore(inst, client, seed) {
             return { name: entry[0], ...entry[1] };
         },
         pressKey(value) {
+            checkWorld();
             const profile = getProfile(inst.config), key = keyName(value);
             if (!profile) throw Error('此端点未启用龙核心适配，请先配置服务器绑定');
-            if (closed || client.state !== 'play' || !inst.bot?.entity || inst.bot._client !== client) throw Error('机器人未在线');
+            if (!active() || client.state !== 'play' || !bot.entity) throw Error('机器人未在线');
             if (inst.bot.version !== '1.12.2') throw Error('当前龙核心协议仅验证过 Minecraft 1.12.2 / DragonCore 2.4.71');
             if (!profile.keys.includes(key) && !state.dragonKeys.some(k => String(k).toUpperCase() === key)) throw Error('未配置或未收到此按键绑定');
             if (inst.bot.currentWindow || inst.bot.inventory?.selectedItem) throw Error('请先关闭箱子界面并放回鼠标物品');
-            if (!registered) { client.write('custom_payload', { channel: 'REGISTER', data: Buffer.from(CHANNEL) }); registered = true; }
+            if (!registered) {
+                const expectedWorld = inst._worldEpoch;
+                client.write('custom_payload', { channel: 'REGISTER', data: Buffer.from(CHANNEL) });
+                if (!active() || expectedWorld !== inst._worldEpoch) throw Error('机器人连接或世界已变化');
+                registered = true;
+            }
             const afterRevision = revision;
             client.write('custom_payload', { channel: CHANNEL, data: encodeDragonKey(key) });
             return { sent: true, key, afterRevision }; // sent 仅表示已发包，界面是否打开由回包判断。
         },
-        waitForGui({ name, afterRevision = -1, timeoutMs = 4000, cancelled = () => false } = {}) {
+        waitForGui({ name, afterRevision = -1, timeoutMs = 4000, cancelled } = {}) {
             if (typeof name !== 'string' || !name || name.length > 512 || !Number.isInteger(afterRevision) || afterRevision < -1
-                || !Number.isFinite(timeoutMs) || timeoutMs < 100 || timeoutMs > 30000) throw Error('等待界面参数无效');
+                || !Number.isFinite(timeoutMs) || timeoutMs < 100 || timeoutMs > 30000
+                || (cancelled !== undefined && typeof cancelled !== 'function')) throw Error('等待界面参数无效');
+            checkWorld();
+            const expectedWorld = inst._worldEpoch;
             return new Promise((resolve, reject) => {
                 let done = false;
-                const finish = (error, value) => { if (done) return; done = true; clearTimeout(timer); clearInterval(poll);
-                    events.removeListener('packet', check); events.removeListener('closed', check); error ? reject(error) : resolve(value); };
+                const finish = (error, value) => {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(timer);
+                    clearInterval(poll);
+                    events.removeListener('gui', check);
+                    events.removeListener('closed', cancel);
+                    events.removeListener('reset', cancel);
+                    error ? reject(error) : resolve(value);
+                };
+                const cancel = () => finish(Error('龙核心等待已取消或连接已关闭'));
                 const check = () => {
-                    if (closed || inst.bot?._client !== client || cancelled()) return finish(Error('龙核心等待已取消或连接已关闭'));
+                    try {
+                        if (!active() || expectedWorld !== inst._worldEpoch || cancelled?.()) return cancel();
+                    } catch (error) { return finish(error); }
                     if (currentGui === name && lastGui?.action === 'opengui' && lastGui.revision > afterRevision) finish(null, { ...lastGui });
                 };
-                const timer = setTimeout(() => finish(Error(`等待龙核心界面超时：${name}`)), timeoutMs);
-                const poll = setInterval(check, 100);
-                events.on('packet', check); events.on('closed', check); check();
+                const timer = setTimeout(() => { check(); finish(Error(`等待龙核心界面超时：${name}`)); }, timeoutMs);
+                const poll = cancelled ? setInterval(check, 100) : null;
+                events.on('gui', check);
+                events.on('closed', cancel);
+                events.on('reset', cancel);
+                check();
             });
         },
     };
     clients.set(client, core); client.on('custom_payload', listener);
     inst._dragonCore = core;
     inst._dragonCoreClient = client;
-    client.once('end', () => { closed = true; client.removeListener('custom_payload', listener); events.emit('closed'); events.removeAllListeners(); });
+    inst._menuChannelsRegistered = inst._vexVersionSent = false;
+    inst._vexMenuState = null;
+    client.once('end', close);
+    bot?.on?.('spawn', onSpawn);
+    (inst.cleanupHooks ??= []).push(close);
     return core;
 }
 function getDragonCore(inst) {
-    return attachDragonCore(inst, inst.bot?._client, inst._vexMenuState);
+    const core = attachDragonCore(inst, inst.bot?._client);
+    core.checkWorld();
+    return core;
 }
 module.exports = { CHANNEL, attachDragonCore, getDragonCore };

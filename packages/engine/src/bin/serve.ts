@@ -26,57 +26,26 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     console.error(`[引擎] ${reason}，正在优雅关停…`);
-    try {
-      botManager.markShuttingDown("引擎重启/关闭");
-    } catch {
-      /* ignore */
-    }
-    try {
-      botManager.flushDailyOnline();
-    } catch {
-      /* ignore */
-    }
-    try {
-      botManager.eachInstance((inst: { stop?: () => void }) => {
-        try {
-          inst.stop?.();
-        } catch {
-          /* 单个实例停止失败不影响其它 */
-        }
-      });
-    } catch {
-      /* ignore */
-    }
-    try {
-      botManager.flushBotLogs();
-    } catch {
-      /* ignore */
-    }
-    try {
-      botManager.flushSessionLogs();
-    } catch {
-      /* ignore */
-    }
-    try {
-      logger.flush(true);
-    } catch {
-      /* ignore */
-    }
-    try {
-      activeEngine?.io.close();
-    } catch {
-      /* ignore */
-    }
-    try {
-      if (activeEngine) {
-        activeEngine.server.close(() => process.exit(0));
-      } else {
-        process.exit(0);
-      }
-    } catch {
-      process.exit(0);
-    }
-    setTimeout(() => process.exit(0), 3000).unref(); // 兜底：3s 内没关干净就强退
+    const deadline = setTimeout(() => {
+      console.error("[引擎] 关停超时，部分状态可能未保存");
+      process.exit(1);
+    }, 3000);
+    const saved = botManager.shutdown();
+    activeEngine?.cancelAiRequests?.();
+    const closed = activeEngine?.io.close();
+    activeEngine?.server.closeIdleConnections?.();
+    void Promise.allSettled([saved, closed]).then(async ([state, server]) => {
+      if (state.status === "rejected") console.error("[引擎] 保存状态失败", state.reason);
+      if (server.status === "rejected") console.error("[引擎] 关闭服务失败", server.reason);
+      const logged = await logger.drain();
+      const ok = state.status === "fulfilled" && state.value && server.status === "fulfilled" && logged;
+      if (!ok) console.error("[引擎] 关停期间有操作失败，请检查日志");
+      clearTimeout(deadline);
+      process.exit(ok ? 0 : 1);
+    }).catch((error) => {
+      console.error("[引擎] 关停失败", error);
+      process.exit(1);
+    });
   };
 
   const engine = await startEngine({ onShutdown: (reason) => shutdown(reason) });

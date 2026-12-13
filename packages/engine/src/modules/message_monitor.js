@@ -7,14 +7,22 @@
 // 规则持久化在 settings.monitorRules（跨重启）；统计为本次引擎会话累计，跨「重连」保留、引擎重启或手动重置才清。
 
 const { validatePattern } = require("../utils/safePattern");
-const { parseNum, stripColor } = require("../utils/monitorParse"); // 纯解析逻辑（中文单位数字/洗色码），见该文件
+const { parseNum, stripColor, ensureMonitorKey } = require("../utils/monitorParse");
 const { ServerEvents } = require("@mcbot/protocol"); // 事件名统一走协议常量，杜绝两端字符串漂移
 const { createRulePackRuntime } = require("../rulePacks/runtime");
+
+const createKeyStats = () => ({ count: 0, total: 0, last: null, max: null });
 
 module.exports = (botInstance) => {
   const bot = botInstance.bot;
   let dirty = false;
-  const extension = require('../adapters').getServerAdapter(botInstance.config)?.createMonitor?.(botInstance, { pushStats: () => pushStats() });
+  let closed = false;
+  let resetting = false;
+  const extension = require('../adapters').getServerAdapter(botInstance.config)?.createMonitor?.(botInstance, {
+    pushStats: () => {
+      if (!closed && !resetting) pushStats();
+    },
+  });
   const toSafeDict = (src) => {
     const d = Object.create(null);
     if (src && typeof src === "object") {
@@ -30,23 +38,17 @@ module.exports = (botInstance) => {
   };
   botInstance._monitorRules = loadRules();
 
-  const packRuntime = createRulePackRuntime(botInstance, { pushStats: () => pushStats() });
-  const saveStats = () => {
-    extension?.save?.();
-    packRuntime.save?.();
-  };
+  const packRuntime = createRulePackRuntime(botInstance);
 
-  const effectiveRules = () => {
-    const manual = Array.isArray(botInstance._monitorRules) ? botInstance._monitorRules : [];
-    const manualIds = new Set(manual.map((r) => r.id));
-    const fromPacks = (packRuntime.getPackRules?.() || []).filter((r) => r && !manualIds.has(r.id));
-    return [...manual, ...fromPacks];
-  };
-
+  let rules = [];
   let compiled = [];
   let hasEnabledRules = false;
   const compile = () => {
-    compiled = effectiveRules().map((rule) => {
+    const manual = Array.isArray(botInstance._monitorRules) ? botInstance._monitorRules : [];
+    const manualIds = new Set(manual.map((r) => r.id));
+    const fromPacks = (packRuntime.getPackRules?.() || []).filter((r) => r && !manualIds.has(r.id));
+    rules = [...manual, ...fromPacks];
+    compiled = rules.map((rule) => {
       let re = null;
       // ReDoS 防护(API-3)：不安全/无效正则一律不编译，该规则静默跳过（编辑器侧会提示）
       if (validatePattern(rule.pattern).ok) {
@@ -122,14 +124,11 @@ module.exports = (botInstance) => {
             if (key) {
               matchKey = key;
               if (!st.byKey) st.byKey = Object.create(null);
-              let b = Object.hasOwn(st.byKey, key) ? st.byKey[key] : undefined;
               // E8：键数上限——捕获组是任意聊天片段，长跑可无限造新键（无界内存）。
               // 满 500 后丢弃新键（已有键照常累计；UI 只展示 top30，无感）。
               // 注意不能用 continue 跳过——会绕过循环尾部的零宽/guard 守卫（非全局正则会死循环）。
-              if (!b && Object.keys(st.byKey).length < 500) {
-                b = st.byKey[key] = { count: 0, total: 0, last: null, max: null };
-              }
-              if (b) applyVal(b, rule, rawVal, val);
+              const stats = ensureMonitorKey(st.byKey, key, createKeyStats);
+              if (stats) applyVal(stats, rule, rawVal, val);
             }
           }
           packRuntime.onRuleMatch?.(rule, { ruleId: rule.id, key: matchKey, rawVal, val, text }, now);
@@ -152,7 +151,7 @@ module.exports = (botInstance) => {
   const buildStatsPayload = () => {
     const out = {};
     const now = Date.now();
-    for (const rule of effectiveRules()) {
+    for (const rule of rules) {
       const st = Object.hasOwn(botInstance._monitorStats, rule.id) ? botInstance._monitorStats[rule.id] : undefined;
       if (!st) {
         out[rule.id] = { count: 0, total: 0, last: null, max: null, perMin: 0 };
@@ -186,12 +185,19 @@ module.exports = (botInstance) => {
 
   let lastIncomePush = 0;
   const pushStats = () => {
+    dirty = false;
+    if (pushDebounce) {
+      clearTimeout(pushDebounce);
+      pushDebounce = null;
+    }
     lastIncomePush = Date.now();
+    const stats = buildStatsPayload();
     botInstance.io.to(botInstance._room).to("admin").emit(ServerEvents.MONITOR_STATS, {
       user: bot.username,
       ownerId: botInstance.config.ownerId,
-      stats: buildStatsPayload(),
+      stats,
     });
+    return stats;
   };
 
   // 按需节流推送（1.5s 合并窗）：有匹配才挂一次性定时器，无规则/无命中时零常驻 interval。
@@ -202,17 +208,13 @@ module.exports = (botInstance) => {
     if (pushDebounce) return;
     pushDebounce = setTimeout(() => {
       pushDebounce = null;
-      if (dirty && botInstance.hasWatchers()) {
-        dirty = false;
-        pushStats();
-      }
+      if (dirty && botInstance.hasWatchers()) pushStats();
     }, 1500);
   };
   let periodicTimer = null;
   if (extension?.periodic) {
     periodicTimer = setInterval(() => {
       if ((dirty || Date.now() - lastIncomePush >= 10000) && botInstance.hasWatchers()) {
-        dirty = false;
         pushStats();
       }
     }, 10000);
@@ -221,41 +223,47 @@ module.exports = (botInstance) => {
   }
 
   // ===== 对外 API =====
-  botInstance.getMonitor = () => ({ rules: effectiveRules(), stats: buildStatsPayload() });
-
-  botInstance.setMonitorRules = (rules) => {
-    botInstance._monitorRules = Array.isArray(rules) ? rules.filter((r) => r && !r.sourcePackId) : [];
-    compile();
-    // 清掉已删除规则的统计
-    const ids = new Set(effectiveRules().map((r) => r.id));
-    for (const id of Object.keys(botInstance._monitorStats)) {
-      if (!ids.has(id)) delete botInstance._monitorStats[id];
-    }
-    botInstance.config.settings = botInstance.config.settings || {};
-    botInstance.config.settings.monitorRules = botInstance._monitorRules;
-    if (typeof botInstance.saveConfig === "function") botInstance.saveConfig();
-    packRuntime.reload();
-    pushStats();
-    return botInstance.getMonitor();
-  };
+  botInstance.getMonitor = () => ({ rules: rules.slice(), stats: buildStatsPayload() });
 
   const reloadRulePacksFn = () => {
     packRuntime.reload();
     compile();
-    pushStats();
-    return botInstance.getMonitor();
+    return { rules: rules.slice(), stats: pushStats() };
   };
   botInstance.reloadRulePacks = reloadRulePacksFn;
+
+  botInstance.setMonitorRules = (input) => {
+    const next = Array.isArray(input) ? input.filter((rule) => rule && !rule.sourcePackId) : [];
+    const previous = botInstance.config.settings;
+    const settings = botInstance.config.settings ??= {};
+    const hadRules = Object.hasOwn(settings, "monitorRules");
+    const previousRules = settings.monitorRules;
+    settings.monitorRules = next;
+    try {
+      if (botInstance.saveConfig?.() === false) throw new Error("监听规则保存失败");
+    } catch (error) {
+      if (hadRules) settings.monitorRules = previousRules;
+      else delete settings.monitorRules;
+      if (!previous) botInstance.config.settings = previous;
+      throw error;
+    }
+    botInstance._monitorRules = next;
+    return reloadRulePacksFn();
+  };
 
   botInstance.runRulePackAction = (packId, actionId) => packRuntime.runQuickAction(packId, actionId);
 
   botInstance.resetMonitorStats = () => {
     botInstance._monitorStats = Object.create(null);
-    extension?.reset?.();
-    packRuntime.reset?.();
-    saveStats();
-    pushStats();
-    return botInstance.getMonitor();
+    resetting = true;
+    try {
+      extension?.reset?.();
+      packRuntime.reset();
+      extension?.save?.();
+    } finally {
+      resetting = false;
+    }
+    return { rules: rules.slice(), stats: pushStats() };
   };
 
   // 测试匹配：给一条样例消息，返回是否命中 + 捕获值 + 解析后的数字
@@ -282,12 +290,17 @@ module.exports = (botInstance) => {
 
   botInstance.cleanupHooks = botInstance.cleanupHooks || [];
   botInstance.cleanupHooks.push(() => {
-    saveStats();
-    extension?.close?.();
-    packRuntime.close?.();
+    if (closed) return;
+    closed = true;
     if (botInstance.reloadRulePacks === reloadRulePacksFn) botInstance.reloadRulePacks = undefined;
     bot.removeListener("message", onMessage);
     if (pushDebounce) { clearTimeout(pushDebounce); pushDebounce = null; }
     if (periodicTimer) { clearInterval(periodicTimer); periodicTimer = null; }
+    packRuntime.close();
+    try {
+      extension?.save?.();
+    } finally {
+      extension?.close?.();
+    }
   });
 };

@@ -3,6 +3,7 @@ import { ClientCommands, type CommandAck, type BotSettings, validateBotScript } 
 import { botManager } from "../botManager";
 import { type Ack, ok, fail } from "./ack";
 import type { BotInstance } from "../types/botInstance";
+import { manualKeyHeld } from "../utils/taskRun";
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { isChatBlocked } = require("../utils/chatSafety"); // 命令安全过滤(API-1)：存储前即时拦截
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -15,6 +16,8 @@ const {
 } = require("../rulePacks/store");
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const registryNames = new WeakMap<object, { items: readonly string[]; blocks: readonly string[] }>();
+const controlKeys = ["forward", "back", "left", "right", "jump", "sprint", "sneak"];
 
 function persistSettings(id: string, mutate: (s: BotSettings) => void): void {
   const cfg = botManager.getConfig(id);
@@ -115,15 +118,17 @@ export function registerModuleHandlers(_io: IOServer, socket: Socket): void {
             });
             break;
           case "automine":
-            inst.toggleAutoMine?.(active, config || {});
-            persistSettings(id, (s) => {
-              const prevArea = (s.autoMine as any)?.area;
-              const area = inst.autoMineTask?.area ?? prevArea;
-              s.autoMine = {
-                active,
-                config: inst.autoMineTask?.config || config || {},
-                ...(area ? { area } : {}),
-              } as any;
+            botManager.updateModuleSettings(() => {
+              inst.toggleAutoMine?.(active, config || {});
+              persistSettings(id, (s) => {
+                const prevArea = (s.autoMine as any)?.area;
+                const area = inst.autoMineTask?.area ?? prevArea;
+                s.autoMine = {
+                  active,
+                  config: inst.autoMineTask?.config || config || {},
+                  ...(area ? { area } : {}),
+                } as any;
+              });
             });
             break;
           case "auto_farm":
@@ -270,12 +275,16 @@ function dispatchAction(
     case "registry:names": {
       if (!inst.bot?.version) return fail("机器人未连接");
       const mc = inst.getMcData?.();
-      if (!mc?.itemsArray) return fail("注册表不可用");
-      return ok({
-        version: inst.bot.version,
-        items: mc.itemsArray.map((i: any) => i.name),
-        blocks: mc.blocksArray.map((b: any) => b.name),
-      });
+      if (!Array.isArray(mc?.itemsArray) || !Array.isArray(mc.blocksArray)) return fail("注册表不可用");
+      let names = registryNames.get(mc);
+      if (!names) {
+        names = {
+          items: Object.freeze(mc.itemsArray.map((item: { name: string }) => item.name)),
+          blocks: Object.freeze(mc.blocksArray.map((block: { name: string }) => block.name)),
+        };
+        registryNames.set(mc, names);
+      }
+      return ok({ version: inst.bot.version, ...names });
     }
 
     case "window:get":
@@ -612,35 +621,33 @@ function dispatchAction(
         held = new Set();
         inst._manualControlStates.set(socketId, held);
       }
-      for (const s of ["forward", "back", "left", "right", "jump", "sprint", "sneak"]) {
-        if (s in args) {
-          if (args[s]) held.add(s);
-          else held.delete(s);
-        }
+      const changes: Record<string, boolean> = {};
+      for (const key of controlKeys) {
+        if (!Object.hasOwn(args, key)) continue;
+        if (args[key]) held.add(key);
+        else held.delete(key);
+        changes[key] = manualKeyHeld(inst, key);
       }
-      let anyHeld = false;
-      for (const set of inst._manualControlStates.values()) {
-        if (set.size > 0) {
-          anyHeld = true;
-          break;
-        }
+      if (held.size) socketControlBots?.add(id);
+      else {
+        inst._manualControlStates.delete(socketId);
+        socketControlBots?.delete(id);
       }
-      inst._manualControlActive = anyHeld;
-      socketControlBots?.add(id);
+      inst._manualControlActive = inst._manualControlStates.size > 0;
 
       // 模组服：物理算不动 → 走「直接坐标包移动」（同一套 UI 控制，引擎侧透明切换）
       if (inst.rawMoveEnabled) {
         try {
-          inst.setRawControl(args);
+          inst.setRawControl(changes);
         } catch {
           /* ignore */
         }
         return ok();
       }
-      for (const s of ["forward", "back", "left", "right", "jump", "sprint", "sneak"]) {
-        if (s in args) {
+      for (const key of controlKeys) {
+        if (key in changes) {
           try {
-            b.setControlState(s, !!args[s]);
+            b.setControlState(key, changes[key]);
           } catch {
             /* ignore */
           }
@@ -878,6 +885,7 @@ function dispatchAction(
         nextList = s.schedules;
       });
       if (overflow) return fail("定时任务数量已达上限(50)");
+      inst.refreshScheduler?.();
       return ok(nextList);
     }
     case "scheduler:remove": {
@@ -894,6 +902,7 @@ function dispatchAction(
         nextList = s.schedules;
       });
       if (invalid) return fail("定时任务索引无效");
+      inst.refreshScheduler?.();
       return ok(nextList);
     }
     case "scheduler:list": {

@@ -1,6 +1,6 @@
 {
   "name": "@mcbot/engine",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "private": true,
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -13,7 +13,7 @@
     "start": "node dist/bin/serve.js",
     "dev": "tsx watch src/bin/serve.ts",
     "test": "node test/control-plane.cjs",
-    "test:unit": "node --test \"test/*.test.cjs\""
+    "test:unit": "node --require ./test/isolateData.cjs --test \"test/*.test.cjs\""
   },
   "dependencies": {
     "@mcbot/protocol": "workspace:*",

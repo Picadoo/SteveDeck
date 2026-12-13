@@ -1,11 +1,11 @@
 import http from "http";
 import https from "https";
 import type { Express, Request, Response } from "express";
-import type { Server as IOServer, Socket } from "socket.io";
+import type { Server as IOServer } from "socket.io";
 import type { HandshakeAuth } from "@mcbot/protocol";
 import { botManager } from "../botManager";
-import { getVersionVisualMap, type VersionVisualMap } from "./blockVisuals";
-import { packChunkColumn, resolveBlockUpdateVisualId } from "./chunkPacker";
+import { getVersionVisualMap } from "./blockVisuals";
+import { canSendViewerData, ViewerChunks } from "./viewerChunks";
 import { createEntitySyncState, round2, round3, syncViewerEntities, type EntitySyncState } from "./entitySync";
 import {
   hasPngHeader,
@@ -27,12 +27,9 @@ const MIN_VIEW_DIST = 2;
 const MAX_VIEW_DIST = 7;
 const DEFAULT_VIEW_DIST = Math.max(
   MIN_VIEW_DIST,
-  Math.min(MAX_VIEW_DIST, Number(process.env.ENGINE_VIEWER_DISTANCE) || 3),
+  Math.min(MAX_VIEW_DIST, Math.round(Number(process.env.ENGINE_VIEWER_DISTANCE) || 3)),
 );
-const CHUNK_BATCH_SIZE = 4;
-const CHUNK_BATCH_DELAY_MS = 12;
 const FRAME_INTERVAL_MS = 100; // 10 Hz
-const BLOCK_FLUSH_MS = 50;
 
 function clampDist(v: unknown): number {
   const n = Number(v);
@@ -40,15 +37,9 @@ function clampDist(v: unknown): number {
   return Math.max(MIN_VIEW_DIST, Math.min(MAX_VIEW_DIST, Math.round(n)));
 }
 
-function spiralOffsets(radius: number): Array<[number, number]> {
-  const out: Array<[number, number]> = [[0, 0]];
-  for (let r = 1; r <= radius; r++) {
-    for (let dx = -r; dx <= r; dx++) out.push([dx, -r]);
-    for (let dz = -r + 1; dz <= r; dz++) out.push([r, dz]);
-    for (let dx = r - 1; dx >= -r; dx--) out.push([dx, r]);
-    for (let dz = r - 1; dz >= -r + 1; dz--) out.push([-r, dz]);
-  }
-  return out;
+function worldReady(bot: any): boolean {
+  const pos = bot?.entity?.position;
+  return !!bot?.world && Number.isFinite(pos?.x) && Number.isFinite(pos?.y) && Number.isFinite(pos?.z);
 }
 
 function getSkinUrl(bot: any, username: string | undefined): string | null {
@@ -58,26 +49,15 @@ function getSkinUrl(bot: any, username: string | undefined): string | null {
 }
 
 interface ViewerSession {
-  socket: Socket;
   botId: string;
   inst: any;
   bot: any;
-  visualMap: VersionVisualMap;
   viewDistance: number;
-  centerCx: number;
-  centerCz: number;
-  sentChunks: Set<string>;
-  chunkQueue: Array<[number, number]>;
-  queuedSet: Set<string>;
-  queueTimer: ReturnType<typeof setTimeout> | null;
+  chunks: ViewerChunks | null;
   frameTimer: ReturnType<typeof setInterval> | null;
-  blockFlushTimer: ReturnType<typeof setTimeout> | null;
-  pendingBlocks: Map<string, [number, number, number, number]>; // key -> [x, y, z, visualId]
   lastSelf: [number, number, number, number, number] | null;
   entitySync: EntitySyncState;
   paused: boolean;
-  pausedDirtyChunks: Set<string>;
-  needsFullResync: boolean;
   frameTick: number;
   cleanup: () => void;
 }
@@ -95,16 +75,15 @@ function syncBotViewerState(
   },
 ): void {
   const set = activeSessionsByBot.get(botId);
-  const active = !!(set && set.size > 0);
-  inst._viewerActive = active;
   let maxDist = 0;
   if (set) {
     for (const s of set) {
-      if (s.viewDistance > maxDist) maxDist = s.viewDistance;
+      if (!s.paused && s.viewDistance > maxDist) maxDist = s.viewDistance;
     }
   }
-  inst._viewerDistance = active ? maxDist : 0;
-  if (active) {
+  inst._viewerActive = maxDist > 0;
+  inst._viewerDistance = maxDist;
+  if (maxDist > 0) {
     inst.restoreChunkRetention?.(maxDist);
   } else {
     inst.syncClientViewDistance?.();
@@ -314,105 +293,48 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
       s.cleanup();
     };
 
-    const enqueueChunk = (s: ViewerSession, cx: number, cz: number) => {
-      if (s.paused) return;
-      const key = `${cx},${cz}`;
-      if (s.sentChunks.has(key) || s.queuedSet.has(key)) return;
-      s.queuedSet.add(key);
-      s.chunkQueue.push([cx, cz]);
-      pumpChunks(s);
-    };
-
-    const pumpChunks = (s: ViewerSession) => {
-      if (s.paused || s.queueTimer || s.chunkQueue.length === 0) return;
-      const runBatch = () => {
-        s.queueTimer = null;
-        if (session !== s || s.paused || !socket.connected || !s.bot?.world) return;
-        let sent = 0;
-        while (sent < CHUNK_BATCH_SIZE && s.chunkQueue.length > 0) {
-          const [cx, cz] = s.chunkQueue.shift()!;
-          const key = `${cx},${cz}`;
-          s.queuedSet.delete(key);
-          if (Math.abs(cx - s.centerCx) > s.viewDistance || Math.abs(cz - s.centerCz) > s.viewDistance) {
-            continue;
-          }
-          const col = s.bot.world.getColumn?.(cx, cz);
-          if (!col) continue;
-          try {
-            const packed = packChunkColumn(cx, cz, col, s.visualMap);
-            s.sentChunks.add(key);
-            socket.emit("viewer:chunk", packed);
-            sent++;
-          } catch {
-            /* 单个坏区块不中断整条流 */
-          }
-        }
-        if (!s.paused && s.chunkQueue.length > 0 && session === s && socket.connected) {
-          s.queueTimer = setTimeout(runBatch, CHUNK_BATCH_DELAY_MS);
-        }
-      };
-      s.queueTimer = setTimeout(runBatch, 0);
-    };
-
-    const syncVisibleChunks = (s: ViewerSession, forceCenter?: [number, number]) => {
-      const pos = s.bot?.entity?.position;
-      const cx = forceCenter ? forceCenter[0] : pos ? Math.floor(pos.x / 16) : s.centerCx;
-      const cz = forceCenter ? forceCenter[1] : pos ? Math.floor(pos.z / 16) : s.centerCz;
-      s.centerCx = cx;
-      s.centerCz = cz;
-
-      // 1. 卸载超出视距 + 1 格迟滞区的已发区块（避免跨区块边界来回晃动反复重传）
-      const unloadRadius = s.viewDistance + 1;
-      const toUnload: Array<[number, number]> = [];
-      for (const key of s.sentChunks) {
-        const [kx, kz] = key.split(",").map(Number);
-        if (Math.abs(kx - cx) > unloadRadius || Math.abs(kz - cz) > unloadRadius) {
-          s.sentChunks.delete(key);
-          toUnload.push([kx, kz]);
-        }
+    const initWorld = (current: ViewerSession) => {
+      const { botId, inst, bot } = current;
+      const version = String(bot.version || inst.config?.version || "1.12.2");
+      const visualMap = getVersionVisualMap(version);
+      const pos = bot.entity.position;
+      let column: { minY?: number; worldHeight?: number } | null;
+      try {
+        column = bot.world.getColumn?.(Math.floor(pos.x / 16), Math.floor(pos.z / 16));
+      } catch {
+        column = null;
       }
-      if (toUnload.length > 0) {
-        socket.emit("viewer:unload", toUnload);
-      }
-
-      if (s.paused) return;
-
-      // 2. 按螺旋由近及远入队缺失区块
-      for (const [dx, dz] of spiralOffsets(s.viewDistance)) {
-        enqueueChunk(s, cx + dx, cz + dz);
-      }
-    };
-
-    const flushPendingBlocks = (s: ViewerSession) => {
-      s.blockFlushTimer = null;
-      if (session !== s || s.paused || !socket.connected || s.pendingBlocks.size === 0) return;
-      const entries = Array.from(s.pendingBlocks.values());
-      s.pendingBlocks.clear();
-      const buf = Buffer.allocUnsafe(entries.length * 16);
-      for (let i = 0; i < entries.length; i++) {
-        const [bx, by, bz, vid] = entries[i];
-        const base = i * 16;
-        buf.writeInt32LE(bx, base);
-        buf.writeInt32LE(by, base + 4);
-        buf.writeInt32LE(bz, base + 8);
-        buf.writeInt32LE(vid, base + 12);
-      }
-      socket.emit("viewer:blocks", buf);
+      const username = String(bot.username || "");
+      current.chunks = new ViewerChunks(socket, bot, visualMap);
+      socket.emit("viewer:init", {
+        botId,
+        version,
+        minY: typeof column?.minY === "number" ? column.minY : typeof bot.game?.minY === "number" ? bot.game.minY : 0,
+        worldHeight: typeof column?.worldHeight === "number"
+          ? column.worldHeight
+          : typeof bot.game?.height === "number" ? bot.game.height : 256,
+        skinSig: signSkinToken(botId, authDeps.token),
+        palette: Buffer.from(visualMap.paletteBytes),
+        self: {
+          username,
+          hasSkin: !!resolveSkinUrl(botId, bot, username),
+          x: round2(pos.x),
+          y: round2(pos.y),
+          z: round2(pos.z),
+          yaw: round3(bot.entity.yaw || 0),
+          pitch: round3(bot.entity.pitch || 0),
+        },
+      });
     };
 
     const pushFrame = (s: ViewerSession) => {
-      if (session !== s || s.paused || !socket.connected || !s.bot?.entity) return;
+      if (session !== s || s.paused || !canSendViewerData(socket) || !worldReady(s.bot)) return;
+      if (!s.chunks) initWorld(s);
       const e = s.bot.entity;
       const p = e.position;
-      if (!p) return;
+      s.chunks?.sync(Math.floor(p.x / 16), Math.floor(p.z / 16), s.viewDistance);
+      if (!canSendViewerData(socket)) return;
       s.frameTick++;
-
-      // 检测是否跨区块
-      const ncx = Math.floor(p.x / 16);
-      const ncz = Math.floor(p.z / 16);
-      if (ncx !== s.centerCx || ncz !== s.centerCz) {
-        syncVisibleChunks(s, [ncx, ncz]);
-      }
 
       // 自身位姿（有变化才发）
       const selfTuple: [number, number, number, number, number] = [
@@ -457,6 +379,17 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
       }
     };
 
+    const startFrames = (current: ViewerSession) => {
+      current.frameTimer = setInterval(() => pushFrame(current), FRAME_INTERVAL_MS);
+      pushFrame(current);
+    };
+
+    const stopFrames = (current: ViewerSession) => {
+      if (current.frameTimer) clearInterval(current.frameTimer);
+      current.frameTimer = null;
+      current.chunks?.pause();
+    };
+
     socket.on(
       "viewer:join",
       (
@@ -467,151 +400,73 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
         const botId = String(payload?.botId || "");
         const inst = botManager.getInstance(botId);
         const bot = inst?.bot;
-        if (!inst || !bot?.entity?.position || !bot.world) {
+        if (!inst || !bot || !worldReady(bot)) {
           ack?.({ ok: false, error: "机器人离线或尚未进入世界" });
           return;
         }
 
-        const version = String(bot.version || inst.config?.version || "1.12.2");
-        const visualMap = getVersionVisualMap(version);
-        const viewDistance = clampDist(payload?.viewDistance);
-        const pos = bot.entity.position;
-        const cx = Math.floor(pos.x / 16);
-        const cz = Math.floor(pos.z / 16);
-
-        // 探测该世界的 minY / worldHeight
-        const curCol = bot.world.getColumn?.(cx, cz);
-        const minY = typeof curCol?.minY === "number" ? curCol.minY : typeof bot.game?.minY === "number" ? bot.game.minY : 0;
-        const worldHeight =
-          typeof curCol?.worldHeight === "number"
-            ? curCol.worldHeight
-            : typeof bot.game?.height === "number"
-              ? bot.game.height
-              : 256;
-
-        const onChunkLoad = (chunkPos: any) => {
-          if (!session || session.bot !== bot || !chunkPos) return;
-          const lcx = Math.floor(chunkPos.x / 16);
-          const lcz = Math.floor(chunkPos.z / 16);
-          if (Math.abs(lcx - session.centerCx) <= session.viewDistance && Math.abs(lcz - session.centerCz) <= session.viewDistance) {
-            // 新加载或重刷区块：移除旧已发标记并重新排队（暂停期间留给 resume 时统一同步）
-            session.sentChunks.delete(`${lcx},${lcz}`);
-            if (!session.paused) enqueueChunk(session, lcx, lcz);
-          }
-        };
-
-        const markPausedChunkDirty = (s: ViewerSession, cxCoord: number, czCoord: number) => {
-          if (s.needsFullResync) return;
-          s.pausedDirtyChunks.add(`${cxCoord},${czCoord}`);
-          if (s.pausedDirtyChunks.size > 128) {
-            s.needsFullResync = true;
-            s.pausedDirtyChunks.clear();
-          }
+        const onChunkChange = (position: any) => {
+          if (session === current) current.chunks?.invalidateColumn(position);
         };
 
         const onBlockUpdate = (oldBlock: any, newBlock: any) => {
-          if (!session || session.bot !== bot) return;
-          const bp = newBlock?.position || oldBlock?.position;
-          if (!bp) return;
-          const bcx = Math.floor(bp.x / 16);
-          const bcz = Math.floor(bp.z / 16);
-          const chunkKey = `${bcx},${bcz}`;
-          if (!session.sentChunks.has(chunkKey)) return;
-          const vid = resolveBlockUpdateVisualId(newBlock, visualMap);
-          // 跳过视觉效果完全相同的纯状态跳变（水流等级/红石信号/作物生长）
-          if (oldBlock && resolveBlockUpdateVisualId(oldBlock, visualMap) === vid) return;
-          if (session.paused) {
-            markPausedChunkDirty(session, bcx, bcz);
-            return;
-          }
-          const bx = bp.x | 0;
-          const by = bp.y | 0;
-          const bz = bp.z | 0;
-          session.pendingBlocks.set(`${bx},${by},${bz}`, [bx, by, bz, vid]);
-          if (!session.blockFlushTimer) {
-            session.blockFlushTimer = setTimeout(() => {
-              if (session) flushPendingBlocks(session);
-            }, BLOCK_FLUSH_MS);
+          if (session === current) current.chunks?.updateBlock(oldBlock, newBlock);
+        };
+
+        const onWorldChange = () => {
+          if (session !== current) return;
+          current.chunks?.pause();
+          current.chunks = null;
+          current.entitySync = createEntitySyncState();
+          current.lastSelf = null;
+          current.frameTick = 0;
+          for (const key of skinUrlMemo.keys()) {
+            if (key.startsWith(`${botId}:`)) skinUrlMemo.delete(key);
           }
         };
 
         const onEnd = () => {
-          if (session?.bot === bot) {
+          if (session === current) {
             socket.emit("viewer:ended", { reason: "bot offline" });
             detachSession();
           }
         };
 
-        const s: ViewerSession = {
-          socket,
+        const current: ViewerSession = {
           botId,
           inst,
           bot,
-          visualMap,
-          viewDistance,
-          centerCx: cx,
-          centerCz: cz,
-          sentChunks: new Set(),
-          chunkQueue: [],
-          queuedSet: new Set(),
-          queueTimer: null,
+          viewDistance: clampDist(payload?.viewDistance),
+          chunks: null,
           frameTimer: null,
-          blockFlushTimer: null,
-          pendingBlocks: new Map(),
           lastSelf: null,
           entitySync: createEntitySyncState(),
           paused: false,
-          pausedDirtyChunks: new Set(),
-          needsFullResync: false,
           frameTick: 0,
           cleanup: () => {
-            if (s.queueTimer) clearTimeout(s.queueTimer);
-            if (s.frameTimer) clearInterval(s.frameTimer);
-            if (s.blockFlushTimer) clearTimeout(s.blockFlushTimer);
-            try {
-              bot.removeListener("chunkColumnLoad", onChunkLoad);
-              bot.removeListener("blockUpdate", onBlockUpdate);
-              bot.removeListener("end", onEnd);
-            } catch {
-              /* ignore */
-            }
-            removeViewerSession(s);
+            stopFrames(current);
+            bot.removeListener("spawn", onWorldChange);
+            bot.removeListener("respawn", onWorldChange);
+            bot.removeListener("chunkColumnLoad", onChunkChange);
+            bot.removeListener("chunkColumnUnload", onChunkChange);
+            bot.removeListener("blockUpdate", onBlockUpdate);
+            bot.removeListener("end", onEnd);
+            removeViewerSession(current);
           },
         };
 
-        session = s;
-        addViewerSession(s);
-
-        bot.on("chunkColumnLoad", onChunkLoad);
+        session = current;
+        bot.on("spawn", onWorldChange);
+        bot.on("respawn", onWorldChange);
+        bot.on("chunkColumnLoad", onChunkChange);
+        bot.on("chunkColumnUnload", onChunkChange);
         bot.on("blockUpdate", onBlockUpdate);
         bot.once("end", onEnd);
+        addViewerSession(current);
 
-        const uname = String(bot.username || "");
-        const skinSig = signSkinToken(botId, authDeps.token);
-        socket.emit("viewer:init", {
-          botId,
-          version,
-          minY,
-          worldHeight,
-          skinSig,
-          palette: Buffer.from(visualMap.paletteBytes),
-          self: {
-            username: uname,
-            hasSkin: !!resolveSkinUrl(botId, bot, uname),
-            x: round2(pos.x),
-            y: round2(pos.y),
-            z: round2(pos.z),
-            yaw: round3(bot.entity.yaw || 0),
-            pitch: round3(bot.entity.pitch || 0),
-          },
-        });
-
+        if (canSendViewerData(socket)) initWorld(current);
         ack?.({ ok: true });
-
-        // 立刻推送首帧实体 + 螺旋区块流
-        pushFrame(s);
-        syncVisibleChunks(s, [cx, cz]);
-        s.frameTimer = setInterval(() => pushFrame(s), FRAME_INTERVAL_MS);
+        if (session === current && !current.paused) startFrames(current);
       },
     );
 
@@ -620,72 +475,26 @@ export function registerViewerServer(app: Express, io: IOServer, authDeps: Viewe
       const next = clampDist(payload?.viewDistance);
       if (next === session.viewDistance) return;
       session.viewDistance = next;
-      if (session.inst) {
-        syncBotViewerState(session.botId, session.inst);
+      if (session.paused) return;
+      syncBotViewerState(session.botId, session.inst);
+      if (canSendViewerData(socket) && worldReady(session.bot)) {
+        const pos = session.bot.entity.position;
+        session.chunks?.sync(Math.floor(pos.x / 16), Math.floor(pos.z / 16), next, false);
       }
-      syncVisibleChunks(session);
     });
 
     socket.on("viewer:pause", () => {
-      if (!session) return;
+      if (!session || session.paused) return;
       session.paused = true;
-      if (session.queueTimer) {
-        clearTimeout(session.queueTimer);
-        session.queueTimer = null;
-      }
-      if (session.blockFlushTimer) {
-        clearTimeout(session.blockFlushTimer);
-        session.blockFlushTimer = null;
-      }
-      // 尚未发送的方块增量转记入脏区块，防止恢复后界面保留过期方块
-      for (const [bx, _by, bz] of session.pendingBlocks.values()) {
-        const ck = `${bx >> 4},${bz >> 4}`;
-        if (session.sentChunks.has(ck) && !session.needsFullResync) {
-          session.pausedDirtyChunks.add(ck);
-          if (session.pausedDirtyChunks.size > 128) {
-            session.needsFullResync = true;
-            session.pausedDirtyChunks.clear();
-          }
-        }
-      }
-      session.pendingBlocks.clear();
+      stopFrames(session);
+      syncBotViewerState(session.botId, session.inst);
     });
 
     socket.on("viewer:resume", () => {
       if (!session?.paused) return;
       session.paused = false;
-      if (session.needsFullResync) {
-        session.needsFullResync = false;
-        session.sentChunks.clear();
-        session.chunkQueue.length = 0;
-        session.queuedSet.clear();
-        session.pausedDirtyChunks.clear();
-      } else {
-        for (const ck of session.pausedDirtyChunks) {
-          session.sentChunks.delete(ck);
-        }
-        session.pausedDirtyChunks.clear();
-      }
-      // 剔除暂停期间因移动已超出新视距的陈旧待发坐标
-      const pos = session.bot?.entity?.position;
-      const curCx = pos ? Math.floor(pos.x / 16) : session.centerCx;
-      const curCz = pos ? Math.floor(pos.z / 16) : session.centerCz;
-      if (session.chunkQueue.length > 0) {
-        const kept: Array<[number, number]> = [];
-        session.queuedSet.clear();
-        for (const [qcx, qcz] of session.chunkQueue) {
-          if (Math.abs(qcx - curCx) <= session.viewDistance && Math.abs(qcz - curCz) <= session.viewDistance) {
-            kept.push([qcx, qcz]);
-            session.queuedSet.add(`${qcx},${qcz}`);
-          }
-        }
-        session.chunkQueue = kept;
-      }
-      pushFrame(session);
-      syncVisibleChunks(session);
-      if (session.chunkQueue.length > 0 && !session.queueTimer) {
-        pumpChunks(session);
-      }
+      syncBotViewerState(session.botId, session.inst);
+      startFrames(session);
     });
 
     socket.on("viewer:leave", () => {

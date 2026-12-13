@@ -560,6 +560,7 @@ function resolveBlockVisual(rawName: string): BlockVisual {
 }
 
 const versionCache = new Map<string, VersionVisualMap>();
+const versionCacheLimit = process.env.MCBOT_LOW_MEMORY === "1" ? 4 : 12;
 
 /**
  * 为指定 MC 版本构建并缓存「stateId -> 紧凑 visualId + 调色板字节」映射表。
@@ -567,7 +568,11 @@ const versionCache = new Map<string, VersionVisualMap>();
  */
 export function getVersionVisualMap(version: string): VersionVisualMap {
   const cached = versionCache.get(version);
-  if (cached) return cached;
+  if (cached) {
+    versionCache.delete(version);
+    versionCache.set(version, cached);
+    return cached;
+  }
 
   let mcData: any = null;
   try {
@@ -725,7 +730,13 @@ export function getVersionVisualMap(version: string): VersionVisualMap {
     paletteCount: visuals.length,
     nameToVisual,
   };
-  versionCache.set(version, result);
+  if (mcData) {
+    if (versionCache.size >= versionCacheLimit) {
+      const oldest = versionCache.keys().next().value;
+      if (oldest !== undefined) versionCache.delete(oldest);
+    }
+    versionCache.set(version, result);
+  }
   return result;
 }
 

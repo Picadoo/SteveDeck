@@ -20,13 +20,12 @@ export function registerHandlers(io: IOServer, socket: Socket): void {
   socket.emit(ServerEvents.BOTS_SNAPSHOT, { bots: botManager.buildSnapshot() });
   socket.emit(ServerEvents.BOT_LOGS_HISTORY, { logs: botManager.getLogHistorySnapshot() });
 
-  // 背包首帧快照：跳过离线与 lite 假人（假人点进背包页时 UI 自身会按需 inventory:sync），
-  // 避免大批量假人场景下每次打开/刷新网页瞬间触发几十份 46 格 NBT 全量序列化广播风暴。
   for (const cfg of botManager.getConfigs()) {
     if (cfg.settings?.lite) continue;
     try {
       const inst = botManager.getInstance(cfg.id);
-      if (inst?.bot?.entity) inst.syncInventory?.(true);
+      if (!inst?.bot?.entity) continue;
+      inst.syncInventory?.(true, socket);
     } catch { /* ignore */ }
   }
 
@@ -41,9 +40,13 @@ export function registerHandlers(io: IOServer, socket: Socket): void {
   });
 
   socket.on(ClientCommands.BOT_DELETE, ({ id }: { id: string }, ack?: Ack) => {
-    const done = botManager.deleteBot(id);
-    if (done) broadcastSnapshot(io);
-    ack?.(done ? ok() : fail("机器人不存在"));
+    try {
+      const done = botManager.deleteBot(id);
+      if (done) broadcastSnapshot(io);
+      ack?.(done ? ok() : fail("机器人不存在"));
+    } catch {
+      ack?.(fail("删除机器人失败，请检查存储状态"));
+    }
   });
 
   socket.on(ClientCommands.BOT_RECONNECT, ({ id }: { id: string }, ack?: Ack) => {

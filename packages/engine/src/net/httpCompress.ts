@@ -173,14 +173,11 @@ export function createHttpCompressMiddleware(): RequestHandler {
               endCb?.();
             }
           });
-          stream.on("error", () => {
+          stream.on("error", (error) => {
             detachDrain();
-            if (!res.destroyed && !res.writableEnded) {
-              if (endCb) origEnd(endCb);
-              else origEnd();
-            } else {
-              endCb?.();
-            }
+            if (!res.destroyed && !res.writableEnded) res.destroy(error);
+            endCb?.();
+            endCb = undefined;
           });
         } else {
           detachDrain();

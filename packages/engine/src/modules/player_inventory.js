@@ -1,9 +1,17 @@
 const Vec3 = require('vec3');
 const { ServerEvents } = require('@mcbot/protocol'); // DESK-6：用协议常量 emit，避免与 TS 端事件名漂移
 const { enchantNames, customName, iconId } = require('../utils/items');
+const { manualKeyHeld } = require('../utils/taskRun');
 
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
+    const inventory = bot.inventory;
+    const client = bot._client;
+    const epoch = botInstance._epoch;
+    let closed = false;
+    const connected = () => !closed && !client?.ended && botInstance.bot === bot && bot._client === client
+        && botInstance._epoch === epoch && !botInstance.destroyed;
+    const current = world => connected() && botInstance._worldEpoch === world;
 
     // 物品动态日志（操作类，不带 chat 标记）
     const emitItem = (msg) =>
@@ -15,13 +23,11 @@ module.exports = (botInstance) => {
         });
 
     // 对比全槽位总量，记录净增减：捡到/获得装备(+)、存箱/丢弃/用掉(-)
-    const trackItemFlow = () => {
+    const trackItemFlow = (entries) => {
         try {
-            const totals = {};
-            for (const it of bot.inventory.slots) {
-                if (!it) continue;
-                const key = customName(it) || it.displayName || it.name;
-                totals[key] = (totals[key] || 0) + it.count;
+            const totals = Object.create(null);
+            for (const { key, count } of entries) {
+                if (key) totals[key] = (totals[key] || 0) + count;
             }
             const prev = botInstance._itemTotals;
             // 登录宽限期：很多服务器登录后由插件数据库回填背包（会瞬间「获得」一大堆），
@@ -40,69 +46,93 @@ module.exports = (botInstance) => {
         }
     };
 
-    // 封装同步函数（变更检测 + 显式快照路径解耦）：
-    //  · 内容签名相同 → 跳过广播（静止挂机时 10s 兜底不再反复推全量；拾取流防抖合并后仍有去重）。
-    //  · 新前端连接需要首帧 → handlers.ts 在 connection 时调 syncInventory(true) 强推快照。
-    //    历史教训：上次「只加去重」翻车的根因正是没有快照路径（引擎没变→签名相同→重连前端永远空背包）；
-    //    现在快照通道显式存在（force=true 是它的唯一来源），去重可以放心做。两者必须同生共死。
-    let lastSentSig = ''; // 上次广播的内容签名
-    const syncInventory = (force = false) => {
-        if (!bot?.inventory) return;
-
-        // 无人观看快路径：挂机时拾取/消耗触发的 updateSlot 频繁发生；无 UI 客户端连接时
-        // 跳过 46 槽完整 NBT/Lore/附魔解析与 10-30KB JSON.stringify，只做轻量物品流向记账。
-        // 清空 lastSentSig 保证前端下次连上或强制同步时一定会推最新全量。
-        if (!force && !botInstance.hasWatchers()) {
-            lastSentSig = '';
-            trackItemFlow();
+    const dirty = new Set();
+    const cache = [];
+    const comparisonMs = 10000;
+    const verificationMs = 60000;
+    let nextVerification = Date.now() + verificationMs;
+    let cacheWorld = botInstance._worldEpoch;
+    let verifyAll = true;
+    const serializeSlot = (item, index, held, nbt) => {
+        if (!item) return { slot: index, name: null };
+        const display = nbt?.value?.display?.value;
+        const rawName = String(display?.Name?.value ?? item.displayName ?? item.name);
+        const lore = display?.Lore?.value?.value;
+        return {
+            slot: index, name: rawName.replace(/§./gi, ''), display: rawName,
+            lore: Array.isArray(lore) ? lore.map(String).join('\n') : '',
+            count: item.count, texture: iconId(item), enchants: enchantNames(item), held,
+        };
+    };
+    const payload = items => ({
+        user: bot.username, ownerId: botInstance.config.ownerId, _bid: botInstance.config.id, items,
+    });
+    const resetCache = () => {
+        cache.length = 0;
+        cacheWorld = botInstance._worldEpoch;
+        dirty.clear();
+        verifyAll = true;
+        botInstance._itemTotals = null;
+    };
+    const syncInventory = (force = false, target) => {
+        if (!connected() || !bot.inventory) return;
+        if (cacheWorld !== botInstance._worldEpoch) resetCache();
+        const slots = bot.inventory.slots;
+        const heldSlot = 36 + (bot.quickBarSlot ?? 0);
+        if (target) {
+            const items = Array.from(slots, (item, index) => serializeSlot(item, index, index === heldSlot, item?.nbt));
+            target.emit(ServerEvents.INVENTORY, payload(items));
             return;
         }
-
-        // 主手 = 当前选中的快捷栏槽位（窗口槽位 36 + quickBarSlot）。供前端在快捷栏前单独显示「手持」。
-        const heldSlot = 36 + (typeof bot.quickBarSlot === 'number' ? bot.quickBarSlot : 0);
-
-        const items = bot.inventory.slots.map((item, index) => {
-            if (!item) return { slot: index, name: null };
-
-            // 深度解析 NBT 获取 Lore 和名字（RPG 服常带 §颜色码，保留供前端彩色渲染）
-            let rawName = item.displayName;
-            let loreLines = [];
-            if (item.nbt?.value?.display) {
-                const display = item.nbt.value.display.value;
-                if (display.Name) rawName = display.Name.value;
-                if (display.Lore) loreLines = display.Lore.value.value;
-            }
-            rawName = String(rawName);
-
-            return {
-                slot: index,
-                name: rawName.replace(/§./gi, ''), // 纯文本（逻辑/搜索）
-                display: rawName, // 原始（含 §颜色码）
-                lore: loreLines.map((l) => String(l)).join('\n'), // 保留颜色码
-                count: item.count,
-                texture: iconId(item), // 贴图 id（染料按 metadata 分色）
-                enchants: enchantNames(item),
-                held: index === heldSlot // 当前主手持有（选中的快捷栏格）
-            };
-        });
-
-        // 变更检测：签名涵盖 name/lore/count/held 全部展示字段；没变就不广播。
-        // force=true（新订阅者快照）必发。内容没变时 totals 也必然没变，trackItemFlow 一并省掉。
-        const sig = JSON.stringify(items);
-        if (!force && sig === lastSentSig) return;
-        lastSentSig = sig;
-
-        botInstance.io.to(botInstance._room).to('admin').emit(ServerEvents.INVENTORY, {
-            user: bot.username,
-            ownerId: botInstance.config.ownerId,
-            items: items
-        });
-
-        trackItemFlow();
+        const watching = force || botInstance.hasWatchers();
+        let changed = force || cache.length !== slots.length;
+        let flowChanged = !botInstance._itemTotals || cache.length !== slots.length;
+        cache.length = slots.length;
+        for (let index = 0; index < slots.length; index++) {
+            const item = slots[index];
+            const held = index === heldSlot;
+            const prev = cache[index];
+            const count = item?.count, type = item?.type, metadata = item?.metadata, name = item?.name;
+            if (!force && !verifyAll && !dirty.has(index) && prev && prev.item === item
+                && prev.count === count && prev.type === type && prev.metadata === metadata && prev.name === name
+                && prev.held === held && (!watching || prev.view)) continue;
+            const nbt = item?.nbt;
+            const key = item && (customName({ name, displayName: item.displayName, nbt }) || item.displayName || name);
+            const view = watching ? serializeSlot(item, index, held, nbt) : null;
+            const signature = view && JSON.stringify(view);
+            if (prev?.signature !== signature) changed = true;
+            if (prev?.count !== count || prev?.key !== key) flowChanged = true;
+            cache[index] = { item, count, type, metadata, name, key, held, view, signature };
+        }
+        dirty.clear();
+        verifyAll = false;
+        if (flowChanged) trackItemFlow(cache);
+        if (watching && changed) {
+            botInstance.io.to(botInstance._room).to('admin').emit(ServerEvents.INVENTORY,
+                payload(cache.map(entry => entry.view)));
+        }
     };
 
     // 挂载到实例上供外部调用
     botInstance.syncInventory = syncInventory;
+
+    let activeUse = null;
+    let correctionTimer = null;
+    const cancelUse = () => {
+        const action = activeUse;
+        if (!action) return;
+        activeUse = null;
+        action.cancelDelay?.();
+        if (action.ownsSneak && botInstance.bot === bot && !manualKeyHeld(botInstance, 'sneak')) {
+            try { bot.setControlState('sneak', false); } catch {}
+        }
+    };
+    const beginAction = () => {
+        if (!connected()) throw new Error('背包连接已失效');
+        cancelUse();
+        return botInstance._worldEpoch;
+    };
+    const networkDelay = minimum => Math.max(minimum, Math.min(1000, Number(bot.player?.ping) || 0));
 
     // 背包交互：丢弃 / 装备 / 使用（按槽位）
     const armorDest = (name) => {
@@ -115,34 +145,38 @@ module.exports = (botInstance) => {
     botInstance.dropSlot = async (slot) => {
         const it = bot.inventory.slots[slot];
         if (!it) throw new Error('该格为空');
+        const world = beginAction();
         await bot.tossStack(it);
-        syncInventory();
+        if (current(world)) syncInventory();
     };
     // 穿戴：仅护甲到对应护甲槽（非护甲回退到手）
     botInstance.equipSlot = async (slot) => {
         const it = bot.inventory.slots[slot];
         if (!it) throw new Error('该格为空');
+        const world = beginAction();
         await bot.equip(it, armorDest(it.name) || 'hand');
-        syncInventory();
+        if (current(world)) syncInventory();
     };
     // 手持：永远拿到主手，不自动穿到护甲槽（想拿在手上时用这个）
     botInstance.holdSlot = async (slot) => {
         const it = bot.inventory.slots[slot];
         if (!it) throw new Error('该格为空');
+        const world = beginAction();
         await bot.equip(it, 'hand');
-        syncInventory();
+        if (current(world)) syncInventory();
     };
     // 副手（1.9+；1.8 服务器没有副手槽，报可读错误而非协议异常）
     botInstance.offhandSlot = async (slot) => {
         const it = bot.inventory.slots[slot];
         if (!it) throw new Error('该格为空');
+        const world = beginAction();
         try {
             await bot.equip(it, 'off-hand');
         } catch (e) {
             const msg = String(e?.message || e);
             throw new Error(/off.?hand|destination|invalid/i.test(msg) ? '放副手失败（1.8 等低版本没有副手槽）' : msg);
         }
-        syncInventory();
+        if (current(world)) syncInventory();
     };
     // ===== 书：读页面（成书/书与笔）与回写（书与笔） =====
     // 页面内容在物品 NBT：writable_book 是纯文本页，written_book 是 JSON 聊天组件页（需展平）。
@@ -187,8 +221,9 @@ module.exports = (botInstance) => {
             .slice(0, 50)               // 原版上限
             .map((p) => p.slice(0, 1024)); // 单页字符上限（宽松裁剪防超包）
         if (list.length === 0) throw new Error('至少要有一页内容');
+        const world = beginAction();
         await bot.writeBook(slot, list);
-        syncInventory();
+        if (current(world)) syncInventory();
     };
 
     // 移动到指定槽位：mineflayer 槽号体系（5-8 护甲、9-35 背包、36-44 快捷栏、45 副手）
@@ -199,20 +234,27 @@ module.exports = (botInstance) => {
         const inv = bot.inventory;
         if (from < 0 || to < 0 || from >= inv.slots.length || to >= inv.slots.length) throw new Error('槽位超出范围');
         if (!inv.slots[from]) throw new Error('源格为空');
+        const world = beginAction();
         try {
             await bot.moveSlotItem(from, to);
         } catch (e) {
             // 服务器拒绝点击事务（1.12.2 Forge / RPG 反作弊常拒绝绑定物品/锁定槽位的移动）。
             // 此时 mineflayer 本地槽位可能已与服务器脱同步（看着像"物品丢了"）——
             // 延迟强制重拉，让服务器的 set_slot 纠正包落地，恢复真实显示，物品并未真丢。
-            setTimeout(() => { try { syncInventory(true); } catch (_) { /* ignore */ } }, 600);
+            if (current(world)) {
+                clearTimeout(correctionTimer);
+                correctionTimer = setTimeout(() => {
+                    correctionTimer = null;
+                    if (current(world)) syncInventory(true);
+                }, networkDelay(600));
+            }
             const msg = String(e?.message || e);
             if (/rejected transaction|reject/i.test(msg)) {
                 throw new Error('服务器拒绝了该移动（多为绑定物品 / 锁定槽位 / 反作弊限制）');
             }
             throw e;
         }
-        syncInventory();
+        if (current(world)) syncInventory();
     };
     // —— 「使用」物品：忠实模拟一次右键 ——
     // 关键认知：很多物品右键「空气」是无效的，必须右键一个【方块】或【实体】才生效。
@@ -257,142 +299,178 @@ module.exports = (botInstance) => {
         }
         return best;
     };
-    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const stackKey = item => item && JSON.stringify([item.type, item.name, item.displayName, item.metadata, item.nbt],
+        (_, value) => typeof value === 'bigint' ? String(value) : value);
     const totalOf = (nm) => bot.inventory.items().filter((i) => i.name === nm).reduce((s, i) => s + (i.count || 0), 0);
 
     botInstance.useSlot = async (slot, opts = {}) => {
         const it = bot.inventory.slots[slot];
         if (!it) throw new Error('该格为空');
 
-        // 潜行使用（开关控制）：进右键前按住 sneak，用完松开。
-        // 用途：① 很多服自定义物品只在 sneak+右键 触发；② 避免右键误触脚下/面前方块（开箱子/踩压力板）。
-        const wantSneak = !!opts.sneak;
-        const prevSneak = wantSneak ? !!bot.getControlState?.('sneak') : false;
-        if (wantSneak) {
-            try { bot.setControlState('sneak', true); } catch (_e) { /* ignore */ }
-        }
-        const releaseSneak = () => {
-            if (wantSneak && !prevSneak) {
-                try { bot.setControlState('sneak', false); } catch (_e) { /* ignore */ }
-            }
-        };
-
-        // —— 用完恢复主手：使用背包物品不打乱用户摆好的手持 ——
-        // equip 会把目标物品抢到主手（背包物品=和原主手换位；快捷栏物品=切换选中格）。
-        // 记住原状态，动作完成后按名字找回原物品重新拿上 / 切回原快捷栏格 / 把用剩的挪回原格。
-        const oldQuickBar = typeof bot.quickBarSlot === 'number' ? bot.quickBarSlot : 0;
+        const world = beginAction();
+        const oldQuickBar = bot.quickBarSlot ?? 0;
         const heldWindowSlot = 36 + oldQuickBar;
-        const prevHeld = slot === heldWindowSlot ? null : bot.inventory.slots[heldWindowSlot];
-        const prevKey = prevHeld ? (customName(prevHeld) || prevHeld.name) : null;
+        const prevKey = stackKey(inventory.slots[heldWindowSlot]);
+        const expected = stackKey(it);
+        const action = {};
+        activeUse = action;
+        const valid = () => activeUse === action && current(world) && bot.entity;
+        const heldItem = () => 'heldItem' in bot ? bot.heldItem : inventory.slots[36 + (bot.quickBarSlot ?? 0)];
+        const ownsHand = (allowEmpty = false) => {
+            if (!valid() || (bot.quickBarSlot ?? 0) !== action.quickBar) return false;
+            const held = heldItem();
+            return held ? stackKey(held) === expected : allowEmpty;
+        };
+        const delay = ms => new Promise(resolve => {
+            const timer = setTimeout(resolve, ms);
+            action.cancelDelay = () => { clearTimeout(timer); resolve(); };
+        });
         const restoreHand = async () => {
-            if (botInstance.bot !== bot || !bot.entity) return;
-            try {
-                if (slot === heldWindowSlot) return; // 用的就是手上这格，没动过别的
-                if (prevKey) {
-                    const back = bot.inventory.items().find((i) => (customName(i) || i.name) === prevKey);
-                    if (back) await bot.equip(back, 'hand');
-                } else if (bot.quickBarSlot !== oldQuickBar) {
-                    // 原来空手且只是切换了快捷栏选择 → 切回原来的空格
-                    if (!bot.inventory.slots[heldWindowSlot]) bot.setQuickBarSlot(oldQuickBar);
-                } else {
-                    // 原来空手且物品被换进了选中格 → 把用剩的挪回原格，让手恢复成空
-                    const leftover = bot.inventory.slots[heldWindowSlot];
-                    if (leftover && !bot.inventory.slots[slot]) await bot.moveSlotItem(heldWindowSlot, slot);
-                }
-            } catch (_e) { /* 恢复失败不影响使用本身 */ }
-            finally {
-                releaseSneak(); // finally 保证松开潜行（含「用的就是手上这格」的 early return 路径）
-                syncInventory();
+            if (!ownsHand(true) || slot === heldWindowSlot || bot.currentWindow || inventory.selectedItem) return;
+            if (action.quickBar !== oldQuickBar) {
+                if (stackKey(inventory.slots[heldWindowSlot]) === prevKey) bot.setQuickBarSlot(oldQuickBar);
+            } else if (prevKey && stackKey(inventory.slots[slot]) === prevKey) {
+                await bot.equip(inventory.slots[slot], 'hand');
+            } else if (!prevKey && heldItem() && !inventory.slots[slot]) {
+                await bot.moveSlotItem(heldWindowSlot, slot);
             }
         };
-
-        await bot.equip(it, 'hand');
-        await sleep(120); // 等服务器确认手持
-        const held = bot.heldItem;
-        const name = (held?.name) || it.name || '';
-        const label = (it.name && customName(it)) || it.displayName || it.name || name;
-
-        // A) 对生物使用：染料给羊 / 名牌 / 鞍 / 剪刀 / 拴绳 / 桶。正前方≤4格有生物就右键它
-        //    （模拟真实客户端：先 interact_at 再 interact）。没有生物则落到空气分支。
-        if (ENTITY_USE(name)) {
-            const ent = pickEntityInFront(4);
+        const finish = async (ms, deactivate = false) => {
+            try {
+                await delay(ms);
+                if (deactivate && ownsHand()) {
+                    try { bot.deactivateItem(); } catch {}
+                    if (valid()) await delay(networkDelay(200));
+                }
+                await restoreHand();
+            } finally {
+                if (activeUse === action) {
+                    cancelUse();
+                    if (current(world)) syncInventory();
+                }
+            }
+        };
+        let deferred = false;
+        const scheduleFinish = (ms, deactivate) => {
+            deferred = true;
+            finish(ms, deactivate).catch(() => {});
+        };
+        try {
+            if (opts.sneak && !bot.getControlState?.('sneak')) {
+                bot.setControlState('sneak', true);
+                action.ownsSneak = true;
+            }
+            await bot.equip(it, 'hand');
+            if (!valid()) return;
+            action.quickBar = bot.quickBarSlot ?? 0;
+            if (slot >= 36 && slot <= 44 && 36 + action.quickBar !== slot) return;
+            action.ownsHand = ownsHand;
+            await delay(networkDelay(120));
+            if (!ownsHand()) return;
+            const name = it.name || '';
+            const label = customName(it) || it.displayName || name;
+            const ent = ENTITY_USE(name) && pickEntityInFront(4);
             if (ent) {
                 const at = ent.position.offset(0, (ent.height || 1) / 2, 0);
-                try { await bot.lookAt(at, true); } catch (_e) { /* ignore */ }
-                try { bot.swingArm('right'); } catch (_e) { /* ignore */ }
-                try { await bot.activateEntityAt(ent, at); } catch (_e) { /* ignore */ }
-                try { await bot.activateEntity(ent); } catch (_e) { /* ignore */ }
-                const who = (ent.displayName || ent.name || ent.username || ent.type || '生物');
-                emitItem(`对 ${who} 使用 ${label}`);
-                setTimeout(restoreHand, 400);
+                try { await bot.lookAt(at, true); } catch {}
+                if (!ownsHand()) return;
+                try { bot.swingArm('right'); } catch {}
+                try { await bot.activateEntityAt(ent, at); } catch {}
+                if (!ownsHand()) return;
+                try { await bot.activateEntity(ent); } catch {}
+                if (!valid()) return;
+                emitItem(`对 ${ent.displayName || ent.name || ent.username || ent.type || '生物'} 使用 ${label}`);
+                scheduleFinish(networkDelay(400));
                 return;
             }
-        }
-
-        // B) 对方块使用/放置：盔甲架/刷怪蛋/船/打火石… 右键脚下/面前的地面（实体放置无方块更新，正常）。
-        //    找不到落点（悬空等）则落到空气分支。
-        if (BLOCK_USE(name)) {
-            const ref = pickGroundRef();
+            const ref = BLOCK_USE(name) && pickGroundRef();
             if (ref) {
                 const before = totalOf(name);
-                try { await bot.lookAt(ref.position.offset(0.5, 1, 0.5), true); } catch (_e) { /* ignore */ }
-                // 放置：placeBlock 发出「手持物品右键方块面」包（这才是放置，旧版用 activateBlock 不会放下手中物）。
-                // 放实体(盔甲架/刷怪蛋)无 blockUpdate 会 reject，但放置包已发出 → 用 race 限时 + 数量减少判断成功。
+                try { await bot.lookAt(ref.position.offset(0.5, 1, 0.5), true); } catch {}
+                if (!ownsHand()) return;
                 const placed = await Promise.race([
                     bot.placeBlock(ref, new Vec3(0, 1, 0)).then(() => true).catch(() => false),
-                    sleep(800).then(() => false),
+                    delay(networkDelay(800)).then(() => false),
                 ]);
-                await sleep(150);
-                if (placed || totalOf(name) < before) {
-                    emitItem(`放置/使用 ${label}`);
-                    setTimeout(restoreHand, 300);
-                    return;
-                }
-                // 没生效（服务器区域保护，或本就是「右键空气」触发的自定义物品）→ 不 return，落到下面空气兜底
+                action.cancelDelay();
+                if (!valid()) return;
+                await delay(networkDelay(150));
+                if (!valid()) return;
+                if (placed || totalOf(name) < before) emitItem(`放置/使用 ${label}`);
+                else emitItem(`尚未确认放置/使用 ${label}，未重复操作`);
+                scheduleFinish(networkDelay(300));
+                return;
             }
+            bot.activateItem();
+            if (valid()) scheduleFinish(400, true);
+        } finally {
+            if (!deferred && activeUse === action) cancelUse();
         }
-
-        // C) 右键空气：消耗品(食物/药水/弓) + 监听「右键空气」的自定义 RPG 物品；以及上面没找到目标的兜底。
-        try { bot.activateItem(); } catch (_e) { /* ignore */ }
-        setTimeout(() => {
-            try { bot.deactivateItem(); } catch (_e) { /* ignore */ }
-            setTimeout(restoreHand, 200); // 等右键收尾再复原主手
-        }, 400);
     };
 
-    // 事件驱动同步加防抖：挖矿/战斗时槽位会连续变动，合并 400ms 内的多次事件为一次全量解析+推送
-    //（拾取流可达每秒数次 × 全槽 NBT 解析 10-30KB；400ms 对 UI 无感，但把解析/广播频率砍掉一大截）
     let syncDebounceTimer = null;
     const scheduleSync = () => {
-        if (syncDebounceTimer) return; // 已排程，本轮事件合并
+        if (syncDebounceTimer || !connected()) return;
+        const world = botInstance._worldEpoch;
         syncDebounceTimer = setTimeout(() => {
             syncDebounceTimer = null;
-            syncInventory();
+            if (current(world)) syncInventory();
         }, 400);
     };
-
+    const onSlot = index => {
+        if (Number.isInteger(index) && index >= 0 && index < inventory.slots.length) dirty.add(index);
+        else verifyAll = true;
+        scheduleSync();
+    };
+    const onHeld = () => {
+        if (activeUse?.ownsHand && !activeUse.ownsHand(true)) cancelUse();
+        onSlot(36 + (bot.quickBarSlot ?? 0));
+    };
+    const clearPending = () => {
+        cancelUse();
+        clearTimeout(correctionTimer);
+        clearTimeout(syncDebounceTimer);
+        correctionTimer = syncDebounceTimer = null;
+    };
+    const onSpawn = () => {
+        if (!connected()) return;
+        clearPending();
+        resetCache();
+        scheduleSync();
+    };
     bot.on('playerCollect', scheduleSync);
-    bot.inventory.on('updateSlot', scheduleSync);
+    bot.on('heldItemChanged', onHeld);
+    bot.on('spawn', onSpawn);
+    inventory.on('updateSlot', onSlot);
 
-    // 每 10 秒强制全量同步一次，防止漏包。
-    // MODB-11：无人观看时跳过这一拍兜底——背包改动本就由 updateSlot/playerCollect 事件实时驱动同步，
-    // 兜底只为补漏包；没人看就不必周期性触发全量解析。有人看时 syncInventory 内的签名去重保证无变化不广播。
-    // 注意：重连前端的背包首帧不靠这里——唯一快照通道是 handlers.ts 连接时的 syncInventory(true)。
     botInstance.timers = botInstance.timers || [];
     const inventoryTimer = setInterval(() => {
-        if (!botInstance.hasWatchers()) return; // 无人看：跳过兜底全量同步
+        if (!connected() || !botInstance.hasWatchers()) return;
+        const now = Date.now();
+        if (now >= nextVerification) {
+            verifyAll = true;
+            nextVerification = now + verificationMs;
+        }
         syncInventory();
-    }, 10000);
+    }, comparisonMs);
     botInstance.timers.push(inventoryTimer);
 
     // 添加清理钩子（包含事件监听器清理）
     botInstance.cleanupHooks = botInstance.cleanupHooks || [];
-    botInstance.cleanupHooks.push(() => {
+    const cleanup = () => {
+        if (closed) return;
+        closed = true;
         clearInterval(inventoryTimer);
-        if (syncDebounceTimer) { clearTimeout(syncDebounceTimer); syncDebounceTimer = null; }
+        clearPending();
         bot.removeListener('playerCollect', scheduleSync);
-        if (bot.inventory) {
-            bot.inventory.removeListener('updateSlot', scheduleSync);
-        }
-    });
+        bot.removeListener('heldItemChanged', onHeld);
+        bot.removeListener('spawn', onSpawn);
+        bot.removeListener('end', cleanup);
+        client?.removeListener?.('end', cleanup);
+        inventory.removeListener('updateSlot', onSlot);
+        if (botInstance.bot === bot && botInstance.syncInventory === syncInventory) resetCache();
+    };
+    bot.once('end', cleanup);
+    client?.once?.('end', cleanup);
+    botInstance.cleanupHooks.push(cleanup);
 };

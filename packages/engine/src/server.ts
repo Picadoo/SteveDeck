@@ -17,7 +17,8 @@ import { buildConnectionInfo } from "./net/connectionInfo";
 import { botManager } from "./botManager";
 import { registerHandlers } from "./api/handlers";
 import { buildObservation } from "./ai/observe";
-import { loadAiConfig, saveAiConfig, generateScript, runAgent } from "./ai/generate";
+import { loadAiConfig, saveAiConfig } from "./ai/generate";
+import { registerAiRoutes } from "./api/aiRoutes";
 import { loadNotifyConfig, saveNotifyConfig, sendNotification } from "./notify/webhook";
 import { registerTextureRoutes } from "./textures/icons";
 import { registerViewerServer } from "./viewer/viewerServer";
@@ -57,6 +58,7 @@ function isLoopbackRemote(ip: string | undefined): boolean {
 
 export interface EngineHandle {
   app: express.Express;
+  cancelAiRequests?(): void;
   server: http.Server;
   io: IOServer;
   port: number;
@@ -115,13 +117,6 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
   });
 
   app.get("/health", (req: Request, res: Response): void => {
-    const bots = botManager.buildSnapshot();
-    let online = 0;
-    let reconnecting = 0;
-    for (const b of bots) {
-      if (b.online) online++;
-      else if (b.reconnecting) reconnecting++;
-    }
     const localNonce = process.env.STEVEDECK_LOCAL_NONCE || "";
     const rawChallenge = req.headers["x-stevedeck-challenge"];
     const challenge = Array.isArray(rawChallenge) ? rawChallenge[0] : String(rawChallenge || "").trim();
@@ -135,7 +130,7 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
       version: ENGINE_VERSION,
       protocolVersion: PROTOCOL_VERSION,
       ...(instanceProof ? { instanceProof } : {}),
-      bots: { total: bots.length, online, reconnecting },
+      bots: botManager.healthCounts(),
     });
   });
 
@@ -335,95 +330,7 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
     res.json({ ok: true, packs: botManager.refreshRulePacks() });
   });
 
-  // AI 直连生成：感知+目标 → DeepSeek/OpenAI 兼容接口 → 校验过的脚本 JSON（不自动保存，UI 决定导入/运行）
-  app.post("/api/ai/generate/:id", authGuard, async (req: Request, res: Response): Promise<void> => {
-    try {
-      const { script, warnings } = await generateScript(String(req.params.id), String(req.body?.goal ?? ""));
-      res.json({ script, warnings });
-    } catch (e: any) {
-      res.status(400).json({ error: String(e?.message ?? e) });
-    }
-  });
-
-  // AI Agent 闭环：生成→运行→观测→修正，SSE 实时推送进度
-  app.post("/api/ai/agent/:id", authGuard, async (req: Request, res: Response): Promise<void> => {
-    const id = String(req.params.id);
-    const goal = String(req.body?.goal ?? "");
-    const rawRounds = Number(req.body?.maxRounds);
-    const rawWait = Number(req.body?.waitSec);
-    const maxRounds = Number.isFinite(rawRounds) ? Math.max(1, Math.min(10, Math.floor(rawRounds))) : 3;
-    const waitSec = Number.isFinite(rawWait) ? Math.max(3, Math.min(120, Math.floor(rawWait))) : 15;
-
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache");
-    res.setHeader("Connection", "keep-alive");
-    res.flushHeaders();
-
-    // 客户端断开（关页面/断网）即置位：runAgent 每阶段检查，不再让 bot 在没人看的情况下继续被 AI 驱动
-    let clientGone = false;
-    req.on("close", () => {
-      clientGone = true;
-    });
-
-    const send = (data: any) => {
-      if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(data)}\n\n`);
-    };
-    try {
-      const result = await runAgent(id, goal, {
-        maxRounds,
-        waitSec,
-        onProgress: (p) => send({ type: "progress", ...p }),
-        shouldStop: () => clientGone,
-      });
-      send({ type: "result", ...result });
-    } catch (e: any) {
-      send({ type: "error", message: String(e?.message ?? e) });
-    }
-    if (!res.writableEnded) res.end();
-  });
-
-  const FORBIDDEN_SCRIPT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-  app.post("/api/ai/script/:id", authGuard, (req: Request, res: Response): void => {
-    const id = String(req.params.id);
-    const body = req.body || {};
-    const script = body.script ?? body;
-    if (!script || typeof script.name !== "string" || !script.name.trim() || !Array.isArray(script.steps)) {
-      res.status(400).json({ error: "invalid script: need { name, steps[] }" });
-      return;
-    }
-    const name = script.name.trim();
-    if (name.length > 80 || FORBIDDEN_SCRIPT_KEYS.has(name)) {
-      res.status(400).json({ error: "invalid script name" });
-      return;
-    }
-    if (script.steps.length > 2000) {
-      res.status(400).json({ error: "too many script steps (>2000)" });
-      return;
-    }
-    if (!script.steps.every((s: any) => s && typeof s === "object" && typeof s.do === "string")) {
-      res.status(400).json({ error: "invalid step: each step must have string 'do'" });
-      return;
-    }
-    const normalized = { ...script, name };
-    const lib = botManager.loadScripts();
-    lib[name] = normalized;
-    botManager.saveScripts(lib);
-    botManager.eachInstance((inst) => inst.preloadScripts?.(lib));
-    let started = false;
-    if (body.run !== false) {
-      const inst = botManager.getInstance(id);
-      if (inst?.startScript) {
-        try {
-          inst.preloadScripts?.(lib);
-          inst.startScript(name);
-          started = true;
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-    res.json({ ok: true, saved: name, started });
-  });
+  const cancelAiRequests = registerAiRoutes(app, authGuard);
 
   // ===== 网页客户端：UI 构建产物直接从引擎端口送出（注册在所有 API 路由之后，不抢路径）=====
   if (uiDist) {
@@ -539,5 +446,5 @@ export async function startEngine(opts: EngineOptions = {}): Promise<EngineHandl
 
   botManager.startAll();
 
-  return { app, server, io, port, token };
+  return { app, server, io, port, token, cancelAiRequests };
 }

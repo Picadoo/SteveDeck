@@ -30,7 +30,8 @@ export class DailyOnlineTracker {
   private day: string;
   private savedMs = new Map<string, number>();
   private lastOnlineAt = new Map<string, number>();
-  private dirty = false;
+  private savedRevision = 0;
+  revision = 0;
 
   constructor(opts?: { now?: () => number; initial?: DailyOnlineData | null }) {
     this.nowFn = opts?.now ?? Date.now;
@@ -57,7 +58,7 @@ export class DailyOnlineTracker {
           this.lastOnlineAt.set(id, dayStart);
         }
       }
-      this.dirty = true;
+      this.revision++;
     }
     return dayStart;
   }
@@ -72,7 +73,7 @@ export class DailyOnlineTracker {
         const prev = this.savedMs.get(id) ?? 0;
         const next = Math.min(DAY_MS, prev + Math.min(now - start, DAY_MS));
         this.savedMs.set(id, next);
-        this.dirty = true;
+        this.revision++;
       }
       if (isOnline) {
         this.lastOnlineAt.set(id, now);
@@ -93,13 +94,13 @@ export class DailyOnlineTracker {
     const dayStart = this.ensureDay(now);
     const onlineSet = new Set(onlineIds);
     let changed = false;
-    for (const [id, prevSince] of Array.from(this.lastOnlineAt.entries())) {
+    for (const [id, prevSince] of this.lastOnlineAt) {
       const start = Math.max(prevSince, dayStart);
       if (now > start) {
         const prev = this.savedMs.get(id) ?? 0;
         const next = Math.min(DAY_MS, prev + Math.min(now - start, DAY_MS));
         this.savedMs.set(id, next);
-        this.dirty = true;
+        this.revision++;
       }
       if (onlineSet.has(id)) {
         this.lastOnlineAt.set(id, now);
@@ -114,7 +115,7 @@ export class DailyOnlineTracker {
         changed = true;
       }
     }
-    return { changed, dirty: this.dirty };
+    return { changed, dirty: this.isDirty() };
   }
 
   /** 获取机器人今日累计在线秒数（不修改已记录状态）。 */
@@ -137,7 +138,7 @@ export class DailyOnlineTracker {
   remove(id: string): void {
     const hadSaved = this.savedMs.delete(id);
     const hadOnline = this.lastOnlineAt.delete(id);
-    if (hadSaved || hadOnline) this.dirty = true;
+    if (hadSaved || hadOnline) this.revision++;
   }
 
   snapshotForDisk(now = this.nowFn()): DailyOnlineData {
@@ -155,7 +156,11 @@ export class DailyOnlineTracker {
     return { day: this.day, bots };
   }
 
-  markSaved(): void {
-    this.dirty = false;
+  isDirty(): boolean {
+    return this.revision !== this.savedRevision;
+  }
+
+  markSaved(revision = this.revision): void {
+    if (revision === this.revision) this.savedRevision = revision;
   }
 }

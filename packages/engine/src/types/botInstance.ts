@@ -18,6 +18,15 @@ export interface ModuleTask {
   [extra: string]: any; // 各模块自有统计字段（kills/harvested 等），形状由模块自定义
 }
 
+export interface ScriptRun {
+  name: string;
+  aborted: boolean;
+  readonly signal: AbortSignal;
+  readonly temporary: boolean;
+  readonly urgent: boolean;
+  isCurrent(): boolean;
+}
+
 export interface BotInstance {
   // ===== 核心字段（构造函数/生命周期建立） =====
   bot: any | null; // mineflayer Bot（无官方精确类型可用时保持 any）
@@ -54,6 +63,9 @@ export interface BotInstance {
   _maintenanceKick?: boolean;
   _actionBar?: { text: string; at: number } | null;
   _connEpoch?: number;
+  _worldEpoch?: number;
+  refreshScheduler?(): void;
+  retryRulePackSave?(): boolean;
   _manualControlActive?: boolean;
   _manualControlStates?: Map<string, Set<string>>;
 
@@ -103,7 +115,7 @@ export interface BotInstance {
   setLocationReach(id: string, patch: { command?: string; steps?: any[] }): any;
 
   // ===== 背包 / GUI 窗口（player_inventory / window_gui / interact 模块挂载） =====
-  syncInventory(force?: boolean): void;
+  syncInventory(force?: boolean, target?: Pick<import("socket.io").Socket, "emit">): void;
   getWindow(): any;
   clickWindowSlot(slot: number, button?: number, mode?: number, expectedWindowId?: number): Promise<any> | any;
   closeGui(expectedWindowId?: number): boolean | void;
@@ -187,7 +199,7 @@ export interface BotInstance {
   testMonitorRule(...args: any[]): any;
 
   // ===== 积木脚本引擎（script_engine 模块挂载） =====
-  _runningScript?: { name: string; [k: string]: any } | null;
+  _runningScript?: ScriptRun | null;
   _scripts?: Record<string, any>;
   preloadScripts(lib: Record<string, any>): void;
   listScripts(): any[];
@@ -195,6 +207,7 @@ export interface BotInstance {
   saveScript(script: any, overwrite?: boolean): any;
   deleteScript(name: string): boolean;
   startScript(name: string): void;
+  tryStartScript?(name: string, options?: { temporary?: boolean }): { success: boolean; error?: string };
   stopScript(): boolean | void;
   runSteps?: (steps: any[], name?: string, opts?: { draft?: boolean; loop?: boolean; loopDelay?: number }) => { success: boolean; error?: string };
   getScriptRuntimeSnapshot?: () => any;

@@ -11,7 +11,7 @@ module.exports.mixin = {
             if (settings.combatConfig) this.combatConfig = { ...this.combatConfig, ...settings.combatConfig };
             // 脚本库：冷启动优先从全局 scripts.json 预载；settings.scripts 仅作回退。
             let scriptsToLoad = {};
-            try { if (this.loadGlobalScripts) scriptsToLoad = this.loadGlobalScripts() || {}; } catch (_e) { /* 回退 */ }
+            try { if (this.preloadScripts && this.loadGlobalScripts) scriptsToLoad = this.loadGlobalScripts() || {}; } catch (_e) { /* 回退 */ }
             if (!scriptsToLoad || Object.keys(scriptsToLoad).length === 0) {
                 scriptsToLoad = settings.scripts || {};
             }

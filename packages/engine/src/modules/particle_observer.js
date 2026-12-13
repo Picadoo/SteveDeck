@@ -1,14 +1,16 @@
 // 被动粒子观测：只记录服务端发来的粒子和相关聊天，不抛竿、不移动。
 // 用于识别模组服把“火花”映射到哪个粒子 ID。
-const fs = require('fs');
+const { queueObservation } = require('../storage');
 const { dataPath } = require('../config/paths');
 
 module.exports = (inst) => {
     if (!inst.config.settings?.particleObserve) return;
     const bot = inst.bot;
-    const counts = {};
+    const counts = Object.create(null);
     const samples = [];
-    const channels = {};
+    const channels = Object.create(null);
+    let channelCount = 0;
+    let particleCount = 0;
     const hints = [];
     const events = {};
     const eventSamples = [];
@@ -22,16 +24,17 @@ module.exports = (inst) => {
     const write = (force = false) => {
         if (!force && !dirty) return;
         dirty = false;
-        try {
-            fs.writeFileSync(file, JSON.stringify({
-                username: inst.config.username, startedAt, updatedAt: Date.now(), counts, channels,
-                hints: hints.slice(-20), samples: samples.slice(-200), events, eventSamples: eventSamples.slice(-100),
-            }, null, 2));
-        } catch (_) { /* 观测文件失败不影响机器人 */ }
+        void queueObservation(file, {
+            username: inst.config.username, startedAt, updatedAt: Date.now(), counts, channels,
+            hints, samples, events, eventSamples,
+        }).then(saved => { if (!saved) dirty = true; });
     };
     const onParticle = (p) => {
         const id = Number(p.particleId);
-        counts[id] = (counts[id] || 0) + 1;
+        if (!Number.isInteger(id)) return;
+        const key = Object.hasOwn(counts, id) || particleCount < 1024 ? id : 'other';
+        if (!Object.hasOwn(counts, key)) particleCount++;
+        counts[key] = (counts[key] || 0) + 1;
         dirty = true;
         if (![p.x, p.y, p.z].every(Number.isFinite)) return;
         const self = bot.entity?.position;
@@ -39,7 +42,13 @@ module.exports = (inst) => {
         samples.push({ at: Date.now(), id, name: particleNames[id] || `particle_${id}`, x: p.x, y: p.y, z: p.z, offsetX: p.offsetX, offsetY: p.offsetY, offsetZ: p.offsetZ, count: p.particles, data: p.particleData });
         if (samples.length > 200) samples.shift();
     };
-    const onPayload = (p) => { const channel = String(p.channel || ''); channels[channel] = (channels[channel] || 0) + 1; dirty = true; };
+    const onPayload = (packet) => {
+        const name = String(packet.channel || '').slice(0, 256);
+        const channel = Object.hasOwn(channels, name) || channelCount < 256 ? name : 'other';
+        if (!Object.hasOwn(channels, channel)) channelCount++;
+        channels[channel] = (channels[channel] || 0) + 1;
+        dirty = true;
+    };
     const onMessage = (text) => {
         const plain = String(text || '').replace(/§./g, '');
         if (!/火花|特效|鱼窝|水花|钓鱼|鱼钩|咬钩/.test(plain)) return;

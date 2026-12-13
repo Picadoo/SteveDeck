@@ -1,4 +1,5 @@
 const Vec3 = require('vec3');
+const { createTaskRun, watchWorld, clearOwnedGoal, manualKeyHeld } = require('../utils/taskRun');
 
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
@@ -19,7 +20,7 @@ module.exports = (botInstance) => {
         }
     };
 
-    botInstance.mobHunterTask = {
+    const task = botInstance.mobHunterTask = {
         active: false,
         mode: 'keyword',
         keywords: [],
@@ -68,25 +69,34 @@ module.exports = (botInstance) => {
     let lastAttackAt = 0;
     let attackCooldown = ATTACK_BASE;
     let targetAcquiredAt = 0;
-    let lastGoalTargetId = null;
-    let lastSetGoalAt = 0;
+    let ownedGoal;
+    let backing = false;
+    let returnTimer;
+    let awaitingSpawn = false;
+    let run;
+    let fixedTargetId = null;
+    let skippedTarget;
+    let skipUntil = 0;
     let cachedMovements = null;
-    let cycleRunning = false;
+    let cycleRunning;
     let resumeAfter = 0;
     let lastIdleScanAt = 0;
-    let prevCombatEnabled = null; // 互斥：记录杀戮光环原状态
     let hunterListenersAttached = false;
     let noTargetSince = 0;  // 连续找不到目标的起点（诊断用）
     let lastDiagAt = 0;     // 上次诊断播报时间
     const damageHistory = new Map(); // id -> { lastHitAt, lastDistance, name, hurtByPlayerAt }
 
     const emitLog = (msg) => botInstance.uiLog(msg);
+    const live = owner => owner?.current() && task.active && botInstance.mobHunterTask === task;
+    const ready = owner => live(owner) && bot.entity?.position && !task.isDead && !task.pausedByPlayer
+        && !botInstance.isBodyBusy?.();
 
     // 洗码/名牌解析/全息联想：共享实现见 utils/entityName.js（follow 同用，不再各拷一份）
     const {
         stripMcCodes: stripCodes,
         entityDisplayName,
         isArmorStand,
+        HologramIndex,
         hologramNameFor: hologramNameIn,
     } = require('../utils/entityName');
 
@@ -106,27 +116,28 @@ module.exports = (botInstance) => {
     // RPG 服全息名牌：怪物名字常挂在头顶的隐形盔甲架上，怪本体没有 CustomName。
     // 每轮扫描先收集带名字的盔甲架，匹配关键词时把「头顶 1.6 格半径内、脚下到 3.2 格高」
     // 的名牌文字也算进该怪的名字——否则按显示名填关键词永远「无目标」。
-    let hologramStands = [];
-    const refreshHolograms = () => {
-        hologramStands = [];
-        for (const e of Object.values(bot.entities)) {
+    const holograms = new HologramIndex();
+    const refreshHolograms = (entities) => {
+        let count = 0;
+        for (const e of entities) {
             if (!e?.position || !isArmorStand(e)) continue;
             const name = getEntityDisplayName(e);
             if (name && name !== 'unknown' && !/armor.?stand/i.test(name)) {
-                hologramStands.push({ pos: e.position, name });
+                holograms.setStand(count++, e.position, name);
             }
         }
+        holograms.truncate(count);
     };
-    const hologramNameFor = (entity) => hologramNameIn(entity, hologramStands);
+    const currentHologram = (entity) => hologramNameIn(entity, holograms.stands);
 
-    const isValidTarget = (entity) => {
-        if (!entity?.position) return false;
+    const isValidTarget = (entity, hologramNameFor = currentHologram) => {
+        if (!entity?.position || entity === bot.entity || entity.isValid === false || entity.health <= 0) return false;
+        if (entity === skippedTarget && Date.now() < skipUntil) return false;
         if (entity.type === 'player' || entity.type === 'object' ||
             entity.type === 'orb' || entity.type === 'other') return false;
         // 盔甲架是名牌/全息载体，永远不是猎物（低版本里它的 type 可能不是 object）
         if (isArmorStand(entity)) return false;
 
-        const task = botInstance.mobHunterTask;
         if (task.singleTargetFocus && task.preferredTargetId !== null && entity.id !== task.preferredTargetId) return false;
         const entityName = getEntityDisplayName(entity);
 
@@ -182,15 +193,14 @@ module.exports = (botInstance) => {
         return Math.max(480, delay);
     };
 
-    const aimWithJitter = (entity) => {
-        try {
+    const aimWithJitter = (owner, entity) =>
+        owner.wait(() => {
             const h = entity.height || 1.8;
             const yOff = h * (0.78 + (Math.random() - 0.5) * 0.1);
             const xJ = (Math.random() - 0.5) * 0.16;
             const zJ = (Math.random() - 0.5) * 0.16;
             return bot.lookAt(entity.position.offset(xJ, yOff, zJ), false);
-        } catch (_e) {}
-    };
+        }, 3000, '转向');
 
     const hasLineOfSight = (entity) => {
         try {
@@ -214,30 +224,42 @@ module.exports = (botInstance) => {
         }
         return cachedMovements;
     };
-    const invalidateMovements = () => { cachedMovements = null; lastGoalTargetId = null; };
+    const invalidateMovements = () => { cachedMovements = null; };
 
-    const setKiteGoal = (entity, distance) => {
-        try {
-            if (!bot.pathfinder) return;
-            const now = Date.now();
-            // 同目标 500ms 内不重复 setGoal，避免 pathfinder 反复重算
-            if (lastGoalTargetId === entity.id && now - lastSetGoalAt < 500) return;
-            if (lastGoalTargetId !== entity.id) {
-                bot.pathfinder.setMovements(getMovements());
-                lastGoalTargetId = entity.id;
-            }
-            bot.pathfinder.setGoal(new goals.GoalFollow(entity, distance), true);
-            lastSetGoalAt = now;
-        } catch (_e) {}
+    const setGoal = (key, goal, dynamic = false) => {
+        if (botInstance._activeLightWalk) return;
+        const pathfinder = bot.pathfinder;
+        if (!pathfinder) return;
+        if (pathfinder.goal && pathfinder.goal !== ownedGoal?.goal) return;
+        if (ownedGoal?.key === key && pathfinder.goal === ownedGoal.goal) return;
+        pathfinder.setMovements(getMovements());
+        ownedGoal = { key, goal, pathfinder };
+        pathfinder.setGoal(goal, dynamic);
     };
 
+    const setKiteGoal = (entity, distance) => setGoal(entity, new goals.GoalFollow(entity, distance), true);
+    const setReturnGoal = point => {
+        const coords = [point.x, point.y, point.z].map(Math.floor);
+        setGoal(coords.join(','), new goals.GoalBlock(...coords));
+    };
     const clearGoal = () => {
-        try {
-            if (bot.pathfinder?.goal) {
-                bot.pathfinder.setGoal(null);
-                lastGoalTargetId = null;
-            }
-        } catch (_e) {}
+        const previous = ownedGoal;
+        ownedGoal = null;
+        if (previous) clearOwnedGoal(previous.pathfinder, previous.goal);
+    };
+
+    const releaseBack = () => {
+        if (!backing) return;
+        backing = false;
+        if (manualKeyHeld(botInstance, 'back')) return;
+        try { bot.setControlState('back', false); } catch {}
+    };
+
+    const forgetTarget = () => {
+        task.currentTarget = null;
+        task.preferredTargetId = fixedTargetId;
+        releaseBack();
+        clearGoal();
     };
 
     const idleScan = () => {
@@ -248,34 +270,35 @@ module.exports = (botInstance) => {
             const yawDelta = (Math.random() - 0.5) * Math.PI * 0.6; // ±54°
             const newYaw = bot.entity.yaw + yawDelta;
             const pitch = (Math.random() - 0.5) * 0.3;
-            bot.look(newYaw, pitch, false);
+            Promise.resolve(bot.look(newYaw, pitch, false)).catch(() => {});
         } catch (_e) {}
     };
 
     // ===== 选目标（含共存过滤） =====
     const findBestTarget = () => {
         if (!bot.entity) return null;
-        const task = botInstance.mobHunterTask;
         const now = Date.now();
         const maxDistance = task.singleTargetFocus ? 64 : 32;
         const myPos = bot.entity.position;
 
         // 一次遍历同时收集玩家和候选（先刷新全息名牌缓存，供关键词匹配）
-        refreshHolograms();
+        const entities = Object.values(bot.entities);
+        refreshHolograms(entities);
+        const lookup = holograms.getLookup();
         const players = [];
         const candidates = [];
-        for (const e of Object.values(bot.entities)) {
+        for (const e of entities) {
             if (!e?.position) continue;
             if (e.type === 'player') {
                 if (e.username !== bot.username) players.push(e.position);
                 continue;
             }
-            if (!isValidTarget(e)) continue;
+            if (!isValidTarget(e, lookup)) continue;
             if (!isInHuntArea(e.position)) continue;
             const d = myPos.distanceTo(e.position);
             if (d > maxDistance) continue;
             const dmg = damageHistory.get(e.id);
-            if (dmg?.hurtByPlayerAt && now - dmg.hurtByPlayerAt < HURT_BY_PLAYER_TTL) continue;
+            if (dmg?.entity === e && dmg.hurtByPlayerAt && now - dmg.hurtByPlayerAt < HURT_BY_PLAYER_TTL) continue;
             candidates.push({ entity: e, d });
         }
 
@@ -308,18 +331,15 @@ module.exports = (botInstance) => {
     };
 
     // ===== 攻击（拉扯环 + 反作弊） =====
-    const attackTarget = async (target) => {
-        if (!target || !bot.entity) return false;
-        const entity = bot.entities[target.id];
-        if (!entity?.position) return false;
+    const attackTarget = async (owner, entity) => {
+        if (!ready(owner) || bot.entities[entity.id] !== entity) return false;
 
-        const task = botInstance.mobHunterTask;
         const now = Date.now();
 
         // 反应延迟：刚锁定不立刻动手；期间已开始平滑转头
         const reactionMs = REACTION_MIN + Math.random() * REACTION_RANGE;
         if (now - targetAcquiredAt < reactionMs) {
-            aimWithJitter(entity);
+            await aimWithJitter(owner, entity);
             return false;
         }
 
@@ -331,19 +351,30 @@ module.exports = (botInstance) => {
         // 太近 → 后撤
         if (!task.singleTargetFocus && distance < idealNear) {
             clearGoal();
+            if (botInstance._activeLightWalk || (botInstance._pathfinderLoaded !== false && bot.pathfinder?.goal)) {
+                releaseBack();
+                return false;
+            }
             try {
-                bot.setControlState('forward', false);
-                bot.setControlState('sprint', false);
-                bot.setControlState('back', true);
+                if (!backing && !bot.getControlState?.('back')) {
+                    bot.setControlState('back', true);
+                    backing = true;
+                }
             } catch (_e) {}
-            aimWithJitter(entity);
+            await aimWithJitter(owner, entity);
             return false;
         }
         // 进入打击窗口前先放开后撤
-        try { bot.setControlState('back', false); } catch (_e) {}
+        releaseBack();
 
         // 太远 → 让 pathfinder 接近
-        if (distance > range) {
+        if (distance > range || !hasLineOfSight(entity)) {
+            if (now - targetAcquiredAt >= task.chaseTimeout) {
+                skippedTarget = entity;
+                skipUntil = now + 5000;
+                forgetTarget();
+                return false;
+            }
             setKiteGoal(entity, followDist);
             return false;
         }
@@ -353,30 +384,28 @@ module.exports = (botInstance) => {
 
         // 攻击冷却：等冷却时偶尔微调瞄准，模拟手部微动
         if (now - lastAttackAt < attackCooldown) {
-            if (Math.random() < 0.35) aimWithJitter(entity);
-            return false;
-        }
-
-        // LOS：隔墙不挥拳，绕过去
-        if (!hasLineOfSight(entity)) {
-            setKiteGoal(entity, followDist);
+            if (Math.random() < 0.35) await aimWithJitter(owner, entity);
             return false;
         }
 
         // 平滑瞄准（await 让视角到位再 attack，类人）
-        try { await aimWithJitter(entity); } catch (_e) {}
+        await aimWithJitter(owner, entity);
 
         // 攻击瞬间确认实体仍在
-        const live = bot.entities[entity.id];
-        if (!live) return false;
-
-        try { bot.attack(live); } catch (_e) { return false; }
+        if (!ready(owner) || task.currentTarget !== entity || bot.entities[entity.id] !== entity
+            || !isValidTarget(entity) || !isInHuntArea(entity.position) || !isInHuntArea(bot.entity.position)
+            || !(bot.entity.position.distanceTo(entity.position) <= task.attackRange) || !hasLineOfSight(entity)
+            || (task.safetyEnabled && findNearbyPlayers().length)) return false;
+        await owner.wait(() => bot.attack(entity), 3000, '攻击');
+        if (!ready(owner) || task.currentTarget !== entity || bot.entities[entity.id] !== entity) return false;
 
         // 记录命中（死亡判定用）
-        const rec = damageHistory.get(entity.id) || {};
+        targetAcquiredAt = Date.now();
+        const prior = damageHistory.get(entity.id);
+        const rec = prior?.entity === entity ? prior : { entity };
         rec.lastHitAt = Date.now();
         rec.lastDistance = distance;
-        rec.name = getEntityDisplayName(live);
+        rec.name = getEntityDisplayName(entity);
         damageHistory.set(entity.id, rec);
 
         lastAttackAt = Date.now();
@@ -389,29 +418,22 @@ module.exports = (botInstance) => {
         const rec = damageHistory.get(id);
         if (!rec?.lastHitAt) { damageHistory.delete(id); return; }
         const recent = Date.now() - rec.lastHitAt < KILL_CREDIT_WINDOW;
-        const close = (rec.lastDistance || 99) < KILL_CREDIT_DISTANCE;
+        const close = (rec.lastDistance ?? 99) < KILL_CREDIT_DISTANCE;
         damageHistory.delete(id);
         if (!recent || !close) return; // 走失/卸载，不算
         const name = rec.name || 'unknown';
-        const task = botInstance.mobHunterTask;
         task.stats.kills[name] = (task.stats.kills[name] || 0) + 1;
         task.stats.totalKills++;
         emitLog(`击杀 ${name} [总计: ${task.stats.totalKills}]`);
     };
 
     const handleEntityDead = (entity) => {
-        if (!botInstance.mobHunterTask.active || !entity) return;
-        if (damageHistory.has(entity.id)) creditKillIfRecent(entity.id);
-        const cur = botInstance.mobHunterTask.currentTarget;
-        if (cur && cur.id === entity.id) botInstance.mobHunterTask.currentTarget = null;
+        if (!live(run) || !entity) return;
+        if (damageHistory.get(entity.id)?.entity === entity) creditKillIfRecent(entity.id);
+        if (task.currentTarget === entity) forgetTarget();
     };
 
-    const handleEntityGone = (entity) => {
-        if (!botInstance.mobHunterTask.active || !entity) return;
-        if (damageHistory.has(entity.id)) creditKillIfRecent(entity.id);
-        const cur = botInstance.mobHunterTask.currentTarget;
-        if (cur && cur.id === entity.id) botInstance.mobHunterTask.currentTarget = null;
-    };
+    const handleEntityGone = handleEntityDead;
 
     // 标记被其他玩家打过的怪 → 不抢
     // E6：把热路径里的「全量遍历 bot.entities 找玩家」降为 150ms 缓存的玩家列表——
@@ -420,7 +442,7 @@ module.exports = (botInstance) => {
     let playerCacheAt = 0;
     let playerCache = [];
     const handleEntityHurt = (entity) => {
-        if (!botInstance.mobHunterTask.active || !entity?.position) return;
+        if (!live(run) || !entity?.position || bot.entities[entity.id] !== entity) return;
         if (entity.type === 'player') return;
         const nowHurt = Date.now();
         if (nowHurt - playerCacheAt >= 150) {
@@ -433,15 +455,13 @@ module.exports = (botInstance) => {
             if (e.position) {
                 try {
                     if (e.position.distanceTo(entity.position) <= 10) {
-                        const rec = damageHistory.get(entity.id) || {};
+                        const prior = damageHistory.get(entity.id);
+                        const rec = prior?.entity === entity ? prior : { entity };
                         rec.hurtByPlayerAt = Date.now();
                         damageHistory.set(entity.id, rec);
                         // 当前目标被别人打了 → 让出
                         const cur = botInstance.mobHunterTask.currentTarget;
-                        if (cur && cur.id === entity.id) {
-                            botInstance.mobHunterTask.currentTarget = null;
-                            clearGoal();
-                        }
+                        if (cur === entity) forgetTarget();
                         return;
                     }
                 } catch (_err) {}
@@ -451,8 +471,7 @@ module.exports = (botInstance) => {
 
     // ===== 安全检查 + damageHistory GC =====
     const safetyCheck = () => {
-        const task = botInstance.mobHunterTask;
-        if (!task.active) return;
+        if (!live(run)) return;
 
         // GC：清理过期 damageHistory
         const cutoff = Date.now() - DAMAGE_HISTORY_TTL;
@@ -468,9 +487,7 @@ module.exports = (botInstance) => {
             if (!task.pausedByPlayer) {
                 task.pausedByPlayer = true;
                 task.stats.playersDetected++;
-                task.currentTarget = null;
-                clearGoal();
-                try { bot.clearControlStates(); } catch (_e) {}
+                forgetTarget();
                 const names = nearbyPlayers.map(p => p.username).join(', ');
                 emitLog(`检测到玩家 [${names}]，暂停追怪`);
             }
@@ -484,14 +501,13 @@ module.exports = (botInstance) => {
 
     // 「开了却不打」诊断：连续 10 秒找不到目标就把视野里实际看到的名字播报出来——
     // 用户照着日志就知道关键词该填什么、或目标是不是被黑名单/让位规则滤掉了，不用猜。
-    // 30 秒最多一条，不刷屏。复用本轮 findBestTarget 刚刷新过的 hologramStands。
     const diagnoseNoTarget = () => {
         const now = Date.now();
         if (!noTargetSince) { noTargetSince = now; return; }
         if (now - noTargetSince < 10000 || now - lastDiagAt < 30000) return;
         lastDiagAt = now;
-        const task = botInstance.mobHunterTask;
         const counts = new Map();
+        const lookup = holograms.getLookup();
         let players = 0;
         for (const e of Object.values(bot.entities)) {
             if (!e?.position || e === bot.entity) continue;
@@ -501,7 +517,7 @@ module.exports = (botInstance) => {
             if (e.type === 'player') { if (e.username !== bot.username) players++; continue; }
             if (isArmorStand(e) || e.type === 'object' || e.type === 'orb' || e.type === 'other') continue;
             let name = getEntityDisplayName(e);
-            const holo = hologramNameFor(e);
+            const holo = lookup(e);
             if (holo && holo !== name) name = `${name}〔名牌:${holo}〕`;
             counts.set(name, (counts.get(name) || 0) + 1);
         }
@@ -520,39 +536,26 @@ module.exports = (botInstance) => {
 
     // ===== 主循环 =====
     const huntCycle = async () => {
-        const task = botInstance.mobHunterTask;
-        if (!task.active || !bot.entity) return;
-        if (botInstance.isBodyBusy?.()) return; // 用东西时让位一拍(auto_use)
-        if (task.pausedByPlayer || task.isDead) return;
+        syncWorld();
+        const owner = run;
+        if (!ready(owner)) { releaseBack(); return; }
         if (Date.now() < resumeAfter) { idleScan(); return; }
-        if (cycleRunning) return;
-        cycleRunning = true;
+        if (cycleRunning === owner) return;
+        cycleRunning = owner;
 
         try {
             if (!isInHuntArea(bot.entity.position)) {
-                if (task.returnPoint) {
-                    const rp = task.returnPoint;
-                    try {
-                        bot.pathfinder.setMovements(getMovements());
-                        bot.pathfinder.setGoal(new goals.GoalBlock(
-                            Math.floor(rp.x), Math.floor(rp.y), Math.floor(rp.z)
-                        ));
-                    } catch (_e) {}
-                }
+                if (task.currentTarget) forgetTarget();
+                if (task.returnPoint) setReturnGoal(task.returnPoint);
                 return;
             }
 
             let target = task.currentTarget;
             if (target) {
                 const entity = bot.entities[target.id];
-                if (!entity) {
-                    // 实体消失 → entityGone 已处理结算
+                if (entity !== target || !isValidTarget(entity) || !isInHuntArea(entity.position)) {
                     target = null;
-                    task.currentTarget = null;
-                } else if (!isInHuntArea(entity.position) || (task.singleTargetFocus && !isValidTarget(entity))) {
-                    target = null;
-                    task.currentTarget = null;
-                    clearGoal();
+                    forgetTarget();
                 }
             }
 
@@ -569,22 +572,21 @@ module.exports = (botInstance) => {
                 }
             }
 
-            if (target) await attackTarget(target);
+            if (target) await attackTarget(owner, target);
         } catch (_err) {
             // 单次循环异常不影响后续
         } finally {
-            cycleRunning = false;
+            if (cycleRunning === owner) cycleRunning = null;
         }
     };
 
     const handleDeath = () => {
-        if (!botInstance.mobHunterTask.active) return;
-        const task = botInstance.mobHunterTask;
+        if (!live(run) || task.isDead) return;
+        resetRun();
+        awaitingSpawn = true;
         task.isDead = true;
         task.stats.deaths++;
         try { task.lastPosition = bot.entity.position.clone(); } catch (_e) {}
-        damageHistory.clear();
-        try { bot.clearControlStates(); } catch (_e) {}
 
         emitLog(`机器人死亡 (第${task.stats.deaths}次)`);
 
@@ -608,30 +610,60 @@ module.exports = (botInstance) => {
         if (i >= 0) botInstance.timers.splice(i, 1);
     };
 
-    const handleRespawn = () => {
-        if (!botInstance.mobHunterTask.isDead) return;
-        botInstance.mobHunterTask.isDead = false;
-        botInstance.mobHunterTask.currentTarget = null;
-        emitLog(`机器人已重生`);
-
-        if (botInstance.mobHunterTask.autoReturnOnDeath && botInstance.mobHunterTask.active) {
-            // MODA-1：句柄入 timers（断线/cleanup 可取消），回调加 bot.entity 守卫，防对已拆除的 bot 操作
-            // E7：触发后用 dropTimer 自摘除，避免每次死亡累积一条失效句柄
-            botInstance.timers = botInstance.timers || [];
-            const h = setTimeout(() => {
-                dropTimer(h);
-                if (bot.entity && botInstance.mobHunterTask.active && !botInstance.mobHunterTask.isDead) {
-                    botInstance.returnToHuntArea();
-                }
-            }, 2000);
-            botInstance.timers.push(h);
-        } else {
-            emitLog(`等待手动返回追怪区域...`);
+    function resetRun() {
+        run?.cancel();
+        run = task.active ? createTaskRun(botInstance, bot) : null;
+        if (returnTimer) {
+            clearTimeout(returnTimer);
+            dropTimer(returnTimer);
+            returnTimer = null;
         }
+        forgetTarget();
+        damageHistory.clear();
+        invalidateMovements();
+        skippedTarget = null;
+        playerCacheAt = 0;
+        playerCache = [];
+        holograms.truncate(0);
+        task.pausedByPlayer = false;
+        resumeAfter = 0;
+        lastAttackAt = 0;
+        noTargetSince = 0;
+        lastDiagAt = 0;
+    }
+
+    const scheduleReturn = () => {
+        const owner = run;
+        const handle = returnTimer = setTimeout(() => {
+            if (returnTimer !== handle) return;
+            returnTimer = null;
+            dropTimer(handle);
+            awaitingSpawn = false;
+            if (ready(owner) && !task.currentTarget) botInstance.returnToHuntArea();
+        }, 2000);
+        botInstance.timers.push(handle);
     };
 
+    const handleRespawn = () => {
+        if (!live(run) || !task.isDead) return;
+        task.isDead = false;
+        emitLog('机器人已重生');
+        if (task.autoReturnOnDeath) scheduleReturn();
+        else emitLog('等待手动返回追怪区域...');
+    };
+
+    const syncWorld = watchWorld(botInstance, () => {
+        if (!task.active) return;
+        const returning = awaitingSpawn && returnTimer;
+        awaitingSpawn = false;
+        fixedTargetId = null;
+        resetRun();
+        if (task.isDead) handleRespawn();
+        else if (returning) scheduleReturn();
+    });
+
     botInstance.returnToHuntArea = () => {
-        if (!botInstance.mobHunterTask.active || !bot.entity) return;
+        if (!ready(run)) return;
         const returnPoint = botInstance.mobHunterTask.returnPoint || botInstance.mobHunterTask.lastPosition;
         if (!returnPoint) {
             emitLog(`没有设置返回点，无法返回`);
@@ -640,10 +672,7 @@ module.exports = (botInstance) => {
         emitLog(`正在返回追怪区域 (${Math.floor(returnPoint.x)}, ${Math.floor(returnPoint.y)}, ${Math.floor(returnPoint.z)})`);
 
         try {
-            bot.pathfinder.setMovements(getMovements());
-            bot.pathfinder.setGoal(new goals.GoalBlock(
-                Math.floor(returnPoint.x), Math.floor(returnPoint.y), Math.floor(returnPoint.z)
-            ));
+            setReturnGoal(returnPoint);
         } catch (e) {
             emitLog(`返回失败: ${e.message}`);
         }
@@ -680,16 +709,37 @@ module.exports = (botInstance) => {
         };
     };
 
-    botInstance.toggleMobHunter = (active, config = {}) => {
-        const task = botInstance.mobHunterTask;
-        task.active = active;
-        config = require('../adapters').getServerAdapter(botInstance.config)?.hunterConfig?.(botInstance, config) || config;
-        if (config.singleTargetFocus !== undefined) task.singleTargetFocus = config.singleTargetFocus === true;
-        if (config.preferredTargetId !== undefined) {
-            task.preferredTargetId = task.singleTargetFocus && Number.isInteger(config.preferredTargetId)
-                && config.preferredTargetId >= 0 ? config.preferredTargetId : null;
+    function stopCycle() {
+        task.active = false;
+        awaitingSpawn = false;
+        fixedTargetId = null;
+        resetRun();
+        if (task.timer) { clearInterval(task.timer); dropTimer(task.timer); task.timer = null; }
+        if (task.safetyCheckTimer) { clearInterval(task.safetyCheckTimer); dropTimer(task.safetyCheckTimer); task.safetyCheckTimer = null; }
+        if (hunterListenersAttached) {
+            bot.removeListener('death', handleDeath);
+            bot.removeListener('respawn', handleRespawn);
+            bot.removeListener('entityDead', handleEntityDead);
+            bot.removeListener('entityGone', handleEntityGone);
+            bot.removeListener('entityHurt', handleEntityHurt);
+            hunterListenersAttached = false;
         }
-        if (!active) task.preferredTargetId = null;
+    }
+
+    function restoreCombat() {
+        if (task._resumeCombat && botInstance.combatConfig) {
+            botInstance.combatConfig.enabled = true;
+            emitLog('已恢复杀戮光环');
+        }
+        task._resumeCombat = false;
+    }
+
+    botInstance.toggleMobHunter = (active, config = {}) => {
+        config = require('../adapters').getServerAdapter(botInstance.config)?.hunterConfig?.(botInstance, config) || config;
+        stopCycle();
+        if (config.singleTargetFocus !== undefined) task.singleTargetFocus = config.singleTargetFocus === true;
+        if (active && task.singleTargetFocus && Number.isInteger(config.preferredTargetId)
+            && config.preferredTargetId >= 0) fixedTargetId = config.preferredTargetId;
 
         if (config.mode) task.mode = config.mode;
         if (config.keywords !== undefined) {
@@ -718,6 +768,7 @@ module.exports = (botInstance) => {
         if (config.safetyEnabled !== undefined) task.safetyEnabled = config.safetyEnabled;
         if (config.playerDetectRadius !== undefined) task.playerDetectRadius = config.playerDetectRadius;
         if (config.attackRange !== undefined) task.attackRange = config.attackRange;
+        if (Number.isFinite(config.chaseTimeout) && config.chaseTimeout > 0) task.chaseTimeout = config.chaseTimeout;
         if (config.canDig !== undefined) { task.canDig = config.canDig; invalidateMovements(); }
         if (config.canPlace !== undefined) { task.canPlace = config.canPlace; invalidateMovements(); }
         if (config.autoReturnOnDeath !== undefined) task.autoReturnOnDeath = config.autoReturnOnDeath;
@@ -726,29 +777,21 @@ module.exports = (botInstance) => {
 
         // 关键词模式 + 空关键词 = 永远无目标。这是「开了却一动不动」最常见的原因，拒绝启动并说清楚。
         if (active && task.mode === 'keyword' && (!task.keywords || task.keywords.length === 0)) {
-            task.active = false;
+            restoreCombat();
             return { success: false, error: '关键词模式要先填关键词（怪物头顶显示什么就填什么）；想见怪就打请切到「全部怪物」模式' };
         }
 
         if (active) {
+            task.active = true;
+            resetRun();
             task.stats = { kills: {}, totalKills: 0, deaths: 0, startTime: Date.now(), playersDetected: 0 };
-            task.currentTarget = null;
-            task.pausedByPlayer = false;
             task.isDead = false;
-            damageHistory.clear();
-            lastAttackAt = 0;
-            resumeAfter = 0;
-            noTargetSince = 0;
-            lastDiagAt = 0;
-            invalidateMovements();
 
             // 互斥：暂停杀戮光环，避免双攻击循环互相干扰
             if (botInstance.combatConfig?.enabled) {
-                prevCombatEnabled = true;
                 botInstance.combatConfig.enabled = false;
+                task._resumeCombat = true;
                 emitLog(`已暂停杀戮光环（互斥）`);
-            } else {
-                prevCombatEnabled = null;
             }
 
             // 返回点脚枪提示：没显式设置时取启动时所在位置——在主城开的追怪，死后“回区”就是回主城。
@@ -772,12 +815,10 @@ module.exports = (botInstance) => {
             emitLog(`启动追怪系统\n  模式: ${modeText}\n  安全检测: ${task.safetyEnabled ? '开启' : '关闭'}\n  攻击范围: ${task.attackRange}格\n  区域: ${areaText}\n  返回点: ${rpText}`);
 
             botInstance.timers = botInstance.timers || [];
-            // MODA-2：清掉上一轮旧句柄并从 timers 数组移除，避免反复 toggle 时数组无界堆积失效句柄
-            if (task.timer) { clearInterval(task.timer); dropTimer(task.timer); }
-            if (task.safetyCheckTimer) { clearInterval(task.safetyCheckTimer); dropTimer(task.safetyCheckTimer); }
-
-            task.timer = setInterval(huntCycle, 350);
-            task.safetyCheckTimer = setInterval(safetyCheck, 2000);
+            const timer = task.timer = setInterval(() => { if (task.timer === timer) void huntCycle(); }, 350);
+            const safetyTimer = task.safetyCheckTimer = setInterval(() => {
+                if (task.safetyCheckTimer === safetyTimer) safetyCheck();
+            }, 2000);
             botInstance.timers.push(task.timer);
             botInstance.timers.push(task.safetyCheckTimer);
 
@@ -790,26 +831,7 @@ module.exports = (botInstance) => {
                 hunterListenersAttached = true;
             }
         } else {
-            if (task.timer) { clearInterval(task.timer); dropTimer(task.timer); task.timer = null; }
-            if (task.safetyCheckTimer) { clearInterval(task.safetyCheckTimer); dropTimer(task.safetyCheckTimer); task.safetyCheckTimer = null; }
-            try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
-            try { bot.clearControlStates(); } catch (_e) {}
-            if (hunterListenersAttached) {
-                bot.removeListener('death', handleDeath);
-                bot.removeListener('respawn', handleRespawn);
-                bot.removeListener('entityDead', handleEntityDead);
-                bot.removeListener('entityGone', handleEntityGone);
-                bot.removeListener('entityHurt', handleEntityHurt);
-                hunterListenersAttached = false;
-            }
-            damageHistory.clear();
-
-            // 还原杀戮光环
-            if (prevCombatEnabled === true && botInstance.combatConfig) {
-                botInstance.combatConfig.enabled = true;
-                emitLog(`已恢复杀戮光环`);
-            }
-            prevCombatEnabled = null;
+            restoreCombat();
 
             const stats = botInstance.getMobHunterStats();
             if (stats) {
@@ -878,20 +900,7 @@ module.exports = (botInstance) => {
 
     botInstance.cleanupHooks = botInstance.cleanupHooks || [];
     botInstance.cleanupHooks.push(() => {
-        const task = botInstance.mobHunterTask;
-        task.active = false;
-        if (task.timer) { clearInterval(task.timer); task.timer = null; }
-        if (task.safetyCheckTimer) { clearInterval(task.safetyCheckTimer); task.safetyCheckTimer = null; }
-        try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
-        try { bot.clearControlStates(); } catch (_e) {}
-        if (hunterListenersAttached) {
-            bot.removeListener('death', handleDeath);
-            bot.removeListener('respawn', handleRespawn);
-            bot.removeListener('entityDead', handleEntityDead);
-            bot.removeListener('entityGone', handleEntityGone);
-            bot.removeListener('entityHurt', handleEntityHurt);
-            hunterListenersAttached = false;
-        }
-        damageHistory.clear();
+        stopCycle();
+        task._resumeCombat = false;
     });
 };

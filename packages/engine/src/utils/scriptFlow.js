@@ -6,8 +6,6 @@
 // 语义备忘（测试固化，改前三思）：
 // - break_if：跳出「最近的步骤序列」。在 repeat/while 子步骤里效果是结束本轮迭代（continue 语义），
 //   循环本身继续；要跳出循环请用 while 的 cond。
-// - 控制块（if/repeat/while/break_if/run_script 之外的叶子动作）才吃 step.cond 守卫；
-//   控制块自身的条件走各自字段（if.cond / while.cond）。
 // - run_script 的参数注入在子脚本结束后还原（原值 undefined 则删除），aborted / totalSteps 向外传播。
 
 /**
@@ -24,17 +22,21 @@
  *   sleep(ms): Promise
  * @returns {(steps: any[], ctx: object, basePath?: any[]) => Promise<void>}
  */
+const clickActions = new Set(['click_slot', 'find_and_click_slot', 'mod_click']);
+
 function createStepExecutor(env) {
+    const active = (ctx) => !ctx.aborted && env.botAlive();
+
     async function executeSteps(steps, ctx, basePath = []) {
         if (!Array.isArray(steps)) return;
 
         for (let i = 0; i < steps.length; i++) {
-            if (ctx.aborted || !env.botAlive()) return;
+            if (!active(ctx)) return;
             // auto_use 让位：自动使用正在用东西(吃/喝 ~1.6s)时，脚本在步与步之间等它落下，避免互相打断
-            while (env.isBodyBusy() && !ctx.aborted && env.botAlive()) {
-                await env.sleep(50);
+            while (env.isBodyBusy() && active(ctx)) {
+                await env.sleep(50, ctx);
             }
-            if (ctx.aborted || !env.botAlive()) return;
+            if (!active(ctx)) return;
             ctx.totalSteps = (ctx.totalSteps || 0) + 1;
             if (ctx.totalSteps > env.maxTotalSteps) {
                 env.emitLog(`总执行步数超过 ${env.maxTotalSteps}，强制终止（疑似死循环）`);
@@ -51,9 +53,11 @@ function createStepExecutor(env) {
 
             try {
                 env.emitProgress(pathStr, step.do, ctx.loopIter);
+                if (!active(ctx)) return;
+                const condition = step.cond ?? step.condition;
 
                 if (step.do === 'if') {
-                    if (env.evalCondition(step.cond)) {
+                    if (env.evalCondition(condition)) {
                         if (step.then) await executeSteps(step.then, ctx, [...stepPath, 'then']);
                     } else {
                         if (step.else) await executeSteps(step.else, ctx, [...stepPath, 'else']);
@@ -63,49 +67,49 @@ function createStepExecutor(env) {
 
                 if (step.do === 'repeat') {
                     const times = Number(step.times) || 0;
-                    const subSteps = step.steps || [];
+                    const subSteps = Array.isArray(step.steps) ? step.steps : [];
                     if (times <= 0 && subSteps.length === 0) {
                         env.emitLog('已阻止空的无限重复块');
                         continue;
                     }
                     let count = 0;
-                    while (!ctx.aborted) {
+                    while (active(ctx)) {
                         if (times > 0 && count >= times) break;
                         const prevIter = ctx.loopIter;
                         ctx.loopIter = count + 1;
                         await executeSteps(subSteps, ctx, [...stepPath, 'steps']);
                         ctx.loopIter = prevIter;
                         count++;
-                        await env.sleep(0);
+                        if (active(ctx)) await env.sleep(0, ctx);
                     }
                     continue;
                 }
 
                 if (step.do === 'while') {
-                    const subSteps = step.steps || [];
+                    const subSteps = Array.isArray(step.steps) ? step.steps : [];
                     const maxIter = Number(step.max) || 10000;
                     let count = 0;
-                    while (!ctx.aborted && count < maxIter) {
-                        if (!env.evalCondition(step.cond)) break;
+                    while (active(ctx) && count < maxIter) {
+                        if (!env.evalCondition(condition)) break;
                         const prevIter = ctx.loopIter;
                         ctx.loopIter = count + 1;
                         await executeSteps(subSteps, ctx, [...stepPath, 'steps']);
                         ctx.loopIter = prevIter;
                         count++;
-                        await env.sleep(0);
+                        if (active(ctx)) await env.sleep(0, ctx);
                     }
                     continue;
                 }
 
                 if (step.do === 'break_if') {
-                    if (env.evalCondition(step.cond)) {
-                        env.emitLog(`break_if 触发: ${step.cond}`);
+                    if (env.evalCondition(condition)) {
+                        env.emitLog(`break_if 触发: ${condition}`);
                         return;
                     }
                     continue;
                 }
 
-                if (step.cond && !env.evalCondition(step.cond)) continue;
+                if (step.do !== 'wait_until' && step.cond != null && step.cond !== '' && !env.evalCondition(step.cond)) continue;
 
                 if (step.do === 'run_script') {
                     const scriptName = env.resolveVars(String(step.name || ''));
@@ -117,7 +121,7 @@ function createStepExecutor(env) {
                     if (!subScript) { env.emitLog(`子脚本不存在: ${scriptName}`); continue; }
 
                     // 参数注入：保存原值，调用后还原
-                    const savedVars = {};
+                    const savedVars = Object.create(null);
                     if (step.args && typeof step.args === 'object') {
                         for (const [k, v] of Object.entries(step.args)) {
                             savedVars[k] = env.getVar(k);
@@ -139,33 +143,37 @@ function createStepExecutor(env) {
                     try {
                         await executeSteps(subScript.steps || [], subCtx, [...stepPath, 'sub']);
                     } finally {
-                        for (const [k, v] of Object.entries(savedVars)) {
-                            if (v === undefined) env.deleteVar(k);
-                            else env.setVar(k, v);
+                        if (!ctx.isCurrent || ctx.isCurrent()) {
+                            for (const [k, v] of Object.entries(savedVars)) {
+                                if (v === undefined) env.deleteVar(k);
+                                else env.setVar(k, v);
+                            }
+                            if (Object.keys(savedVars).length > 0) env.emitVars();
                         }
-                        if (Object.keys(savedVars).length > 0) env.emitVars();
                     }
                     ctx.totalSteps = subCtx.totalSteps;
                     continue;
                 }
 
                 // 叶子动作：支持失败自动重试（step.retry 次，间隔 step.retryDelay 秒），默认不重试 → 行为不变
-                const maxRetry = Math.max(0, Number(step.retry) || 0);
+                const maxRetry = clickActions.has(step.do) ? 0 : Math.max(0, Number(step.retry) || 0);
                 const retryDelay = (Number(step.retryDelay) || 1) * 1000;
                 let attempt = 0;
-                for (;;) {
+                while (active(ctx)) {
                     try {
                         await env.executeAction(step, ctx);
                         break;
                     } catch (actErr) {
-                        if (attempt >= maxRetry || ctx.aborted) throw actErr;
+                        if (!active(ctx)) return;
+                        if (attempt >= maxRetry || actErr?.retryable === false) throw actErr;
                         attempt++;
                         env.emitLog(`↻ ${step.do} 失败，第 ${attempt}/${maxRetry} 次重试: ${actErr.message}`);
-                        await env.sleep(retryDelay);
+                        await env.sleep(retryDelay, ctx);
                     }
                 }
 
             } catch (err) {
+                if (!active(ctx)) return;
                 env.emitLog(`步骤 ${i + 1} (${step.do}) 出错: ${err.message}`);
                 env.emitError(pathStr, step.do, err.message);
             }

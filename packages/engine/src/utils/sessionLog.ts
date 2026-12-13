@@ -49,7 +49,8 @@ export class SessionLogTracker {
   private readonly nowFn: () => number;
   private sessions = new Map<string, BotSessionRecord[]>();
   private lastSeenByBot = new Map<string, number>();
-  private dirty = false;
+  private savedRevision = 0;
+  revision = 0;
 
   constructor(opts?: { now?: () => number; initial?: PersistedSessionLogs | null }) {
     this.nowFn = opts?.now ?? Date.now;
@@ -92,7 +93,7 @@ export class SessionLogTracker {
             };
             if (host) rec.host = host;
             cleaned.push(rec);
-            this.dirty = true;
+            this.revision++;
           } else if (typeof raw.offlineAt === "number" && Number.isFinite(raw.offlineAt)) {
             const offlineAt = Math.max(onlineAt, raw.offlineAt);
             const durationSec =
@@ -146,7 +147,7 @@ export class SessionLogTracker {
     }
     this.sessions.set(botId, list);
     this.lastSeenByBot.set(botId, at);
-    this.dirty = true;
+    this.revision++;
     return cloneRecord(rec);
   }
 
@@ -160,7 +161,7 @@ export class SessionLogTracker {
       const prev = this.lastSeenByBot.get(botId) ?? open.onlineAt;
       if (now > prev) {
         this.lastSeenByBot.set(botId, now);
-        this.dirty = true;
+        this.revision++;
         touched = true;
       }
     }
@@ -184,7 +185,7 @@ export class SessionLogTracker {
     open.reason = normalizeReason(reason, "disconnect");
     open.detail = detail ? String(detail).slice(0, 200) : null;
     this.lastSeenByBot.delete(botId);
-    this.dirty = true;
+    this.revision++;
     return true;
   }
 
@@ -209,7 +210,7 @@ export class SessionLogTracker {
         }
       }
     }
-    if (closed > 0) this.dirty = true;
+    if (closed > 0) this.revision++;
     return closed;
   }
 
@@ -235,14 +236,14 @@ export class SessionLogTracker {
     } else {
       this.sessions.set(botId, kept);
     }
-    this.dirty = true;
+    this.revision++;
     return true;
   }
 
   removeBot(botId: string): boolean {
     this.lastSeenByBot.delete(botId);
     if (this.sessions.delete(botId)) {
-      this.dirty = true;
+      this.revision++;
       return true;
     }
     return false;
@@ -268,10 +269,10 @@ export class SessionLogTracker {
   }
 
   isDirty(): boolean {
-    return this.dirty;
+    return this.revision !== this.savedRevision;
   }
 
-  markSaved(): void {
-    this.dirty = false;
+  markSaved(revision = this.revision): void {
+    if (revision === this.revision) this.savedRevision = revision;
   }
 }

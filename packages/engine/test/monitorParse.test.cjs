@@ -2,7 +2,24 @@
    parseNum 出错会让金币/经验/材料统计整体失真，是最该测的一块纯逻辑。 */
 const test = require('node:test');
 const assert = require('node:assert');
-const { parseNum, stripColor } = require('../src/utils/monitorParse.js');
+const { parseNum, stripColor, ensureMonitorKey } = require('../src/utils/monitorParse.js');
+
+test('从已保存分类恢复时只枚举一次，满额后继续读取原有键且不污染原型', () => {
+  let scans = 0;
+  const saved = Object.fromEntries(Array.from({ length: 499 }, (_, index) => [`item${index}`, index]));
+  const keys = new Proxy(saved, {
+    ownKeys(target) { scans++; return Reflect.ownKeys(target); },
+  });
+  const create = () => ({ count: 1 });
+  assert.deepEqual(ensureMonitorKey(keys, '__proto__', create), { count: 1 });
+  assert.equal(Object.getPrototypeOf(saved), Object.prototype);
+  for (let index = 500; index < 2500; index++) {
+    assert.equal(ensureMonitorKey(keys, `item${index}`, create), undefined);
+  }
+  assert.equal(ensureMonitorKey(keys, 'item0', create), 0);
+  assert.equal(scans, 1);
+  assert.equal(Object.keys(saved).length, 500);
+});
 
 test('parseNum：中文单位换算', () => {
   assert.equal(parseNum('162.41亿'), 1.6241e10);

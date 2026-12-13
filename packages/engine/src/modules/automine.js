@@ -3,6 +3,7 @@
 const { goals } = require('mineflayer-pathfinder');
 const H = require('./mining/humanizer');
 const gotoWithTimeout = require('../utils/gotoWithTimeout');
+const { createTaskRun, watchWorld, confirmationDelay, digBlock } = require('../utils/taskRun');
 const { closestName } = require('../utils/closestName');
 
 const DEFAULT_CONFIG = {
@@ -49,30 +50,78 @@ module.exports = (botInstance) => {
     const posKey = (p) => `${p.x},${p.y},${p.z}`;
 
     const emitLog = (msg) => botInstance.uiLog(msg); // 统一走 BotInstance.uiLog（此前 9 个模块各拷一份 emit）
+    let run;
+    let ticking;
+    const live = owner => owner?.current() && task.active && botInstance.autoMineTask === task;
+    const ready = owner => live(owner) && bot.entity?.position && !botInstance.isBodyBusy?.();
+
+    function resetRun() {
+        run?.cancel();
+        clearTimeout(task._tickTimer);
+        task._tickTimer = null;
+        task.queue = [];
+        task._veinQueue = [];
+        task._current = null;
+        task._blacklist.clear();
+        task.advanceFails = task.approachFails = 0;
+        task.waitingScript = false;
+        task.state = task.active ? 'SCAN' : 'IDLE';
+        run = task.active ? createTaskRun(botInstance, bot) : null;
+    }
+
+    const syncWorld = watchWorld(botInstance, () => {
+        if (!task.active) return;
+        resetRun();
+        task.targetIds = [];
+        task._sel1 = null;
+        schedule(500);
+    });
 
     const schedule = (ms) => {
+        const owner = run;
+        if (!live(owner)) return;
         if (task._tickTimer) clearTimeout(task._tickTimer);
         if (task._manualTick) return; // 测试手动驱动模式：状态照常转移，但不自动调度，避免与手动 tick 重入
         // 滚动定时器：不再登记进 botInstance.timers（每 tick push 会让数组无限膨胀）；
         // 由 schedule 自身先 clear 上一个 + cleanupHook 统一 clear task._tickTimer 兜底。
-        task._tickTimer = setTimeout(() => { tick().catch(e => emitLog(`tick异常: ${e.message}`)); }, ms);
+        task._tickTimer = setTimeout(() => {
+            if (owner !== run) return;
+            task._tickTimer = null;
+            void tick();
+        }, ms);
     };
 
     function setState(s) { task.state = s; }
 
     async function tick() {
-        if (!task.active || !bot.entity) return;
-        // 用东西时让位一拍(auto_use)：必须重新排程，否则滚动状态机断链永久停摆
-        if (botInstance.isBodyBusy?.()) return schedule(500);
-        switch (task.state) {
-            case 'SCAN': return doScan();
-            case 'APPROACH': return doApproach();
-            case 'MINE': return doMine();
-            case 'ADVANCE': return doAdvance();
-            case 'PAUSE': return doPause();
-            default: return;
+        syncWorld();
+        const owner = run;
+        if (!live(owner) || ticking === owner) return;
+        ticking = owner;
+        try {
+            if (!ready(owner)) return schedule(500);
+            switch (task.state) {
+                case 'SCAN': return await doScan(owner);
+                case 'APPROACH': return await doApproach(owner);
+                case 'MINE': return await doMine(owner);
+                case 'ADVANCE': return await doAdvance(owner);
+                case 'PAUSE': return await doPause(owner);
+                default: setState('SCAN');
+            }
+        } catch (error) {
+            if (live(owner)) {
+                setState('SCAN');
+                emitLog(`挖矿出错，稍后重试: ${error.message}`);
+            }
+        } finally {
+            if (ticking === owner) ticking = null;
+            syncWorld();
+            if (live(owner) && !task._tickTimer) schedule(1000);
         }
     }
+
+    const move = (owner, goal, ms = 20000) =>
+        gotoWithTimeout(bot, goal, ms, { forcePathfinder: true, botInstance, taskRun: owner });
 
     // ==================== 辅助 ====================
     function emptySlots() {
@@ -150,37 +199,40 @@ module.exports = (botInstance) => {
         return { x: Math.floor(p.x + off[0]), y, z: Math.floor(p.z + off[2]) };
     }
 
-    async function dropTrashItems() {
+    async function dropTrashItems(owner) {
         const names = task.config.onFull.dropTrash || [];
         if (names.length === 0) return false;
         const items = bot.inventory.items();
         let dropped = false;
         for (const item of items) {
-            if (!task.active) break;
+            if (!ready(owner)) break;
             if (names.some(n => item.name.includes(String(n).toLowerCase().trim()))) {
                 try {
-                    await bot.tossStack(item);
+                    await owner.wait(() => bot.tossStack(item), 10000, '丢弃物品');
+                    if (!ready(owner)) return dropped;
                     dropped = true;
-                    await new Promise(r => setTimeout(r, H.actionInterval(task.config.humanize, 400)));
-                } catch (_e) { /* 单次丢弃失败忽略 */ }
+                    await owner.sleep(H.actionInterval(task.config.humanize, 400));
+                } catch (error) {
+                    if (error.code === 'TASK_TIMEOUT') throw error;
+                }
             }
         }
         return dropped;
     }
 
-    function waitScriptDone(timeoutMs) {
-        return new Promise((resolve) => {
-            const start = Date.now();
-            const iv = setInterval(() => {
-                if (!task.active) { clearInterval(iv); return resolve('aborted'); }
-                if (!botInstance._runningScript) { clearInterval(iv); return resolve('done'); }
-                if (Date.now() - start > timeoutMs) { clearInterval(iv); return resolve('timeout'); }
-            }, 300);
-        });
+    async function waitScriptDone(owner, timeoutMs) {
+        const deadline = Date.now() + timeoutMs;
+        while (botInstance._runningScript) {
+            const left = deadline - Date.now();
+            if (left <= 0) return false;
+            await owner.sleep(Math.min(300, left));
+            if (!live(owner)) return false;
+        }
+        return true;
     }
 
     // ==================== 状态 ====================
-    async function doScan() {
+    async function doScan(owner) {
         if (emptySlots() === 0) { setState('PAUSE'); return schedule(200); }
 
         if (task.targetIds.length === 0) {
@@ -195,8 +247,9 @@ module.exports = (botInstance) => {
             if (e.x < a.x1 - 4 || e.x > a.x2 + 4 || e.z < a.z1 - 4 || e.z > a.z2 + 4) {
                 emitLog('在挖矿区域外，返回区域中心');
                 const cx = (a.x1 + a.x2) / 2, cy = (a.y1 + a.y2) / 2, cz = (a.z1 + a.z2) / 2;
-                try { await gotoWithTimeout(bot, new goals.GoalNear(cx, cy, cz, 3), 30000, { forcePathfinder: true }); } catch (_e2) { /* 走不回去下轮再试 */ }
-                return schedule(500);
+                try { await move(owner, new goals.GoalNear(cx, cy, cz, 3), 30000); } catch (_e2) { /* 走不回去下轮再试 */ }
+                if (live(owner)) schedule(1500);
+                return;
             }
         }
 
@@ -219,7 +272,7 @@ module.exports = (botInstance) => {
         return schedule(H.aimDelay(task.config.humanize));
     }
 
-    async function doApproach() {
+    async function doApproach(owner) {
         // 矿脉优先：挖完一块先把相邻的同矿吃干净（FIFO 不随机挑——真人也是连着挖整条矿脉）
         let pos = null;
         while (task._veinQueue.length > 0) {
@@ -234,14 +287,18 @@ module.exports = (botInstance) => {
             pos = task.queue[idx];
             task.queue.splice(idx, 1);
         }
+        task.queue = task.queue.filter(candidate => posKey(candidate) !== posKey(pos));
         task._current = pos;
         try {
             // 带超时：不可达目标的 goto 可能永不返回（挂死在 APPROACH）；超时 throw 进熔断计数
-            await gotoWithTimeout(bot, new goals.GoalNear(pos.x, pos.y, pos.z, 2), 20000, { forcePathfinder: true }); // 留余量，更像玩家
+            await move(owner, new goals.GoalNear(pos.x, pos.y, pos.z, 2));
+            if (!live(owner)) return;
             task.approachFails = 0; // 成功到达，清零熔断计数
             setState('MINE');
             return schedule(H.aimDelay(task.config.humanize)); // 瞄准延迟
         } catch (_e) {
+            if (!live(owner)) return;
+            if (_e.code === 'TASK_CANCELLED' || !bot.entity) { setState('SCAN'); return schedule(1000); }
             // 寻路失败熔断：连续够不到目标（隔墙/卡住）时不死循环，转 ADVANCE 换区域重扫
             task._blacklist.set(posKey(pos), Date.now() + BLACKLIST_MS); // 这块先拉黑，重扫不再入队
             task.approachFails++;
@@ -257,7 +314,7 @@ module.exports = (botInstance) => {
         }
     }
 
-    async function doMine() {
+    async function doMine(owner) {
         const pos = task._current;
         if (!pos || !inMineArea(pos)) return nextFromQueueOrScan();
         const block = bot.blockAt(pos);
@@ -274,14 +331,24 @@ module.exports = (botInstance) => {
         }
 
         // 装最佳工具；无合适工具则跳过告警（不空手硬挖）
-        let tool = null;
-        try { tool = bot.pathfinder.bestHarvestTool(block); if (tool) await bot.equip(tool, 'hand'); } catch (_e) {}
-        const canDig = typeof bot.canDigBlock === 'function' ? bot.canDigBlock(block) : true;
-        if (!tool && !canDig) { emitLog(`无合适工具，跳过 ${block.name}`); return nextFromQueueOrScan(); }
-
         try {
-            await bot.lookAt(pos.offset ? pos.offset(0.5, 0.5, 0.5) : { x: pos.x + 0.5, y: pos.y + 0.5, z: pos.z + 0.5 }, true);
-            await bot.dig(block);
+            const tool = bot.pathfinder?.bestHarvestTool?.(block);
+            if (tool) await owner.wait(() => bot.equip(tool, 'hand'), 8000, '切换工具');
+            if (!ready(owner)) return;
+            const center = pos.offset ? pos.offset(0.5, 0.5, 0.5) : { x: pos.x + 0.5, y: pos.y + 0.5, z: pos.z + 0.5 };
+            await owner.wait(() => bot.lookAt(center, true), 3000, '转向');
+            if (!ready(owner)) return;
+            const current = bot.blockAt(pos);
+            if (!current || current.type !== block.type || current.name !== block.name || !inMineArea(pos)
+                || bot.canDigBlock?.(current) === false) return nextFromQueueOrScan();
+            await digBlock(owner, bot, current, 'ignore');
+            await owner.sleep(confirmationDelay(bot));
+            if (!live(owner)) return;
+            const after = bot.blockAt(pos);
+            if (!after || after.name === block.name) {
+                task._blacklist.set(posKey(pos), Date.now() + 5000);
+                return nextFromQueueOrScan();
+            }
             const name = block.name;
             task.stats.minedByType[name] = (task.stats.minedByType[name] || 0) + 1;
             task.stats.total++;
@@ -306,23 +373,29 @@ module.exports = (botInstance) => {
                 }
                 if (veinStart && added > 0) emitLog(`矿脉跟随: 发现相邻 ${added} 块 ${name}，连挖`);
             }
-        } catch (_e) { /* 挖掘失败跳过 */ }
+        } catch (_e) {
+            if (!live(owner)) return;
+            task._blacklist.set(posKey(pos), Date.now() + 5000);
+        }
 
         if (H.shouldPause(task.config.humanize)) {
-            await new Promise(r => setTimeout(r, H.pauseDuration(task.config.humanize)));
+            await owner.sleep(H.pauseDuration(task.config.humanize));
         }
-        return nextFromQueueOrScan();
+        if (live(owner)) nextFromQueueOrScan();
     }
 
-    async function doAdvance() {
+    async function doAdvance(owner) {
         if (!task.config.advance.enabled) { setState('SCAN'); return schedule(1000); }
         const t = advanceTarget();
         try {
-            await gotoWithTimeout(bot, new goals.GoalNear(t.x, t.y, t.z, 1), 20000, { forcePathfinder: true });
+            await move(owner, new goals.GoalNear(t.x, t.y, t.z, 1));
+            if (!live(owner)) return;
             task.advanceFails = 0;
             setState('SCAN');
             return schedule(H.actionInterval(task.config.humanize, 400));
         } catch (_e) {
+            if (!live(owner)) return;
+            if (_e.code === 'TASK_CANCELLED' || !bot.entity) { setState('SCAN'); return schedule(1000); }
             task.advanceFails++;
             if (task.advanceFails >= (task.config.advance.maxFails || 5)) {
                 emitLog(`连续 ${task.advanceFails} 次无法推进，停机`);
@@ -333,29 +406,54 @@ module.exports = (botInstance) => {
         }
     }
 
-    async function doPause() {
+    async function doPause(owner) {
         if (task.waitingScript) return; // 正在等脚本，避免重入
+        if (emptySlots() > 0) { setState('SCAN'); return schedule(300); }
         task.stats.fullEvents++;
         emitLog('背包已满，执行清理策略...');
 
         // 1) 先丢垃圾
-        const dropped = await dropTrashItems();
-        if (dropped) await new Promise(r => setTimeout(r, 500)); // 等服务器同步背包，避免刚丢完仍读到满
+        try {
+            if (await dropTrashItems(owner)) await owner.sleep(confirmationDelay(bot, 500));
+        } catch (error) {
+            if (!live(owner)) return;
+            emitLog(`清理背包未确认，停止挖矿: ${error.message}`);
+            return botInstance.stopAutoMine();
+        }
+        if (!ready(owner)) return;
         if (emptySlots() > 0) { setState('SCAN'); return schedule(H.actionInterval(task.config.humanize, 500)); }
 
         // 2) 仍满 → 回收脚本
         const sname = task.config.onFull.fallbackScript;
         const hasScript = sname && botInstance._scripts?.[sname];
         if (hasScript && typeof botInstance.startScript === 'function') {
-            if (botInstance._runningScript) { await waitScriptDone((task.config.onFull.scriptTimeout || 120) * 1000); }
-            emitLog(`调用回收脚本: ${sname}`);
+            const seconds = Number(task.config.onFull.scriptTimeout);
+            const timeout = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 120000;
             task.waitingScript = true;
-            try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
-            botInstance.startScript(sname);
-            const res = await waitScriptDone((task.config.onFull.scriptTimeout || 120) * 1000);
-            task.waitingScript = false;
-            if (res === 'timeout') { emitLog('回收脚本超时，停机'); return botInstance.stopAutoMine(); }
-            if (!task.active) return;
+            try {
+                if (botInstance._runningScript) {
+                    const done = await waitScriptDone(owner, timeout);
+                    if (!live(owner)) return;
+                    if (!done) { emitLog('等待已有脚本超时，停止挖矿'); return botInstance.stopAutoMine(); }
+                }
+                if (!ready(owner) || botInstance._runningScript) return;
+                if (emptySlots() === 0) {
+                    emitLog(`调用回收脚本: ${sname}`);
+                    await owner.wait(() => botInstance.startScript(sname), timeout, '启动回收脚本');
+                    const done = await waitScriptDone(owner, timeout);
+                    if (!live(owner)) return;
+                    if (!done) { emitLog('回收脚本超时，停机'); return botInstance.stopAutoMine(); }
+                    await owner.sleep(confirmationDelay(bot, 500));
+                    if (!live(owner)) return;
+                    if (emptySlots() === 0) { emitLog('回收后背包仍满，停止挖矿'); return botInstance.stopAutoMine(); }
+                }
+            } catch (error) {
+                if (!live(owner)) return;
+                emitLog(`回收脚本失败，停止挖矿: ${error.message}`);
+                return botInstance.stopAutoMine();
+            } finally {
+                if (live(owner)) task.waitingScript = false;
+            }
             setState('SCAN');
             return schedule(H.actionInterval(task.config.humanize, 500));
         }
@@ -368,17 +466,13 @@ module.exports = (botInstance) => {
     // ==================== 对外 API ====================
     botInstance.toggleAutoMine = (active, arg = [], direction = 'down') => {
         if (active) {
+            task.active = true;
+            resetRun();
             task.config = normalizeConfig(arg, direction);
             task.targetIds = [];
             task._warnedBadTargets = false;
-            task.advanceFails = 0;
-            task.waitingScript = false;
-            task._veinQueue = [];
-            task._blacklist = new Map();
             task._regenLogAt = 0;
             task.stats = { minedByType: {}, total: 0, startTime: Date.now(), lastMine: null, fullEvents: 0 };
-            task.active = true;
-            setState('SCAN');
 
             // 挖矿区域：从配置还原 sel1/sel2 设定的矩形选区（重启不丢失）
             task.area = null;
@@ -423,9 +517,7 @@ module.exports = (botInstance) => {
 
     botInstance.stopAutoMine = () => {
         task.active = false;
-        setState('IDLE');
-        if (task._tickTimer) { clearTimeout(task._tickTimer); task._tickTimer = null; }
-        try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
+        resetRun();
         if (botInstance.config.settings?.autoMine) {
             botInstance.config.settings.autoMine.active = false;
             if (typeof botInstance.saveConfig === 'function') botInstance.saveConfig();
@@ -469,9 +561,7 @@ module.exports = (botInstance) => {
             x2: Math.max(task._sel1.x, s2.x), y2: Math.max(task._sel1.y, s2.y), z2: Math.max(task._sel1.z, s2.z),
         };
         task._sel1 = null;
-        task._veinQueue = [];
-        task._current = null;
-        task.queue = task.queue.filter(inMineArea);
+        if (task.active) { resetRun(); schedule(300); }
         botInstance.config.settings = botInstance.config.settings || {};
         botInstance.config.settings.autoMine = botInstance.config.settings.autoMine || {};
         botInstance.config.settings.autoMine.area = task.area;
@@ -484,8 +574,7 @@ module.exports = (botInstance) => {
     botInstance.clearMineArea = () => {
         task.area = null;
         task._sel1 = null;
-        task._veinQueue = [];
-        task._current = null;
+        if (task.active) { resetRun(); schedule(300); }
         if (botInstance.config.settings?.autoMine) {
             delete botInstance.config.settings.autoMine.area;
             if (typeof botInstance.saveConfig === 'function') botInstance.saveConfig();
@@ -497,9 +586,8 @@ module.exports = (botInstance) => {
     // ==================== 清理 ====================
     botInstance.cleanupHooks = botInstance.cleanupHooks || [];
     botInstance.cleanupHooks.push(() => {
-        task.active = false; task.state = 'IDLE'; task.waitingScript = false;
-        if (task._tickTimer) { clearTimeout(task._tickTimer); task._tickTimer = null; }
-        try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
+        task.active = false;
+        resetRun();
     });
 
     // 测试钩子：仅在测试环境暴露内部

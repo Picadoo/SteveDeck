@@ -9,6 +9,34 @@ const path = require("node:path");
 const zlib = require("node:zlib");
 const express = require("express");
 const { createHttpCompressMiddleware } = require("../dist/net/httpCompress.js");
+const { EventEmitter } = require("node:events");
+
+test("httpCompress：压缩中断时销毁响应，避免将残缺 gzip 当作成功响应", (context) => {
+  const stream = new EventEmitter();
+  stream.write = () => true;
+  stream.destroy = () => { stream.destroyed = true; };
+  const descriptor = Object.getOwnPropertyDescriptor(zlib, "createGzip");
+  Object.defineProperty(zlib, "createGzip", { value: () => stream, configurable: true });
+  context.after(() => Object.defineProperty(zlib, "createGzip", descriptor));
+  const response = new EventEmitter();
+  const headers = { "content-type": "text/plain" };
+  Object.assign(response, {
+    statusCode: 200,
+    getHeader: (name) => headers[name.toLowerCase()],
+    setHeader: (name, value) => { headers[name.toLowerCase()] = value; },
+    removeHeader: (name) => { delete headers[name.toLowerCase()]; },
+    write: () => true,
+    end: () => assert.fail("broken gzip must not end successfully"),
+    destroy(error) { this.destroyed = true; this.failure = error; this.emit("close"); },
+  });
+  createHttpCompressMiddleware()({ method: "GET", path: "/", headers: { "accept-encoding": "gzip" } }, response, () => {});
+  response.write("fixture".repeat(1024));
+  const error = Error("compression failed");
+  stream.emit("error", error);
+  assert.equal(response.failure, error);
+  assert.equal(response.listenerCount("drain"), 0);
+  assert.equal(stream.destroyed, true);
+});
 
 function requestRaw(port, path, headers = {}, opts = {}) {
   return new Promise((resolve, reject) => {

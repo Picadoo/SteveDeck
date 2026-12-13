@@ -286,10 +286,27 @@ module.exports.mixin = {
         // 跳过首登与死亡 8 秒内的正常复活，按需执行回服指令并续跑循环脚本。
         let firstSpawnSeen = false;
         const onSpawn = () => {
+            if (this.bot !== bot || this._epoch !== epoch) return;
             if (!firstSpawnSeen) {
                 firstSpawnSeen = true;
                 return;
             }
+            this._worldEpoch = (this._worldEpoch || 0) + 1;
+            this._signScanCache = null;
+            this._itemTotals = null;
+            const worldEpoch = this._worldEpoch;
+            this.stopLightWalk?.();
+            if (this._manualControlActive) {
+                this._manualControlStates?.clear();
+                this._manualControlActive = false;
+                this.stopRawMove?.();
+                try { bot.clearControlStates?.(); } catch {}
+            }
+            this.bodyBusy = 0;
+            this._lastStatusSig = null;
+            this._autoGuiStack = [];
+            this._autoGuiIntent = null;
+            this._manualGuiUntil = 0;
             if (Date.now() - (this._recentDeathAt || 0) < 8000) return;
             this._lastAlivePos = null;
             this.wakePhysics?.();
@@ -298,7 +315,7 @@ module.exports.mixin = {
             if (rejoinCmd && Date.now() - (this._lastRejoinAt || 0) >= 30_000) {
                 this._lastRejoinAt = Date.now();
                 this.pushOneShot(() => {
-                    if (this._epoch !== epoch || !this.bot) return;
+                    if (this._epoch !== epoch || this._worldEpoch !== worldEpoch || this.bot !== bot) return;
                     if (isChatBlocked(rejoinCmd)) {
                         logger.warn(`[${this.config.username}] 切服指令被安全过滤拦截，已跳过: ${rejoinCmd}`);
                         return;
@@ -313,7 +330,7 @@ module.exports.mixin = {
             const activeScript = this.config.settings?.activeScript;
             if (activeScript && this._scripts?.[activeScript] && this._runningScript == null) {
                 this.pushOneShot(() => {
-                    if (this._epoch !== epoch || !this.bot || this._runningScript != null) return;
+                    if (this._epoch !== epoch || this._worldEpoch !== worldEpoch || this.bot !== bot || this._runningScript != null) return;
                     if (this._scripts?.[activeScript]) {
                         logger.info(`[${this.config.username}] 切服后恢复循环脚本: ${activeScript}`);
                         this.startScript(activeScript);

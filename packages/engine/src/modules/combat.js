@@ -1,3 +1,5 @@
+const { createTaskRun, watchWorld } = require('../utils/taskRun');
+
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
     const { entityDisplayName, isArmorStand } = require('../utils/entityName');
@@ -19,7 +21,7 @@ module.exports = (botInstance) => {
     const stats = { attacks: 0, lastTarget: null, lastAttackAt: 0, startedAt: Date.now(), lastBatch: [] };
     botInstance.getCombatStats = () => {
         const cfg = botInstance.combatConfig;
-        const recent = Date.now() - stats.lastAttackAt < 3000;
+        const recent = stats.lastAttackAt > 0 && Date.now() - stats.lastAttackAt < 3000;
         const policy = combatPolicy();
         return {
             activity: policy && !policy.ready() ? policy.waitingActivity : recent
@@ -33,74 +35,77 @@ module.exports = (botInstance) => {
         };
     };
 
-    let attacking = false;
+    let run;
+    let attacking;
     let attackInterval = null;
     let disposed = false;
 
+    function resetRun() {
+        run?.cancel();
+        run = !disposed && botInstance.combatConfig.enabled ? createTaskRun(botInstance, bot) : null;
+        stats.lastBatch = [];
+        stats.lastAttackAt = 0;
+    }
+    const syncWorld = watchWorld(botInstance, resetRun);
+
     const runAttackTick = async () => {
-        if (attacking || disposed) return;
-        if (!bot?.entity || !botInstance.combatConfig.enabled) return;
-        const policy = combatPolicy();
-        if (policy && !policy.ready()) return;
-        if (botInstance.isBodyBusy?.()) return; // 用东西时让位一拍(auto_use)
-        attacking = true;
+        syncWorld();
+        const owner = run;
+        if (!owner?.current() || attacking === owner || !bot.entity?.position) return;
+        attacking = owner;
         try {
-        const cfg = botInstance.combatConfig;
-        const p = bot.entity.position;
-        const rangeSq = cfg.range * cfg.range;  // 用平方距离比较，省去每个实体的开方运算
-        const entities = bot.entities;
-
-        // 单次遍历完成过滤 + 距离计算，距离缓存进数组供排序复用（避免 sort 比较器里重复算 distanceTo）
-        const candidates = [];
-        for (const id in entities) {
-            const e = entities[id];
-            if (!e?.position || e === bot.entity || isArmorStand(e)) continue;
-            if (policy && !policy.accepts(e)) continue;
-            if (typeof healthOf(e) === 'number' && healthOf(e) <= 0) continue;
-
-            const isPlayer = e.type === 'player';
-            // 兼容不同版本的实体类型标识
-            const isMob = e.type === 'mob' || e.type === 'hostile' || e.type === 'animal';
-
-            if (isPlayer && !cfg.attackPlayers) continue;
-            if (isMob && !cfg.attackMobs) continue;
-            if (!isPlayer && !isMob) continue;
-
-            const dx = p.x - e.position.x, dy = p.y - e.position.y, dz = p.z - e.position.z;
-            const dSq = dx * dx + dy * dy + dz * dz;
-            if (dSq <= rangeSq) candidates.push({ e, dSq });
-        }
-
-        if (candidates.length === 0) return;
-        candidates.sort((a, b) => a.dSq - b.dSq);
-
-        const max = cfg.maxTargets;
-        const batch = [];
-        for (let i = 0; i < candidates.length && i < max; i++) {
-            const t = candidates[i].e;
-            try {
-                if (t.position && entities[t.id]) {
-                    await bot.lookAt(t.position.offset(0, (t.height || 1.8) / 2, 0), true);
-                    if (!bot.entity || !botInstance.combatConfig.enabled || (policy && !policy.ready()) || !entities[t.id] || healthOf(t) <= 0 || bot.entity.position.distanceTo(t.position)>cfg.range) continue;
-                    bot.attack(t);
-                    stats.attacks++;
-                    stats.lastTarget = entityDisplayName(t, String(t.id));
-                    stats.lastAttackAt = Date.now();
-                    batch.push({id:t.id,name:stats.lastTarget});
-                }
-            } catch (_err) {
-                // 实体在攻击瞬间消失，忽略
+            const cfg = botInstance.combatConfig;
+            const policy = combatPolicy();
+            const ready = () => owner.current() && cfg.enabled && bot.entity?.position && !botInstance.mobHunterTask?.active
+                && !botInstance.isBodyBusy?.() && (!policy || policy.ready());
+            if (!ready()) return;
+            const valid = target => {
+                if (!target?.position || target === bot.entity || target.isValid === false || isArmorStand(target)
+                    || bot.entities?.[target.id] !== target || healthOf(target) <= 0 || (policy && !policy.accepts(target))) return false;
+                if (target.type === 'player') return cfg.attackPlayers;
+                return cfg.attackMobs && ['mob', 'hostile', 'animal'].includes(target.type);
+            };
+            const candidates = [];
+            const pos = bot.entity.position;
+            for (const target of Object.values(bot.entities)) {
+                if (!valid(target)) continue;
+                const distance = (pos.x - target.position.x) ** 2 + (pos.y - target.position.y) ** 2 + (pos.z - target.position.z) ** 2;
+                if (distance <= cfg.range ** 2) candidates.push({ target, distance });
             }
+            if (!candidates.length) return;
+            candidates.sort((first, second) => first.distance - second.distance);
+            const batch = [];
+            for (const { target } of candidates.slice(0, cfg.maxTargets)) {
+                if (!ready()) break;
+                if (!valid(target)) continue;
+                try {
+                    await owner.wait(() => bot.lookAt(target.position.offset(0, (target.height || 1.8) / 2, 0), true), 3000, '转向');
+                    if (!ready() || !valid(target) || !(bot.entity.position.distanceTo(target.position) <= cfg.range)) continue;
+                    await owner.wait(() => bot.attack(target), 3000, '攻击');
+                    if (!owner.current()) return;
+                    stats.attacks++;
+                    stats.lastTarget = entityDisplayName(target, String(target.id));
+                    stats.lastAttackAt = Date.now();
+                    batch.push({ id: target.id, name: stats.lastTarget });
+                } catch (error) {
+                    if (!owner.current() || error.code === 'TASK_TIMEOUT') break;
+                }
+            }
+            if (owner.current()) stats.lastBatch = batch;
+        } catch (error) {
+            if (owner.current()) botInstance.uiLog?.(`战斗出错: ${error.message}`);
+        } finally {
+            if (attacking === owner) attacking = null;
         }
-        stats.lastBatch = batch;
-        } finally { attacking = false; }
     };
 
     // 按需启停 400ms 攻击定时器：关闭战斗时零空转唤醒（多 bot 挂机时省去全部闲置 interval）
     const syncAttackTimer = () => {
         const want = !disposed && !!botInstance.combatConfig?.enabled;
         if (want && !attackInterval) {
-            attackInterval = setInterval(runAttackTick, 400);
+            const timer = attackInterval = setInterval(() => {
+                if (attackInterval === timer) void runAttackTick();
+            }, 400);
             botInstance.timers = botInstance.timers || [];
             botInstance.timers.push(attackInterval);
         } else if (!want && attackInterval) {
@@ -130,7 +135,11 @@ module.exports = (botInstance) => {
             enumerable: true,
             get() { return enabledVal; },
             set(v) {
+                if (cfg !== wrappedCombatConfig) { enabledVal = !!v; return; }
+                if (botInstance.mobHunterTask?.active) botInstance.mobHunterTask._resumeCombat = false;
+                if (enabledVal === !!v) return;
                 enabledVal = !!v;
+                resetRun();
                 syncAttackTimer();
             },
         });
@@ -144,9 +153,12 @@ module.exports = (botInstance) => {
         get() { return wrappedCombatConfig; },
         set(next) {
             wrappedCombatConfig = wrapCombatConfig(next);
+            if (botInstance.mobHunterTask?.active) botInstance.mobHunterTask._resumeCombat = false;
+            resetRun();
             syncAttackTimer();
         },
     });
+    resetRun();
     syncAttackTimer();
 
     // 防击退：mineflayer 4.x 不再发 'velocity' 事件（旧实现是死代码，从不触发）。
@@ -168,10 +180,10 @@ module.exports = (botInstance) => {
     botInstance.cleanupHooks = botInstance.cleanupHooks || [];
     botInstance.cleanupHooks.push(() => {
         disposed = true;
-        if (attackInterval) {
-            clearInterval(attackInterval);
-            attackInterval = null;
-        }
+        run?.cancel();
+        syncAttackTimer();
+        if (bot._client) bot._client.removeListener('entity_velocity', onEntityVelocity);
+        if (botInstance.combatConfig !== wrappedCombatConfig) return;
         // 还原为普通对象，避免跨重连保留旧闭包引用
         const snapshot = { ...wrappedCombatConfig };
         Object.defineProperty(botInstance, 'combatConfig', {
@@ -180,6 +192,5 @@ module.exports = (botInstance) => {
             writable: true,
             value: snapshot,
         });
-        if (bot._client) bot._client.removeListener('entity_velocity', onEntityVelocity);
     });
 };

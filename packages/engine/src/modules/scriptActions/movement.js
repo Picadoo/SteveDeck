@@ -3,6 +3,7 @@
 // step 进来前已完成变量插值（resolveStep 在 executeAction 外层统一做）。
 const { isChatBlocked } = require('../../utils/chatSafety');
 const waitForTeleport = require('../../utils/waitForTeleport');
+const { manualKeyHeld } = require('../../utils/taskRun');
 
 // look_at / goto_nearest 共用的目标选择：留空=最近玩家；mob/entity=最近生物；其它=名字关键词
 function findNamedEntity(bot, t) {
@@ -154,7 +155,9 @@ module.exports = {
                 await sleep(Math.min(200, end - Date.now()));
             }
         } finally {
-            try { bot.setControlState(key, false); } catch (_e) { /* bot 可能已销毁 */ }
+            if (!manualKeyHeld(deps.botInstance, key)) {
+                try { bot.setControlState(key, false); } catch (_e) { /* bot 可能已销毁 */ }
+            }
         }
     },
 
@@ -170,6 +173,6 @@ module.exports = {
         emitLog('跳跃');
         bot.setControlState('jump', true);
         await sleep(100);
-        bot.setControlState('jump', false);
+        if (!manualKeyHeld(deps.botInstance, 'jump')) bot.setControlState('jump', false);
     },
 };

@@ -47,6 +47,7 @@ class BotInstance {
         this.destroyed = false;        // stop()/deleteBot 后置位：init() 与延迟回调据此 bail，杜绝僵尸复活(CORE-1)
         this._epoch = 0;               // 连接世代：每次 init() +1，延迟回调比对防陈旧命中新会话(CORE-4)
         this._connEpoch = 0;           // 进服世代：每次成功 spawn +1，供 3D 视角识别断线重连
+        this._worldEpoch = 0;
 
         // 消息缓冲防止刷屏
         this.msgBuffer = "";
@@ -113,7 +114,7 @@ class BotInstance {
     }
 
     // 身体协调：当前是否有动作占用身体（用东西时为 true）。
-    isBodyBusy() { return Date.now() < (this.bodyBusy || 0); }
+    isBodyBusy() { return !!this._manualControlActive || Date.now() < (this.bodyBusy || 0); }
     // 占用身体 ms 毫秒（auto_use 执行一次「使用」时调用）。
     setBodyBusy(ms) { this.bodyBusy = Date.now() + (ms || 0); }
 
@@ -345,6 +346,7 @@ class BotInstance {
               try {
                 this._hasSpawned = true;
                 this._connEpoch = (this._connEpoch || 0) + 1;
+                this._worldEpoch = (this._worldEpoch || 0) + 1;
                 this._lastServerPacketAt = Date.now();
                 if (this._connectWatchdog) {
                     clearTimeout(this._connectWatchdog);
@@ -767,7 +769,8 @@ class BotInstance {
     /** 返回当前驱动 GUI 窗口的自动任务来源；人工交互返回 null。 */
     getAutoGuiSource() {
         if (Array.isArray(this._autoGuiStack) && this._autoGuiStack.length > 0) {
-            return String(this._autoGuiStack[this._autoGuiStack.length - 1]);
+            const entry = this._autoGuiStack[this._autoGuiStack.length - 1];
+            return String(entry?.label ?? entry);
         }
         if (this._fishValuationProcess) return '库存估值';
         const now = Date.now();
@@ -781,12 +784,14 @@ class BotInstance {
 
     /** 在自动 GUI 上下文中执行操作，结束后自动退栈。 */
     async withAutoGui(label, fn) {
-        this._autoGuiStack = this._autoGuiStack || [];
-        this._autoGuiStack.push(String(label || '自动任务'));
+        const stack = this._autoGuiStack ||= [];
+        const entry = { label: String(label || '自动任务') };
+        stack.push(entry);
         try {
             return await fn();
         } finally {
-            this._autoGuiStack.pop();
+            const index = stack.indexOf(entry);
+            if (index >= 0) stack.splice(index, 1);
         }
     }
 
@@ -1052,6 +1057,9 @@ class BotInstance {
         this._rawTimer = null;
         this._raw = null;
         this._rawPhysicsEnabled = undefined;
+        this._manualControlStates?.clear();
+        this._manualControlActive = false;
+        this.bodyBusy = 0;
         this._lightWalkActive = false;
         this._activeLightWalk = null;
         this._chunkIdleSince = 0;
@@ -1061,6 +1069,10 @@ class BotInstance {
         this._pathfinderLoaded = false;
         this._pathfinderPhysicsListeners = undefined;
         this._autoGuiStack = [];
+        this._autoGuiIntent = null;
+        this._manualGuiUntil = 0;
+        this._lastStatusSig = null;
+        this._itemTotals = null;
         this._cachedMovements = null;
         this._cachedMovementsBot = null;
         this._cachedMovementsVer = null;
@@ -1177,6 +1189,8 @@ class BotInstance {
     // 有意保留 scheduler 的定时脚本（那是到点触发的调度，不属于"正在执行"，用户明确要保留）。
     stopAllActions() {
         const b = this.bot;
+        this._manualControlStates?.clear();
+        this._manualControlActive = false;
         // 1. 运行中的脚本（手动启动的循环/临时脚本 + 自定义 JS）
         try { this.stopScript?.(); } catch (_e) { /* ignore */ }
         try { this.stopCustomJs?.(); } catch (_e) { /* ignore */ }

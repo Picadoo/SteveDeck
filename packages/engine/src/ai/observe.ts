@@ -1,5 +1,8 @@
 import { botManager } from "../botManager";
+import type { BotConfig, RulePack, WindowState } from "@mcbot/protocol";
+import type { BotInstance } from "../types/botInstance";
 import { maxHealthOf } from "../utils/botStats";
+import { safeText } from "./safety";
 
 // 物品/装备摘要助手（CJS 工具，引擎以 require 复用）
 const { itemBrief, enchantNames, customName } = require("../utils/items");
@@ -137,26 +140,23 @@ function isHostile(kind: any): boolean {
   return /hostile/i.test(String(kind || ""));
 }
 
-// 按 MC 版本缓存所有告示牌方块的数值 ID 数组：
 // bot.findBlocks 传入数值 ID 数组时可走 chunk palette 快速跳过整段 16×16×16 区块；
 // 传函数谓词会为 16 格半径内上万个方块逐个 new Block() + 正则测试，每 3.5s 轮询一次极度烧 CPU 与 GC。
-const signBlockIdsByVersion = new Map<string, number[]>();
+const signBlockIds = new WeakMap<object, number[]>();
 const SIGN_SCAN_TTL_MS = 15_000;
 
 function getSignBlockIds(bot: any, mcData: any): number[] | null {
-  const version = String(bot?.version || "");
-  if (version && signBlockIdsByVersion.has(version)) {
-    return signBlockIdsByVersion.get(version)!;
-  }
   const blocks = mcData?.blocksArray || bot?.registry?.blocksArray;
   if (!Array.isArray(blocks) || blocks.length === 0) return null;
+  const cached = signBlockIds.get(blocks);
+  if (cached) return cached;
   const ids: number[] = [];
   for (const b of blocks) {
     if (b && typeof b.id === "number" && /sign/i.test(String(b.name || ""))) {
       ids.push(b.id);
     }
   }
-  if (version) signBlockIdsByVersion.set(version, ids);
+  signBlockIds.set(blocks, ids);
   return ids;
 }
 
@@ -238,8 +238,50 @@ function blockScan(bot: any): any {
   }
 }
 
-/** 把机器人当前可感知的世界状态整理成 AI 友好的快照。 */
-export function buildObservation(id: string): any {
+function addNearest<Item extends { distance: number }>(items: Item[], item: Item, limit: number) {
+  if (items.length === limit && items[limit - 1].distance <= item.distance) return;
+  let index = items.length;
+  while (index && items[index - 1].distance > item.distance) index--;
+  items.splice(index, 0, item);
+  if (items.length > limit) items.pop();
+}
+
+function promptActions(inst: BotInstance, cfg: BotConfig, clean: (value: unknown) => string) {
+  const gui: { slot: number; name: string }[] = [];
+  const ruleActions: { kind: string; label: string }[] = [];
+  const labelOf = (value: unknown) => {
+    const text = clean(value).replace(/§./g, "").trim();
+    if (!text || text === "[已隐藏]" || text.length > 64 || /[\/\\@:\r\n]/.test(text)) return "";
+    return text;
+  };
+  try {
+    const window: WindowState | null = inst.getWindow?.();
+    if (window && Array.isArray(window.slots)) {
+      const size = window.inventoryStart ?? (window.slots.length > 36 ? window.slots.length - 36 : window.slots.length);
+      for (let index = 0; index < Math.min(size, window.slots.length, 90) && gui.length < 12; index++) {
+        const item = window.slots[index];
+        const name = labelOf(item?.name);
+        if (name) gui.push({ slot: index, name });
+      }
+    }
+  } catch {}
+  try {
+    const { resolveRulePacksForBot } = require("../rulePacks/store");
+    const active: RulePack[] = resolveRulePacksForBot(cfg);
+    for (const pack of active) {
+      for (const action of pack.quickActions || []) {
+        if (!["script", "cmd", "mod_key"].includes(action.kind)) continue;
+        const label = labelOf(action.label);
+        if (label) ruleActions.push({ kind: action.kind, label });
+        if (ruleActions.length === 12) break;
+      }
+      if (ruleActions.length === 12) break;
+    }
+  } catch {}
+  return { ...(gui.length && { gui }), ...(ruleActions.length && { ruleActions }) };
+}
+
+export function buildObservation(id: string, forPrompt = false): any {
   const inst = botManager.getInstance(id);
   const cfg = botManager.getConfig(id);
   if (!cfg) return null;
@@ -248,6 +290,9 @@ export function buildObservation(id: string): any {
   // 显式带上 inst：TS 靠这个别名条件把后文的 inst 收窄为非空（bot 存在必然 inst 存在）
   // biome-ignore lint/complexity/useOptionalChain: 换成 bot?.entity 会断掉 TS 的别名收窄链（inst 变 possibly undefined）
   const online = !!(inst && bot && bot.entity);
+  const secrets = [cfg.loginPassword || "", inst?.config?.password || "", cfg.host];
+  const clean = (text: unknown) => safeText(typeof text === "string" ? text : "", forPrompt ? 160 : 512, secrets);
+  const locations = inst?.savedLocations || cfg.settings?.savedLocations || [];
 
   const obs: any = {
     bot: { id: cfg.id, username: cfg.username, host: cfg.host, online },
@@ -256,8 +301,8 @@ export function buildObservation(id: string): any {
     inventorySlots: { total: 36, empty: 36, used: 0 },
     nearbyPlayers: [],
     nearbyEntities: [],
-    recentChat: botManager.getRecentChat(id).slice(-20),
-    recentOps: botManager.getRecentOps(id).slice(-20),
+    recentChat: forPrompt ? [] : botManager.getRecentChat(id).slice(-20).map(clean),
+    recentOps: forPrompt ? [] : botManager.getRecentOps(id).slice(-20).map(clean),
     modules: inst
       ? {
           combat: !!inst.combatConfig?.enabled,
@@ -268,10 +313,14 @@ export function buildObservation(id: string): any {
           runningScript: inst._runningScript?.name || (inst._customJs ? `JS:${inst._customJs.name}` : null),
         }
       : {},
-    savedLocations: inst?.savedLocations || cfg.settings?.savedLocations || [],
+    savedLocations: locations.slice(0, forPrompt ? 24 : 128).map((location) => ({
+      id: location.id, name: clean(location.name), x: location.x, y: location.y, z: location.z,
+      dimension: location.dimension, stepCount: location.steps?.length ?? 0,
+    })),
   };
 
   if (!online) return obs;
+  if (forPrompt) Object.assign(obs, promptActions(inst, cfg, clean));
 
   const pos = bot.entity.position;
   const r1 = (v: number) => Math.round(v * 10) / 10;
@@ -303,7 +352,7 @@ export function buildObservation(id: string): any {
       legs: itemBrief(slots[7]),
       feet: itemBrief(slots[8]),
     },
-    equipmentDurability: {
+    equipmentDurability: forPrompt ? undefined : {
       mainHand: durabilityPct(bot.heldItem),
       offHand: durabilityPct(slots[45]),
       head: durabilityPct(slots[5]),
@@ -334,7 +383,7 @@ export function buildObservation(id: string): any {
         name: isRenamed ? `${custom}(${it.name})` : custom || it.displayName || it.name,
         count: it.count,
         enchants: enchantNames(it),
-        durabilityPct: durabilityPct(it),
+        durabilityPct: forPrompt ? undefined : durabilityPct(it),
       };
     });
     // slot 9-44 = main inventory (36 slots)
@@ -346,23 +395,30 @@ export function buildObservation(id: string): any {
   }
 
   try {
-    const ents = Object.values(bot.entities || {});
     const others: any[] = [];
     const holograms: any[] = [];
-    for (const e of ents as any[]) {
+    let hostileCount = 0;
+    let nearest: { name: string; distance: number } | null = null;
+    for (const key in bot.entities) {
+      if (!Object.hasOwn(bot.entities, key)) continue;
+      const e = bot.entities[key];
       if (!e?.position || e === bot.entity) continue;
       const d = e.position.distanceTo(pos);
-      if (d > 48) continue;
-      const custom = entityCustomName(e);
-      const hp = entityHealth(bot, e);
-      const maxHp2 = entityMaxHealth(e);
+      if (!Number.isFinite(d) || d > 48 || e.type === "object" || e.type === "orb" || e.type === "other") continue;
+      const custom = clean(entityCustomName(e));
+      if (e.name === "armor_stand" || /armor.?stand/i.test(String(e.name || e.kind || ""))) {
+        if (custom && !forPrompt) addNearest(holograms, { text: custom, distance: r1(d), pos: floorPos(e.position) }, 12);
+        continue;
+      }
+      const hp = forPrompt ? null : entityHealth(bot, e);
+      const maxHp2 = forPrompt ? null : entityMaxHealth(e);
       const item = {
         type: e.type,
         entityId: e.id,
         id: e.name || null,
         name:
           custom ||
-          (typeof e.displayName === "string" ? e.displayName : null) ||
+          clean(e.displayName) ||
           e.name ||
           e.kind ||
           "unknown",
@@ -378,7 +434,7 @@ export function buildObservation(id: string): any {
         const realPlayer = !!(bot.players?.[e.username]);
         const cleanU = String(e.username).replace(/§./gi, "");
         const pd = txt(e.displayName);
-        const npcCustom = entityCustomName(e);
+        const npcCustom = custom;
         const isCitId = /^cit-[0-9a-f]+$/i.test(cleanU);
         let name = cleanU || e.username;
         let display: string | undefined = e.username !== cleanU ? e.username : pd && pd !== cleanU ? pd : undefined;
@@ -388,55 +444,43 @@ export function buildObservation(id: string): any {
         } else if (npcCustom && npcCustom !== cleanU) {
           name = npcCustom;
         }
-        obs.nearbyPlayers.push({
-          name,
-          display,
+        addNearest(obs.nearbyPlayers, {
+          name: clean(name),
+          display: display ? clean(display) : undefined,
           realPlayer,
           health: item.health,
           maxHealth: item.maxHealth,
           distance: item.distance,
           pos: item.pos,
-        });
-      } else if (e.type !== "object" && e.type !== "orb" && e.type !== "other") {
-        // 盔甲架特殊处理：RPG 服用隐形盔甲架当全息字/名牌。带名字的归入 holograms
-        // （文字情报，不是生物）；没名字的纯支架直接丢弃。绝不进 nearbyEntities。
-        if (e.name === "armor_stand" || /armor.?stand/i.test(String(e.name || e.kind || ""))) {
-          if (custom) holograms.push({ text: custom, distance: r1(d), pos: floorPos(e.position) });
-          continue;
+        }, forPrompt ? 8 : 64);
+      } else {
+        if (item.hostile) {
+          hostileCount++;
+          if (!nearest || item.distance < nearest.distance) nearest = { name: item.name, distance: item.distance };
         }
-        others.push(item);
+        addNearest(others, item, forPrompt ? 10 : 20);
       }
     }
-    others.sort((a, b) => a.distance - b.distance);
-    obs.nearbyEntities = others.slice(0, 20);
-    holograms.sort((a, b) => a.distance - b.distance);
-    obs.holograms = holograms.slice(0, 12);
+    obs.nearbyEntities = others;
+    obs.holograms = holograms;
+    obs.threats = { hostileCount, nearest };
 
     // 附近告示牌：16 格内扫 sign 方块读文字（路牌/规则牌/传送说明是 RPG 服的重要信息源）。
     // 性能优化：① 用预计算的数值 ID 数组走 palette 快路径；② 同整数坐标 15s 内复用缓存，静止挂机 0 开销。
-    try {
+    if (!forPrompt) try {
       const fp = floorPos(pos);
-      const posKey = `${fp.x},${fp.y},${fp.z}`;
+      const posKey = `${inst._connEpoch}:${inst._worldEpoch}:${bot.game?.dimension}:${fp.x},${fp.y},${fp.z}`;
       const nowMs = Date.now();
       const cached = inst._signScanCache;
       if (cached && cached.key === posKey && nowMs - cached.at < SIGN_SCAN_TTL_MS) {
         obs.signs = cached.signs;
       } else {
         const signIds = getSignBlockIds(bot, inst?.getMcData?.() ?? null);
-        const signPosList =
-          signIds && signIds.length > 0
-            ? bot.findBlocks({ matching: signIds, maxDistance: 16, count: 10 })
-            : signIds
-              ? []
-              : bot.findBlocks({
-                  matching: (b: any) => /sign/i.test(String(b?.name || "")),
-                  maxDistance: 16,
-                  count: 10,
-                });
+        const signPosList = signIds?.length ? bot.findBlocks({ matching: signIds, maxDistance: 16, count: 10 }) : [];
         const signs: any[] = [];
         for (const sp of signPosList) {
           const blk = bot.blockAt(sp);
-          const text = signTextOf(blk);
+          const text = clean(signTextOf(blk));
           if (text) signs.push({ text, distance: r1(sp.distanceTo(pos)), pos: floorPos(sp) });
         }
         signs.sort((a, b) => a.distance - b.distance);
@@ -446,49 +490,61 @@ export function buildObservation(id: string): any {
     } catch {
       obs.signs = [];
     }
-    obs.nearbyPlayers.sort((a: any, b: any) => a.distance - b.distance);
-
-    const hostiles = others.filter((o) => o.hostile);
-    obs.threats = {
-      hostileCount: hostiles.length,
-      nearest: hostiles[0] ? { name: hostiles[0].name, distance: hostiles[0].distance } : null,
-    };
   } catch {
     /* ignore */
   }
 
-  try {
+  if (!forPrompt) try {
     const sb = inst.getScoreboard?.();
-    if (sb && (sb.items?.length || sb.sidebar?.length)) obs.scoreboard = sb;
+    if (sb && (sb.items?.length || sb.sidebar?.length)) {
+      const rows = (items: any[]) => items.slice(0, 20).map((item) => (
+        typeof item === "string" ? clean(item) : {
+          name: clean(item?.name), value: typeof item?.value === "number" ? item.value : clean(item?.value),
+        }
+      ));
+      obs.scoreboard = {
+        sidebarTitle: clean(sb.sidebarTitle),
+        sidebar: Array.isArray(sb.sidebar) ? rows(sb.sidebar) : [],
+        items: Array.isArray(sb.items) ? rows(sb.items) : undefined,
+      };
+    }
   } catch {
     /* ignore */
   }
 
-  try {
+  if (!forPrompt) try {
     const tl = bot.tablist || {};
     const bars = Object.values(bot.bossBars || {})
+      .slice(0, 16)
       .map((b: any) => ({
-        title: txtC(b?.title),
+        title: clean(txtC(b?.title)),
         progress: typeof b?.health === "number" ? b.health : typeof b?.progress === "number" ? b.progress : null,
       }))
       .filter((b: any) => b.title);
     const ab = inst._actionBar && Date.now() - inst._actionBar.at < 15000 ? inst._actionBar.text : null;
     obs.serverText = {
       world: bot.game?.dimension ?? null,
-      tablistHeader: txtC(tl.header),
-      tablistFooter: txtC(tl.footer),
+      tablistHeader: clean(txtC(tl.header)) || null,
+      tablistFooter: clean(txtC(tl.footer)) || null,
       bossBars: bars,
-      actionBar: ab || null,
+      actionBar: clean(ab) || null,
     };
   } catch {
     /* ignore */
   }
 
   try {
-    obs.playersDisplay = Object.values(bot.players || {})
-      .map((p: any) => ({ name: p?.username, display: txtC(p?.displayName) }))
-      .filter((p: any) => p.name && p.display && p.display !== p.name)
-      .slice(0, 12);
+    if (!forPrompt) {
+      obs.playersDisplay = [];
+      for (const key in bot.players) {
+        const player = bot.players[key];
+        const display = clean(txtC(player?.displayName));
+        if (player?.username && display && display !== player.username) {
+          obs.playersDisplay.push({ name: player.username, display });
+          if (obs.playersDisplay.length === 12) break;
+        }
+      }
+    }
   } catch {
     /* ignore */
   }

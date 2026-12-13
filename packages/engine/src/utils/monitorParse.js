@@ -21,4 +21,20 @@ function stripColor(s) {
   return String(s == null ? '' : s).replace(/§./gi, '');
 }
 
-module.exports = { parseNum, stripColor, UNITS };
+const monitorKeyCounts = new WeakMap();
+
+function ensureMonitorKey(dict, key, createValue) {
+  if (Object.hasOwn(dict, key)) return dict[key];
+  let count = monitorKeyCounts.get(dict);
+  if (count === undefined) {
+    count = Object.keys(dict).length;
+    if (count >= 500) monitorKeyCounts.set(dict, count);
+  }
+  if (count >= 500) return undefined;
+  const value = createValue();
+  Object.defineProperty(dict, key, { value, enumerable: true, configurable: true, writable: true });
+  monitorKeyCounts.set(dict, count + 1);
+  return value;
+}
+
+module.exports = { parseNum, stripColor, UNITS, ensureMonitorKey };

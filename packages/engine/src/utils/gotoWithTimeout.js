@@ -3,6 +3,8 @@
 //（automine 卡死在 APPROACH/ADVANCE、openContainerAt 永久挂死等）。超时一律以 throw 形式暴露，
 // 由调用方按各自语义处理（熔断/跳过/继续尝试开箱）。
 const { parseGoal, walkToGoal } = require('./lightWalk');
+const { createTaskRun, clearOwnedGoal, cancelled } = require('./taskRun');
+const paths = new WeakMap();
 
 function canUseLightWalk(bot, goal, opts) {
     if (opts?.forcePathfinder) return false;
@@ -18,55 +20,65 @@ function canUseLightWalk(bot, goal, opts) {
 
 module.exports = async function gotoWithTimeout(bot, goal, timeoutMs = 20000, opts = {}) {
     const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20000;
-    const t0 = Date.now();
-    let pfTimeoutMs = ms;
-
-    if (canUseLightWalk(bot, goal, opts)) {
-        const res = await walkToGoal(bot, goal, {
-            timeoutMs: ms,
-            botInstance: opts?.botInstance,
-        });
-        if (res.ok) return;
-        if (res.reason === 'cancelled' || res.reason === 'offline') {
-            throw new Error('寻路已取消');
-        }
-        if (res.reason === 'timeout') {
-            throw new Error('寻路超时');
-        }
-        const remMs = ms - (Date.now() - t0);
-        if (opts?.noFallback || remMs < 1200) {
-            throw new Error('寻路不可达');
-        }
-        pfTimeoutMs = remMs;
-    }
-
-    if (opts?.noDig && opts?.botInstance?.makeMovements && bot.pathfinder?.setMovements) {
-        try {
-            const mv = opts.botInstance.makeMovements(true);
-            if (mv) {
-                mv.canDig = false;
-                mv.allow1by1towers = false;
-                mv.scafoldingBlocks = [];
-                bot.pathfinder.setMovements(mv);
-            }
-        } catch (_e) { /* ignore */ }
-    }
-
-    let timer;
-    const pathing = bot.pathfinder.goto(goal);
-    const timeout = new Promise((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error('寻路超时')), pfTimeoutMs);
-    });
+    const deadline = Date.now() + ms;
+    const run = createTaskRun(opts?.botInstance, bot);
+    run.check();
+    const signal = opts?.signal;
+    if (signal?.aborted) throw cancelled();
+    const detach = opts?.taskRun?.onCancel(run.cancel);
+    signal?.addEventListener?.('abort', run.cancel, { once: true });
+    paths.get(bot)?.cancel();
+    paths.set(bot, run);
+    let pathfinder;
+    let cancelWalk;
+    const current = () => run.current() && paths.get(bot) === run;
+    const release = () => {
+        cancelWalk?.();
+        cancelWalk = null;
+        if (paths.get(bot) !== run) return;
+        paths.delete(bot);
+        clearOwnedGoal(pathfinder, goal);
+    };
+    const onSpawn = () => { if (!run.current()) run.cancel(); };
+    bot.on?.('spawn', onSpawn);
     try {
-        await Promise.race([pathing, timeout]);
-    } catch (e) {
-        try {
-            if (bot.pathfinder?.goal === goal) bot.pathfinder.setGoal(null);
-        } catch (_) { /* ignore */ }
-        pathing.catch(() => {}); // 吞掉败者后续 reject（setGoal(null) 会让它以 GoalChanged 拒绝）
-        throw e;
+        if (canUseLightWalk(bot, goal, opts)) {
+            const res = await run.wait(() => walkToGoal(bot, goal, {
+                timeoutMs: ms,
+                botInstance: opts?.botInstance,
+                signal: { get cancelled() { return !current(); } },
+                onCancelHook: cancel => { cancelWalk = cancel; },
+            }), ms, '寻路', release);
+            cancelWalk = null;
+            if (!current() || res.reason === 'cancelled' || res.reason === 'offline') throw cancelled();
+            if (res.ok) return;
+            if (res.reason === 'timeout') throw new Error('寻路超时');
+            if (opts?.noFallback || deadline - Date.now() < 1200) throw new Error('寻路不可达');
+        }
+
+        pathfinder = bot.pathfinder;
+        if (opts?.noDig && opts.botInstance?.makeMovements && pathfinder?.setMovements) {
+            try {
+                const mv = opts.botInstance.makeMovements(true);
+                if (mv) {
+                    mv.canDig = false;
+                    mv.allow1by1towers = false;
+                    mv.scafoldingBlocks = [];
+                    pathfinder.setMovements(mv);
+                }
+            } catch (_e) { /* ignore */ }
+        }
+        await run.wait(() => pathfinder.goto(goal), Math.max(1, deadline - Date.now()), '寻路', release);
+        if (!current() || (pathfinder.goal && pathfinder.goal !== goal)) throw cancelled();
+    } catch (error) {
+        if (error?.code === 'TASK_CANCELLED' || error?.name === 'GoalChanged' || error?.name === 'PathStopped') {
+            throw cancelled('寻路已取消');
+        }
+        throw error;
     } finally {
-        clearTimeout(timer);
+        detach?.();
+        signal?.removeEventListener?.('abort', run.cancel);
+        bot.removeListener?.('spawn', onSpawn);
+        release();
     }
-    pathing.catch(() => {}); // 正常胜出时保险吞错
 };

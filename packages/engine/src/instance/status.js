@@ -11,12 +11,11 @@ module.exports.mixin = {
     //   1) 能拿到「已连接客户端总数」(真实 IOServer 的 engine.clientsCount / namespace.sockets.size)：
     //      —— 仅当确定为 0(无人连)才返回 false 跳过；>0 即视为有人看。
     //   2) room 已被加入(将来若 botManager 改成真房间)：本 bot room 或 admin room 有 socket → 一定在看(只作「是」的加分，空房间绝不当「否」，避免误藏)。
-    //   3) 三者都拿不到(当前广播壳)：返回 true(fail-open)——此时门控为安全空操作，待 io 暴露真实连接数后自动生效。
     hasWatchers() {
         try {
             const io = this.io;
             if (!io) return true;
-            // 1) 已连接客户端总数（真实 IOServer 才有；广播壳没有 → 落到 fail-open）
+            if (typeof io.hasClients === 'function') return io.hasClients();
             let clients = null;
             if (io.engine && typeof io.engine.clientsCount === 'number') clients = io.engine.clientsCount;
             else if (io.sockets?.sockets && typeof io.sockets.sockets.size === 'number') clients = io.sockets.sockets.size;
@@ -43,7 +42,11 @@ module.exports.mixin = {
         if (!this.bot?.entity) return;
         const pos = this.bot.entity.position;
         // 持续记录存活时的最后坐标：死亡时 entity 可能已失效，用它当「死亡点」（死亡返回 / 脚本 {deathX/Y/Z}）
-        this._lastAlivePos = { x: pos.x, y: pos.y, z: pos.z };
+        const last = this._lastAlivePos;
+        if (!last || last.x !== pos.x || last.y !== pos.y || last.z !== pos.z) {
+            this._lastAlivePos = { x: pos.x, y: pos.y, z: pos.z };
+        }
+        if (!this.hasWatchers()) return;
         // 网络延迟（tablist ping，毫秒）；取不到为 null
         const ping = typeof this.bot.player?.ping === 'number' ? this.bot.player.ping : null;
         // 变化检测：坐标取整+生命+饥饿+等级+延迟(25ms 桶)+全模块激活态+地点数作签名。
@@ -69,9 +72,6 @@ module.exports.mixin = {
         if (sig === this._lastStatusSig && now - this._lastStatusEmitAt < 30000) return;
         this._lastStatusSig = sig;
         this._lastStatusEmitAt = now;
-        // 无人观看：签名照常推进（_lastAlivePos 等内部状态已更新），但省掉构建摘要+广播。
-        // 新前端连上时 handlers.ts 的 BOTS_SNAPSHOT 提供全量首帧，无回归面。
-        if (!this.hasWatchers()) return;
         this.io.to(this._room).to('admin').emit('status', {
             user: this.config.username,
             ownerId: this.config.ownerId,

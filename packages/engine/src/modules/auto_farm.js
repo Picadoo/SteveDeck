@@ -1,5 +1,6 @@
 const Vec3 = require('vec3');
 const gotoWithTimeout = require('../utils/gotoWithTimeout');
+const { createTaskRun, watchWorld, confirmationDelay, digBlock } = require('../utils/taskRun');
 
 module.exports = (botInstance) => {
     const bot = botInstance.bot;
@@ -14,7 +15,7 @@ module.exports = (botInstance) => {
         melon: { name: '西瓜', matureAge: -1, seedName: 'melon_seeds', dropName: 'melon', canUseBoneMeal: false, isStemCrop: true }
     };
 
-    botInstance.farmTask = {
+    const task = botInstance.farmTask = {
         active: false,
         cropTypes: ['wheat'],
         scanRadius: 32,
@@ -27,6 +28,16 @@ module.exports = (botInstance) => {
     };
 
     const emitLog = (msg) => botInstance.uiLog(msg);
+    let run;
+    const ready = owner => owner.current() && task.active && botInstance.farmTask === task
+        && bot.entity?.position && !botInstance.isBodyBusy?.();
+    const reachable = position => {
+        const feet = bot.entity.position;
+        return Math.hypot(position.x + 0.5 - feet.x, position.y + 0.5 - feet.y - (bot.entity.eyeHeight ?? 1.62),
+            position.z + 0.5 - feet.z) <= 4.5;
+    };
+    const keyOf = pos => `${pos.x},${pos.y},${pos.z}`;
+    const vacant = block => block && (block.type === 0 || ['air', 'cave_air', 'void_air'].includes(block.name));
 
     // 读取作物生长阶段（兼容 getProperties 返回字符串/缺失 → 回退 metadata）
     const cropAge = (block) => {
@@ -123,27 +134,25 @@ module.exports = (botInstance) => {
         return allCrops;
     };
 
-    const harvestCrop = async (position, cropType) => {
+    const harvestCrop = async (owner, position, cropType) => {
         try {
             const block = bot.blockAt(position);
             if (!block || !isMatureCrop(block, cropType)) return false;
 
             // 带清晰超时清理：某棵不可达时不挂死整轮也不泄漏 10s 定时器
-            const goal = new goals.GoalNear(position.x, position.y, position.z, 4);
-            try {
-                await gotoWithTimeout(bot, goal, 10000, { botInstance });
-            } catch (_e) {
-                /* 超时或不可达，下方重查方块位置决定是否可收割 */
+            if (!reachable(position)) {
+                const goal = new goals.GoalNear(position.x, position.y, position.z, 3);
+                await gotoWithTimeout(bot, goal, 10000, { botInstance, taskRun: owner, noDig: true });
             }
-            try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) { /* 停下，别再推进 */ }
-            // 中途停了/断线 → 安全退出
-            if (!botInstance.farmTask.active || !bot.entity) return false;
+            if (!ready(owner) || !reachable(position)) return false;
 
             // 到达后重新获取方块（可能已被其他玩家收割，或没走到）
             const currentBlock = bot.blockAt(position);
-            if (!currentBlock || !isMatureCrop(currentBlock, cropType)) return false;
+            if (!currentBlock || !isMatureCrop(currentBlock, cropType) || bot.canDigBlock?.(currentBlock) === false) return false;
 
-            await bot.dig(currentBlock);
+            await digBlock(owner, bot, currentBlock, true);
+            await owner.sleep(confirmationDelay(bot));
+            if (!ready(owner) || !vacant(bot.blockAt(position))) return false;
 
             if (!botInstance.farmTask.stats.harvested[cropType]) {
                 botInstance.farmTask.stats.harvested[cropType] = 0;
@@ -155,13 +164,14 @@ module.exports = (botInstance) => {
             emitLog(`收割 ${CROP_DATABASE[cropType].name} (${position.x}, ${position.y}, ${position.z}) [总计: ${total}]`);
             return true;
         } catch (_err) {
+            if (_err.code === 'TASK_CANCELLED' || _err.code === 'TASK_TIMEOUT') throw _err;
             // 寻路失败或挖掘失败，跳过这个作物
             return false;
         }
     };
 
-    const replantCrop = async (position, cropType) => {
-        if (!botInstance.farmTask.autoReplant) return false;
+    const replantCrop = async (owner, position, cropType) => {
+        if (!task.autoReplant || !ready(owner) || !reachable(position) || !vacant(bot.blockAt(position))) return false;
         try {
             const cropInfo = CROP_DATABASE[cropType];
             if (cropInfo.isStemCrop) return false; // 南瓜西瓜不需要补种
@@ -175,13 +185,16 @@ module.exports = (botInstance) => {
             }
             if (!seedItem) return false;
 
-            await bot.equip(seedItem, 'hand');
-            await new Promise(resolve => setTimeout(resolve, 150));
+            await owner.wait(() => bot.equip(seedItem, 'hand'), 8000, '切换种子');
+            await owner.sleep(150);
+            if (!ready(owner) || !reachable(position) || !vacant(bot.blockAt(position))) return false;
+            if ('heldItem' in bot && bot.heldItem?.name !== seedItem.name) return false;
 
             const farmlandBlock = bot.blockAt(position.offset(0, -1, 0));
             if (!farmlandBlock?.name.includes('farmland')) return false;
 
-            await bot.placeBlock(farmlandBlock, new Vec3(0, 1, 0));
+            await owner.wait(() => bot.placeBlock(farmlandBlock, new Vec3(0, 1, 0)), 6500, '补种');
+            if (!ready(owner) || bot.blockAt(position)?.name !== cropType) return false;
 
             if (!botInstance.farmTask.stats.planted[cropType]) {
                 botInstance.farmTask.stats.planted[cropType] = 0;
@@ -193,7 +206,7 @@ module.exports = (botInstance) => {
         }
     };
 
-    const useBoneMeal = async (position, cropType) => {
+    const useBoneMeal = async (owner, position, cropType) => {
         if (!botInstance.farmTask.useBoneMeal) return false;
         const cropInfo = CROP_DATABASE[cropType];
         if (!cropInfo?.canUseBoneMeal) return false;
@@ -201,11 +214,14 @@ module.exports = (botInstance) => {
             const boneMeal = bot.inventory.items().find(item =>
                 item.name === 'bone_meal' || item.name === 'dye' && item.metadata === 15 // 1.12.2 兼容
             );
-            if (!boneMeal) return false;
-            await bot.equip(boneMeal, 'hand');
+            if (!boneMeal || !reachable(position)) return false;
+            await owner.wait(() => bot.equip(boneMeal, 'hand'), 8000, '切换骨粉');
+            if (!ready(owner) || !reachable(position)) return false;
+            if ('heldItem' in bot && bot.heldItem?.name !== boneMeal.name) return false;
             const block = bot.blockAt(position);
-            if (!block) return false;
-            await bot.activateBlock(block);
+            if (block?.name !== cropType || !(cropAge(block) < cropInfo.matureAge)) return false;
+            await owner.wait(() => bot.activateBlock(block), 5000, '使用骨粉');
+            if (!ready(owner)) return false;
             botInstance.farmTask.stats.boneMealUsed++;
             return true;
         } catch (_err) {
@@ -213,7 +229,7 @@ module.exports = (botInstance) => {
         }
     };
 
-    const boneMealImmatureCrops = async (cropType) => {
+    const boneMealImmatureCrops = async (owner, cropType) => {
         if (!botInstance.farmTask.useBoneMeal) return;
         const cropInfo = CROP_DATABASE[cropType];
         if (!cropInfo?.canUseBoneMeal) return;
@@ -245,18 +261,19 @@ module.exports = (botInstance) => {
             });
         }
 
+        const seen = new Set();
         for (const pos of immatureCrops) {
-            if (!botInstance.farmTask.active) break;
-            await useBoneMeal(pos, cropType);
-            await new Promise(resolve => setTimeout(resolve, 300));
+            if (!ready(owner)) break;
+            if (seen.has(keyOf(pos))) continue;
+            seen.add(keyOf(pos));
+            await useBoneMeal(owner, pos, cropType);
+            await owner.sleep(300);
         }
     };
 
-    const farmCycle = async () => {
-        if (!botInstance.farmTask.active || !bot.entity) return;
-        if (botInstance.isBodyBusy?.()) return; // 用东西时让位一拍(auto_use)
-        if (botInstance.farmTask._isRunning) return; // 防止重入
-        botInstance.farmTask._isRunning = true;
+    const farmCycle = async (owner) => {
+        if (!ready(owner) || task._isRunning) return;
+        task._isRunning = true;
 
         try {
             const allMatureCrops = findAllMatureCrops();
@@ -271,31 +288,59 @@ module.exports = (botInstance) => {
                     .join(', ');
                 emitLog(`发现 ${allMatureCrops.length} 个成熟作物: ${cropList}`);
 
+                const seen = new Set();
                 for (const crop of allMatureCrops) {
-                    if (!botInstance.farmTask.active || !bot.entity) break; // 停了/断线即止
-
-                    const harvested = await harvestCrop(crop.position, crop.cropType);
-                    if (harvested) {
-                        await new Promise(resolve => setTimeout(resolve, 400));
-                        if (!botInstance.farmTask.active || !bot.entity) break;
-                        await replantCrop(crop.position, crop.cropType);
-                        await new Promise(resolve => setTimeout(resolve, 200));
+                    if (!ready(owner)) break;
+                    if (seen.has(keyOf(crop.position))) continue;
+                    seen.add(keyOf(crop.position));
+                    const harvested = await harvestCrop(owner, crop.position, crop.cropType);
+                    if (harvested && ready(owner)) {
+                        await replantCrop(owner, crop.position, crop.cropType);
+                        await owner.sleep(200);
                     }
                 }
             }
 
-            if (botInstance.farmTask.useBoneMeal && botInstance.farmTask.active) {
-                for (const cropType of botInstance.farmTask.cropTypes) {
-                    if (!botInstance.farmTask.active) break;
-                    await boneMealImmatureCrops(cropType);
+            if (task.useBoneMeal && ready(owner)) {
+                for (const cropType of new Set(task.cropTypes)) {
+                    if (!ready(owner)) break;
+                    await boneMealImmatureCrops(owner, cropType);
                 }
             }
         } catch (err) {
-            emitLog(`农场出错: ${err.message}`);
+            if (owner.current() && err.code !== 'TASK_CANCELLED') emitLog(`农场出错: ${err.message}`);
         } finally {
-            botInstance.farmTask._isRunning = false;
+            if (run === owner) task._isRunning = false;
         }
     };
+
+    function stopCycle() {
+        run?.cancel();
+        run = null;
+        task._isRunning = false;
+        if (!task.timer) return;
+        clearInterval(task.timer);
+        const index = botInstance.timers.indexOf(task.timer);
+        if (index >= 0) botInstance.timers.splice(index, 1);
+        task.timer = null;
+    }
+
+    function startCycle() {
+        const owner = run = createTaskRun(botInstance, bot);
+        task.timer = setInterval(() => {
+            syncWorld();
+            void farmCycle(owner);
+        }, 20000);
+        botInstance.timers ??= [];
+        botInstance.timers.push(task.timer);
+        void farmCycle(owner);
+    }
+
+    const syncWorld = watchWorld(botInstance, () => {
+        if (!task.active) return;
+        stopCycle();
+        startCycle();
+    });
 
     botInstance.getFarmStats = () => {
         const stats = botInstance.farmTask.stats;
@@ -321,6 +366,7 @@ module.exports = (botInstance) => {
     };
 
     botInstance.toggleAutoFarm = (active, config = {}) => {
+        stopCycle();
         botInstance.farmTask.active = active;
 
         if (config.cropTypes && Array.isArray(config.cropTypes)) {
@@ -339,27 +385,8 @@ module.exports = (botInstance) => {
             const cropNames = botInstance.farmTask.cropTypes.map(t => CROP_DATABASE[t]?.name || t).join('、');
             emitLog(`启动自动农场\n  作物: ${cropNames}\n  扫描半径: ${botInstance.farmTask.scanRadius}格\n  自动补种: ${botInstance.farmTask.autoReplant ? '是' : '否'}\n  使用骨粉: ${botInstance.farmTask.useBoneMeal ? '是' : '否'}`);
 
-            botInstance.timers = botInstance.timers || [];
-            // MODA-2：清旧句柄并从 timers 数组移除，避免反复 toggle 时数组堆积失效句柄
-            if (botInstance.farmTask.timer) {
-                clearInterval(botInstance.farmTask.timer);
-                const _i = botInstance.timers.indexOf(botInstance.farmTask.timer);
-                if (_i >= 0) botInstance.timers.splice(_i, 1);
-            }
-            botInstance.farmTask.timer = setInterval(farmCycle, 20000);
-            farmCycle();
-            botInstance.timers.push(botInstance.farmTask.timer);
+            startCycle();
         } else {
-            if (botInstance.farmTask.timer) {
-                clearInterval(botInstance.farmTask.timer);
-                if (botInstance.timers) {
-                    const _i = botInstance.timers.indexOf(botInstance.farmTask.timer);
-                    if (_i >= 0) botInstance.timers.splice(_i, 1);
-                }
-                botInstance.farmTask.timer = null;
-            }
-            try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
-
             const stats = botInstance.getFarmStats();
             if (stats) {
                 let detail = '';
@@ -406,11 +433,7 @@ module.exports = (botInstance) => {
 
     botInstance.cleanupHooks = botInstance.cleanupHooks || [];
     botInstance.cleanupHooks.push(() => {
-        botInstance.farmTask.active = false;
-        if (botInstance.farmTask.timer) {
-            clearInterval(botInstance.farmTask.timer);
-            botInstance.farmTask.timer = null;
-        }
-        try { botInstance.clearPathfinderGoal ? botInstance.clearPathfinderGoal() : bot.pathfinder?.setGoal(null); } catch (_e) {}
+        task.active = false;
+        stopCycle();
     });
 };

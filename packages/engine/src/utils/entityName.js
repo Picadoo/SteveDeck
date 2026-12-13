@@ -134,4 +134,64 @@ function hologramNameFor(entity, stands) {
   return best;
 }
 
-module.exports = { stripMcCodes, flattenChatComponent, entityDisplayName, extractCustomEntityName, isArmorStand, hologramNameFor };
+const HOLOGRAM_CELL_SIZE = 2;
+
+class HologramIndex {
+  stands = [];
+  cells = [];
+  lookup;
+
+  setStand(index, pos, name) {
+    const cellX = Math.floor(pos.x / HOLOGRAM_CELL_SIZE);
+    const cellZ = Math.floor(pos.z / HOLOGRAM_CELL_SIZE);
+    const offset = index * 2;
+    if (this.cells[offset] !== cellX || this.cells[offset + 1] !== cellZ) {
+      this.lookup = undefined;
+      this.cells[offset] = cellX;
+      this.cells[offset + 1] = cellZ;
+    }
+    const previous = this.stands[index];
+    if (previous) {
+      previous.pos = pos;
+      previous.name = name;
+    } else this.stands.push({ pos, name });
+  }
+
+  truncate(count) {
+    if (count === this.stands.length) return;
+    this.stands.length = count;
+    this.cells.length = count * 2;
+    this.lookup = undefined;
+  }
+
+  getLookup() {
+    if (this.lookup) return this.lookup;
+    if (!this.stands.length) this.lookup = () => '';
+    else if (this.stands.length <= 16) this.lookup = entity => hologramNameFor(entity, this.stands) || '';
+    else {
+      const candidates = new Map();
+      for (let index = 0; index < this.stands.length; index++) {
+        const cellX = this.cells[index * 2];
+        const cellZ = this.cells[index * 2 + 1];
+        const stand = this.stands[index];
+        for (let deltaX = -1; deltaX <= 1; deltaX++) {
+          for (let deltaZ = -1; deltaZ <= 1; deltaZ++) {
+            const key = `${cellX + deltaX},${cellZ + deltaZ}`;
+            const bucket = candidates.get(key);
+            if (bucket) bucket.push(stand);
+            else candidates.set(key, [stand]);
+          }
+        }
+      }
+      this.lookup = entity => {
+        const cellX = Math.floor(entity.position.x / HOLOGRAM_CELL_SIZE);
+        const cellZ = Math.floor(entity.position.z / HOLOGRAM_CELL_SIZE);
+        const nearby = candidates.get(`${cellX},${cellZ}`);
+        return nearby ? hologramNameFor(entity, nearby) || '' : '';
+      };
+    }
+    return this.lookup;
+  }
+}
+
+module.exports = { stripMcCodes, flattenChatComponent, entityDisplayName, extractCustomEntityName, isArmorStand, hologramNameFor, HologramIndex };

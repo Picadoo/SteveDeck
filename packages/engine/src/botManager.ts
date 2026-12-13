@@ -23,6 +23,11 @@ import {
   saveBotLogs,
   loadSessionLogs,
   saveSessionLogs,
+  queueBotLogs,
+  queueSessionLogs,
+  queueDailyOnline,
+  drainSnapshots,
+  type PersistedBotLogs,
 } from "./storage";
 import { DailyOnlineTracker } from "./utils/dailyOnline";
 import { SessionLogTracker } from "./utils/sessionLog";
@@ -203,6 +208,7 @@ function sanitizeSettingsPatch(input: unknown): Record<string, unknown> {
 /** 广播链：兼容被复用模块的 io.to(room).to(room).emit() 调用形态。
  *  单主人模型下「所有已认证客户端」即目标，故忽略 room 一律广播。 */
 interface EmitChain {
+  hasClients(): boolean;
   to(room?: string): EmitChain;
   emit(event: string, payload: unknown): void;
   // 暴露真实 IOServer 的 engine（含 clientsCount）给 BotInstance.hasWatchers()：
@@ -225,6 +231,7 @@ class BotManager {
   private logHistory = new Map<string, LogLine[]>(); // id -> 后台持续记录的结构化日志（无论页面是否打开）
   private nextLogEid = 1;
   private botLogsDirty = false;
+  private botLogRevision = 0;
   private botLogsSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private botLogsSaveDueAt = 0;
   private dailyOnline = new DailyOnlineTracker();
@@ -234,9 +241,12 @@ class BotManager {
   private sessionLog = new SessionLogTracker();
   private sessionSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private shuttingDownReason: string | null = null;
+  private stopping: Promise<boolean> | null = null;
+  private pendingStarts = new Map<string, ReturnType<typeof setTimeout>>();
+  private batchingSettings = false;
 
   private hasClients(): boolean {
-    const count = this.io?.engine?.clientsCount;
+    const count = this.io?.sockets?.sockets?.size ?? this.io?.engine?.clientsCount;
     return typeof count === "number" ? count > 0 : true;
   }
 
@@ -271,6 +281,7 @@ class BotManager {
   }
 
   private scheduleBotLogsSave(delayMs: number): void {
+    if (this.shuttingDownReason) return;
     const dueAt = Date.now() + delayMs;
     if (this.botLogsSaveTimer !== null) {
       if (dueAt >= this.botLogsSaveDueAt - 100) return;
@@ -281,7 +292,7 @@ class BotManager {
     this.botLogsSaveTimer = setTimeout(() => {
       this.botLogsSaveTimer = null;
       this.botLogsSaveDueAt = 0;
-      this.flushBotLogs();
+      void this.writeBotLogs();
     }, delayMs);
     this.botLogsSaveTimer.unref?.();
   }
@@ -297,12 +308,36 @@ class BotManager {
     if (raw.segments && raw.segments.length > 0) entry.segments = raw.segments;
     const cap = cfg.settings?.lite ? MAX_LITE_LOG_HISTORY : MAX_LOG_HISTORY;
     const arr = this.logHistory.get(cfg.id) ?? [];
-    arr.push(entry);
+    arr.push(Object.freeze(entry));
     while (arr.length > cap) arr.shift();
     this.logHistory.set(cfg.id, arr);
     this.botLogsDirty = true;
+    this.botLogRevision++;
     this.scheduleBotLogsSave(important ? 1000 : 10_000);
     return entry;
+  }
+
+  private botLogSnapshot(): PersistedBotLogs {
+    const bots: Record<string, LogLine[]> = Object.create(null);
+    for (const [id, arr] of this.logHistory.entries()) {
+      if (arr.length === 0) continue;
+      const cfg = this.configById.get(id);
+      if (!cfg) continue;
+      const diskCap = cfg.settings?.lite ? MAX_LITE_DISK_LOG_HISTORY : MAX_DISK_LOG_HISTORY;
+      bots[id] = arr.slice(-diskCap);
+    }
+    return { nextEid: this.nextLogEid, bots };
+  }
+
+  private async writeBotLogs(): Promise<boolean> {
+    if (!this.botLogsDirty) return true;
+    const revision = this.botLogRevision;
+    const saved = await queueBotLogs(this.botLogSnapshot());
+    if (revision === this.botLogRevision && this.botLogsDirty) {
+      if (saved) this.botLogsDirty = false;
+      else this.scheduleBotLogsSave(15_000);
+    }
+    return saved;
   }
 
   flushBotLogs(): void {
@@ -312,21 +347,7 @@ class BotManager {
       this.botLogsSaveDueAt = 0;
     }
     if (!this.botLogsDirty) return;
-    const bots: Record<string, LogLine[]> = {};
-    for (const [id, arr] of this.logHistory.entries()) {
-      if (arr.length === 0) continue;
-      const cfg = this.configById.get(id);
-      if (!cfg) continue;
-      const diskCap = cfg.settings?.lite ? MAX_LITE_DISK_LOG_HISTORY : MAX_DISK_LOG_HISTORY;
-      const slice = arr.length > diskCap ? arr.slice(arr.length - diskCap) : arr.slice();
-      bots[id] = slice.map((l) => {
-        const out: LogLine = { eid: l.eid, time: l.time, text: l.text, level: l.level };
-        if (l.kind) out.kind = l.kind;
-        if (l.segments && l.segments.length > 0) out.segments = l.segments;
-        return out;
-      });
-    }
-    if (saveBotLogs({ nextEid: this.nextLogEid, bots })) {
+    if (saveBotLogs(this.botLogSnapshot())) {
       this.botLogsDirty = false;
     } else {
       this.scheduleBotLogsSave(15_000);
@@ -344,6 +365,11 @@ class BotManager {
   }
 
   init(io: IOServer): void {
+    this.cancelStarts();
+    this.stopping = null;
+    this.botLogRevision++;
+    this.lastDailySaveAt = 0;
+    this.lastSessionHeartbeatSaveAt = 0;
     this.io = io;
     this.configs = loadBots().map((c) => {
       if (c?.settings?.savedLocations !== undefined) {
@@ -391,7 +417,7 @@ class BotManager {
           }
           if (raw.kind === "death" || raw.kind === "kick") line.kind = raw.kind;
           if (Array.isArray(raw.segments) && raw.segments.length > 0) line.segments = raw.segments;
-          cleaned.push(line);
+          cleaned.push(Object.freeze(line));
         }
         if (cleaned.length > 0) {
           this.logHistory.set(id, cleaned.length > cap ? cleaned.slice(cleaned.length - cap) : cleaned);
@@ -418,16 +444,69 @@ class BotManager {
   }
 
   private scheduleSessionLogSave(delayMs = 2000): void {
-    if (this.sessionSaveTimer !== null) return;
+    if (this.shuttingDownReason || this.sessionSaveTimer !== null) return;
     this.sessionSaveTimer = setTimeout(() => {
       this.sessionSaveTimer = null;
-      this.flushSessionLogs();
+      void this.writeSessionLogs();
     }, delayMs);
     this.sessionSaveTimer.unref?.();
   }
 
   markShuttingDown(reason = "引擎重启/关闭"): void {
     this.shuttingDownReason = reason;
+    this.cancelStarts();
+    if (this.dailyOnlineTimer) clearInterval(this.dailyOnlineTimer);
+    if (this.botLogsSaveTimer) clearTimeout(this.botLogsSaveTimer);
+    if (this.sessionSaveTimer) clearTimeout(this.sessionSaveTimer);
+    this.dailyOnlineTimer = null;
+    this.botLogsSaveTimer = null;
+    this.sessionSaveTimer = null;
+    this.botLogsSaveDueAt = 0;
+  }
+
+  shutdown(): Promise<boolean> {
+    if (this.stopping) return this.stopping;
+    this.markShuttingDown();
+    this.stopping = Promise.resolve().then(async () => {
+      let stopped = true;
+      for (const inst of this.bots.values()) {
+        try {
+          inst.stop();
+          if (inst.retryRulePackSave?.() === false) {
+            stopped = false;
+            logger.error("关停时未能保存规则包统计", inst.config.id);
+          }
+        } catch (error) {
+          stopped = false;
+          logger.error("关闭机器人失败", error);
+        }
+      }
+      const now = Date.now();
+      this.dailyOnline.advanceAll([], now);
+      this.sessionLog.closeAllOpen(now, "restart", this.shuttingDownReason || "引擎重启/关闭");
+      const observations = drainSnapshots();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await Promise.all([this.writeDailyOnline(), this.writeBotLogs(), this.writeSessionLogs()]);
+        if (!this.dailyOnline.isDirty() && !this.botLogsDirty && !this.sessionLog.isDirty()) break;
+      }
+      const saved = await observations;
+      return stopped && saved && !this.dailyOnline.isDirty() && !this.botLogsDirty && !this.sessionLog.isDirty();
+    });
+    return this.stopping;
+  }
+
+  private async writeSessionLogs(): Promise<boolean> {
+    const tracker = this.sessionLog;
+    if (!tracker.isDirty()) return true;
+    const revision = tracker.revision;
+    const saved = await queueSessionLogs(tracker.snapshotForDisk());
+    if (tracker === this.sessionLog) {
+      if (saved) {
+        tracker.markSaved(revision);
+        this.lastSessionHeartbeatSaveAt = Date.now();
+      } else if (tracker.isDirty()) this.scheduleSessionLogSave(15_000);
+    }
+    return saved;
   }
 
   flushSessionLogs(): boolean {
@@ -506,17 +585,33 @@ class BotManager {
     return ids;
   }
 
+  private async writeDailyOnline(): Promise<boolean> {
+    const tracker = this.dailyOnline;
+    if (!tracker.isDirty()) return true;
+    const data = tracker.snapshotForDisk();
+    const revision = tracker.revision;
+    const saved = await queueDailyOnline(data);
+    if (saved && tracker === this.dailyOnline) {
+      tracker.markSaved(revision);
+      this.lastDailySaveAt = Date.now();
+    }
+    return saved;
+  }
+
   private tickDailyOnline(forceSave: boolean): void {
     const now = Date.now();
     const onlineIds = this.getOnlineIds();
     const { changed, dirty } = this.dailyOnline.advanceAll(onlineIds);
     if (dirty && (forceSave || changed || now - this.lastDailySaveAt >= 60_000)) {
-      try {
-        saveDailyOnline(this.dailyOnline.snapshotForDisk());
-        this.dailyOnline.markSaved();
-        this.lastDailySaveAt = now;
-      } catch {
-        /* ignore */
+      if (!forceSave) void this.writeDailyOnline();
+      else {
+        try {
+          saveDailyOnline(this.dailyOnline.snapshotForDisk());
+          this.dailyOnline.markSaved();
+          this.lastDailySaveAt = now;
+        } catch (error) {
+          logger.error("保存每日在线时间失败", error);
+        }
       }
     }
     // 定期刷新未闭合会话的 lastSeenAt 心跳并落盘，避免异常强制退出现象下会话仅记几秒
@@ -532,11 +627,8 @@ class BotManager {
   }
 
   private resolveBotForPayload(botId: string | undefined, payload: any): BotConfig | undefined {
-    return (
-      (botId ? this.findById(botId) : undefined) ??
-      this.findById(payload?._bid) ??
-      this.findByUsername(payload?.user)
-    );
+    const id = botId || payload?._bid;
+    return id ? this.findById(id) : this.findByUsername(payload?.user);
   }
 
   // ============ 广播 + 事件翻译 ============
@@ -545,8 +637,10 @@ class BotManager {
   private makeBroadcaster(botId?: string): EmitChain {
     const self = this;
     const chain: EmitChain = {
+      hasClients: () => self.hasClients(),
       to: () => chain,
       emit(event: string, payload: any) {
+        if (botId && !self.configById.has(botId)) return;
         const hasWatchers = self.hasClients();
         // 日志与错误不受「是否有前端观看」门控：引擎后台挂机期间始终持续写入缓冲与落盘，
         // 用户随时打开页面即可看到重连/掉线/错误历史。
@@ -639,7 +733,7 @@ class BotManager {
   /** 把复用代码的旧事件名翻译成新协议事件（带 botId）。优先按实例 ID(_bid) 路由，回退用户名。 */
   private translate(event: string, payload: any): { event: string; payload: unknown } | null {
     if (event === "status") {
-      const cfg = this.findById(payload?._bid) ?? this.findByUsername(payload?.user);
+      const cfg = this.resolveBotForPayload(undefined, payload);
       if (!cfg) return null;
       return { event: ServerEvents.BOT_STATUS, payload: { bot: this.buildSummary(cfg) } };
     }
@@ -664,6 +758,21 @@ class BotManager {
 
   buildSnapshot(): BotSummary[] {
     return this.configs.map((c) => this.buildSummary(c));
+  }
+
+  private isReconnecting(inst: BotInstance | undefined, online: boolean): boolean {
+    return !!inst && inst.reconnectAttempts > 0 && !online && !inst.isExplicitlyQuitting && !inst._fatalReason;
+  }
+
+  healthCounts(): { total: number; online: number; reconnecting: number } {
+    let online = 0;
+    let reconnecting = 0;
+    for (const cfg of this.configs) {
+      const inst = this.bots.get(cfg.id);
+      if (inst?.bot?.entity) online++;
+      else if (this.isReconnecting(inst, false)) reconnecting++;
+    }
+    return { total: this.configs.length, online, reconnecting };
   }
 
   buildSummary(cfg: BotConfig): BotSummary {
@@ -722,9 +831,7 @@ class BotManager {
         : {},
       // 「重连中」必须同时满足：有重试计数、不在线、且不是用户主动停止/致命断开——
       // 后两种状态不会再重连，显示「重连中」是骗人的（手动停止后假显示就是这里的历史 bug）
-      reconnecting: inst
-        ? inst.reconnectAttempts > 0 && !online && !inst.isExplicitlyQuitting && !inst._fatalReason
-        : false,
+      reconnecting: this.isReconnecting(inst, online),
       lite: !!cfg.settings?.lite,
       fatalReason: (inst?._fatalReason) || null,
       // 瘦身：summary 只带地点元信息（列表展示用），完整 steps 在编辑/录制时经 ack 单独获取——
@@ -762,7 +869,21 @@ class BotManager {
   }
 
   private persist(): void {
-    saveBots(this.configs);
+    if (!this.batchingSettings) saveBots(this.configs);
+  }
+
+  updateModuleSettings(update: () => void): void {
+    if (this.batchingSettings) {
+      update();
+      return;
+    }
+    this.batchingSettings = true;
+    try {
+      update();
+    } finally {
+      this.batchingSettings = false;
+    }
+    this.persist();
   }
 
   /** 供 API 层在修改 settings 后落盘。 */
@@ -791,8 +912,8 @@ class BotManager {
     const MAX_IMPORT_BOTS = 200;
     const MAX_IMPORT_SCRIPTS = 500;
     const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-    const toSpawn: BotConfig[] = [];
     if (Array.isArray(bundle.bots)) {
+      const next = this.configs.slice();
       for (const b of bundle.bots) {
         if (bots >= MAX_IMPORT_BOTS) {
           logger.warn(`[BotManager] 导入已达单次上限 ${MAX_IMPORT_BOTS} 只，其余忽略`);
@@ -807,7 +928,7 @@ class BotManager {
           host = hp[1];
           port = Number(hp[2]);
         }
-        if (this.configs.some((c) => c.username === username && c.host === host && (c.port || 25565) === port)) {
+        if (next.some((c) => c.username === username && c.host === host && (c.port || 25565) === port)) {
           continue; // 已存在则跳过（同域名不同端口允许分别挂机）
         }
         if (validateBotInput({ ...b, username, host, port })) continue; // 非法配置(端口/长度)跳过
@@ -827,25 +948,26 @@ class BotManager {
           note: typeof b.note === "string" ? b.note : undefined,
           settings: { combat: false, fishing: false, reconnectDelay: 5, schedules: [], ...sanitizeSettingsPatch(b.settings) },
         };
-        this.configs.push(cfg);
-        this.configById.set(cfg.id, cfg);
-        if (cfg.settings?.autoStart !== false) toSpawn.push(cfg);
+        next.push(cfg);
         bots++;
       }
-      this.persist();
+      const added = next.slice(this.configs.length);
+      if (bots) {
+        saveBots(next);
+        this.configs = next;
+        for (const cfg of added) this.configById.set(cfg.id, cfg);
+      }
       // 按 host 错峰登录（与 startAll 同策略），避免导入数十只假人瞬间打爆 CPU/触发服端防压测限流
       const perHostCount: Record<string, number> = {};
-      for (const cfg of toSpawn) {
+      for (const cfg of added) {
+        if (cfg.settings?.autoStart === false) continue;
         const hostKey = `${cfg.host}:${cfg.port || 25565}`;
         const n = perHostCount[hostKey] ?? 0;
         perHostCount[hostKey] = n + 1;
         if (n === 0) {
           this.spawn(cfg);
         } else {
-          const timer = setTimeout(() => {
-            if (this.configById.has(cfg.id) && !this.bots.has(cfg.id)) this.spawn(cfg);
-          }, n * 1500);
-          timer.unref?.();
+          this.scheduleStart(cfg, n * 1500);
         }
       }
     }
@@ -962,14 +1084,20 @@ class BotManager {
       // API-7：客户端 settings 同样走白名单挑键 + 类型校验，避免新增机器人时把任意键灌进引擎状态/持久化。
       settings: { combat: false, fishing: false, reconnectDelay: 5, schedules: [], ...sanitizeSettingsPatch(input.settings) },
     };
+    saveBots([...this.configs, cfg]);
     this.configs.push(cfg);
     this.configById.set(cfg.id, cfg);
-    this.persist();
     this.spawn(cfg);
     return cfg;
   }
 
   deleteBot(id: string): boolean {
+    if (!this.configById.has(id)) return false;
+    const remaining = this.configs.filter((config) => config.id !== id);
+    saveBots(remaining);
+    this.configs = remaining;
+    this.configById.delete(id);
+    this.cancelStart(id);
     const inst = this.bots.get(id);
     if (inst) {
       try {
@@ -982,6 +1110,7 @@ class BotManager {
     this.dropLogs(id); // CORE-2/API-8: 回收 per-bot 聊天/操作/历史日志缓冲，避免删后残留键
     if (this.logHistory.delete(id)) {
       this.botLogsDirty = true;
+      this.botLogRevision++;
       this.scheduleBotLogsSave(1000);
     }
     if (this.sessionLog.removeBot(id)) {
@@ -989,11 +1118,6 @@ class BotManager {
     }
     this.dailyOnline.remove(id);
     this.flushDailyOnline();
-    const before = this.configs.length;
-    this.configs = this.configs.filter((c) => c.id !== id);
-    this.configById.delete(id);
-    if (this.configs.length === before) return false;
-    this.persist();
     this.io.emit(ServerEvents.BOT_DELETED, { id });
     return true;
   }
@@ -1002,8 +1126,9 @@ class BotManager {
     id: string,
     patch: Partial<BotConfigInput> & { loginPassword?: string | null; clearLoginPassword?: boolean },
   ): boolean {
-    const cfg = this.configs.find((c) => c.id === id);
-    if (!cfg) return false;
+    const stored = this.configById.get(id);
+    if (!stored) return false;
+    const cfg = { ...stored };
     const verr = validateBotInput(patch); // API-6（BOT_UPDATE handler 已 try/catch 接住）
     if (verr) throw new Error(verr);
     let reconnect = false;
@@ -1105,19 +1230,18 @@ class BotManager {
       ) {
         reconnect = true;
       }
-      // 重连/寻路策略相关设置热生效：更新运行中实例，无需重建连接
-      const live: any = this.bots.get(id);
-      if (live) {
-        if (live.config) live.config.settings = cfg.settings;
-        live.maxReconnectAttempts = cfg.settings.maxReconnectAttempts ?? 0;
-        if ("allowDig" in cleaned && !!cleaned.allowDig !== !!prevSettings.allowDig) {
-          live.applyMovements?.();
-        }
-      }
     }
-    this.persist();
+    saveBots(this.configs.map((config) => config === stored ? cfg : config));
+    const previousSettings = stored.settings;
+    Object.assign(stored, cfg);
     // 仅在连接参数变化时重建实例
     const had = this.bots.get(id);
+    if (had && !reconnect && cfg.settings && previousSettings !== cfg.settings) {
+      had.config.settings = cfg.settings;
+      had.refreshScheduler?.();
+      had.maxReconnectAttempts = cfg.settings.maxReconnectAttempts ?? 0;
+      if (!!cfg.settings.allowDig !== !!previousSettings?.allowDig) had.applyMovements?.();
+    }
     if (had && reconnect) {
       try {
         had.stop();
@@ -1126,12 +1250,14 @@ class BotManager {
       }
       this.bots.delete(id);
       this.dropLogs(id);
-      this.spawn(cfg);
+      this.spawn(stored);
     }
     return true;
   }
 
   reconnect(id: string): void {
+    if (this.shuttingDownReason) return;
+    this.cancelStart(id);
     const inst = this.bots.get(id);
     if (inst?.reconnect) inst.reconnect();
     else {
@@ -1141,6 +1267,7 @@ class BotManager {
   }
 
   stop(id: string): void {
+    this.cancelStart(id);
     const inst = this.bots.get(id);
     if (inst?.stop) inst.stop();
     this.dailyOnline.syncOne(id, false);
@@ -1163,7 +1290,7 @@ class BotManager {
   }
 
   private spawn(cfg: BotConfig): void {
-    if (this.bots.has(cfg.id)) return;
+    if (this.shuttingDownReason || this.bots.has(cfg.id)) return;
     try {
       const inst = new BotInstanceClass(
         this.toInstanceConfig(cfg),
@@ -1179,6 +1306,27 @@ class BotManager {
     }
   }
 
+  private cancelStart(id: string): void {
+    const timer = this.pendingStarts.get(id);
+    if (timer) clearTimeout(timer);
+    this.pendingStarts.delete(id);
+  }
+
+  private cancelStarts(): void {
+    for (const timer of this.pendingStarts.values()) clearTimeout(timer);
+    this.pendingStarts.clear();
+  }
+
+  private scheduleStart(cfg: BotConfig, delay: number): void {
+    if (this.shuttingDownReason || this.pendingStarts.has(cfg.id) || this.bots.has(cfg.id)) return;
+    const timer = setTimeout(() => {
+      this.pendingStarts.delete(cfg.id);
+      if (this.configById.get(cfg.id) === cfg) this.spawn(cfg);
+    }, delay);
+    timer.unref?.();
+    this.pendingStarts.set(cfg.id, timer);
+  }
+
   /** 启动时按 host 轻度错峰登录，避免同服瞬间大量登录。 */
   startAll(): void {
     const perHostCount: Record<string, number> = {};
@@ -1186,13 +1334,7 @@ class BotManager {
       if (cfg.settings?.autoStart === false) continue;
       const n = perHostCount[cfg.host] ?? 0;
       perHostCount[cfg.host] = n + 1;
-      const delay = n * 1500;
-      setTimeout(() => {
-        // 存在性复查：错峰窗口内（多 bot 时可达数十秒）用户删掉的 bot，configs 已无此项，
-        // 但闭包捕获的 cfg 仍在——不复查就会用已删除的配置复活一个 UI 看不到、停不掉的幽灵实例。
-        const stillExists = this.configs.some((c) => c.id === cfg.id);
-        if (stillExists && !this.bots.has(cfg.id)) this.spawn(cfg);
-      }, delay);
+      this.scheduleStart(cfg, n * 1500);
     }
   }
 }

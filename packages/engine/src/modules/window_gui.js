@@ -6,6 +6,7 @@ const { ServerEvents } = require("@mcbot/protocol"); // DESK-6：用协议常量
 const { enchantNames, parseChat, flattenChat, customName, iconId } = require("../utils/items");
 const { findMatchingSlot } = require("../utils/guiMatch");
 const path = require("path");
+const windowCleanups = new WeakMap();
 
 function mkVec(x, y, z) {
   try {
@@ -81,7 +82,60 @@ function serialize(win, automatedBy = null) {
 }
 
 module.exports = (botInstance) => {
+  windowCleanups.get(botInstance)?.();
   const bot = botInstance.bot;
+  const epoch = botInstance._epoch;
+  const connection = botInstance._connEpoch;
+  const windowWorlds = new WeakMap();
+  const closed = Symbol("closed");
+  const operations = new Set();
+  let disposed = false;
+  const current = () => !disposed && botInstance.bot === bot && botInstance._epoch === epoch
+    && botInstance._connEpoch === connection && !bot._client.ended && !botInstance.destroyed
+    && !botInstance.isExplicitlyQuitting && botInstance._hasSpawned !== false;
+  const liveWindow = (win) => !!win && current() && win === bot.currentWindow
+    && (!windowWorlds.has(win) || windowWorlds.get(win) === botInstance._worldEpoch);
+  if (bot.currentWindow) windowWorlds.set(bot.currentWindow, botInstance._worldEpoch);
+
+  function beginOperation(timeout, timeoutMessage, valid = () => true) {
+    const world = botInstance._worldEpoch;
+    let failure;
+    let interrupt;
+    const interrupted = new Promise((resolve) => { interrupt = resolve; });
+    const active = () => !failure && current() && world === botInstance._worldEpoch && valid();
+    const cancel = (message = "窗口已切换或连接已失效") => {
+      failure ??= Object.assign(new Error(message), { retryable: false });
+      interrupt();
+    };
+    const check = () => {
+      if (!active()) cancel();
+      if (failure) throw failure;
+    };
+    const wait = async (promise) => {
+      const result = await Promise.race([promise, interrupted]);
+      check();
+      return result;
+    };
+    const delay = async (ms, until) => {
+      let timer;
+      const pause = new Promise((resolve) => { timer = setTimeout(resolve, ms); });
+      try {
+        await wait(until ? Promise.race([until, pause]) : pause);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const timer = timeout ? setTimeout(() => cancel(timeoutMessage), timeout) : null;
+    const watchdog = setInterval(() => { if (!active()) cancel(); }, 100);
+    operations.add(cancel);
+    const finish = () => {
+      clearTimeout(timer);
+      clearInterval(watchdog);
+      operations.delete(cancel);
+    };
+    return { active, cancel, check, wait, delay, finish };
+  }
+
   const emit = (event, data) =>
     botInstance.io
       .to(botInstance._room)
@@ -99,17 +153,17 @@ module.exports = (botInstance) => {
     if (botInstance._fishValuationProcess) return "库存估值";
     return null;
   };
-  let activeWinId = null;
+  let boundWin = null;
   let activeWinAutomatedBy = null;
   const serializeCurrent = (win) => {
     if (!win) return null;
     // P2-28：窗口开启瞬间已锁定其归属来源；同一窗口刷新槽位时沿用打开时归属，不被后续启动的脚本覆盖
-    const src = win.id === activeWinId ? activeWinAutomatedBy : resolveAutoSource();
+    const src = win === boundWin ? activeWinAutomatedBy : resolveAutoSource();
     return serialize(win, src);
   };
 
   // 当前窗口快照
-  botInstance.getWindow = () => serializeCurrent(bot.currentWindow);
+  botInstance.getWindow = () => liveWindow(bot.currentWindow) ? serializeCurrent(bot.currentWindow) : null;
   let Item;
   const decodeItem = (item) => {
     if (!Item) {
@@ -120,30 +174,35 @@ module.exports = (botInstance) => {
   };
 
   // 点击槽位（button: 0 左键 / 1 右键；mode: 0 普通点击）
-  let clickPending = false;
-  botInstance.clickWindowSlot = async (slot, button = 0, mode = 0, expectedWindowId) => {
+  let pendingClick = null;
+  async function clickWindowSlot(slot, button = 0, mode = 0, expectedWindowId, followMenu = false) {
     const win = bot.currentWindow;
     if (!win) throw new Error("当前没有打开的窗口");
-    if (expectedWindowId !== undefined && expectedWindowId !== win.id) {
+    const windowId = win.id;
+    if (!liveWindow(win) || (expectedWindowId !== undefined && expectedWindowId !== windowId)) {
       throw new Error("窗口已切换，请在刷新后的界面重新选择槽位");
     }
-    if (!Number.isInteger(slot) || slot < 0 || slot >= win.slots.length
+    if (!Array.isArray(win.slots) || !Number.isInteger(slot) || slot < 0 || slot >= win.slots.length
       || ![0, 1].includes(button) || ![0, 1].includes(mode)) throw new Error("无效的槽位或点击方式");
-    if (clickPending) throw new Error("上一笔窗口操作尚未完成，请稍后再点");
-    clickPending = true;
-    let resyncTimer;
+    if (pendingClick?.active()) throw new Error("上一笔窗口操作尚未完成，请稍后再点");
+    pendingClick?.cancel();
+    const sameWindow = () => liveWindow(win) && win.id === windowId;
+    const operation = beginOperation(6500, "窗口点击超时，请核对物品位置（未自动重试）",
+      () => sameWindow() || followMenu);
+    pendingClick = operation;
     let onItems;
     let receivedResync = false;
     const serverSlots = new Map();
     let serverCursor;
     const onSlot = (packet) => {
-      if (packet.windowId === win.id && packet.slot >= 0 && packet.slot < win.slots.length) {
+      if (!operation.active() || !sameWindow()) return;
+      if (packet.windowId === windowId && packet.slot >= 0 && packet.slot < win.slots.length) {
         serverSlots.set(packet.slot, packet.item);
       } else if (packet.windowId === -1 && packet.slot === -1) serverCursor = packet.item;
     };
     bot._client.on("set_slot", onSlot);
     const reconcile = () => {
-      if (bot.currentWindow !== win) return;
+      if (!operation.active() || !sameWindow()) return;
       // 有些插件先更新物品再发 transaction；Mineflayer 的 acceptClick 随后会覆盖它。
       // 用本次点击期间真正收到的服务器数据覆盖预测，不推算未知模组物品的堆叠上限。
       for (const [index, item] of serverSlots) win.updateSlot(index, decodeItem(item));
@@ -154,7 +213,7 @@ module.exports = (botInstance) => {
     };
     const resynced = new Promise((resolve) => {
       onItems = (packet) => {
-        if (packet.windowId !== win.id) return;
+        if (!operation.active() || !sameWindow() || packet.windowId !== windowId) return;
         if (Array.isArray(packet.items)) {
           packet.items.forEach((item, index) => { if (index < win.slots.length) serverSlots.set(index, item); });
         }
@@ -164,30 +223,34 @@ module.exports = (botInstance) => {
       bot._client.on("window_items", onItems);
     });
     try {
-      await bot.clickWindow(slot, button, mode);
-      await new Promise((r) => setTimeout(r, 150));
+      await operation.wait(bot.clickWindow(slot, button, mode));
+      await operation.delay(150);
+      operation.check();
       reconcile();
-      return serializeCurrent(bot.currentWindow);
+      return sameWindow() ? serializeCurrent(win) : null;
     } catch (err) {
-      if (!/Server rejected transaction/.test(err?.message || "")) throw err;
+      operation.check();
+      if (!sameWindow() || !/Server rejected transaction|didn't respond to transaction/i.test(err?.message || "")) throw err;
       // Mineflayer 已确认拒绝包；等服务器重发窗口内容再推送，绝不重发可能涉及交易的点击。
-      await Promise.race([resynced, new Promise((resolve) => { resyncTimer = setTimeout(resolve, 800); })]);
+      await operation.delay(800, resynced);
+      if (!sameWindow()) throw err;
       reconcile();
-      if (bot.currentWindow) emit(ServerEvents.WINDOW_UPDATE, { window: serializeCurrent(bot.currentWindow) });
-      else emit(ServerEvents.WINDOW_CLOSE, {});
+      if (sameWindow()) emit(ServerEvents.WINDOW_UPDATE, { window: serializeCurrent(win) });
       const detail = receivedResync ? "已按服务器数据刷新窗口" : "尚未收到该窗口的完整重同步，请关闭后重新打开";
       throw new Error(`服务器未确认槽位 ${slot} 的物品操作，${detail}；请核对物品位置（未自动重试）`);
     } finally {
-      clearTimeout(resyncTimer);
+      operation.finish();
       bot._client.removeListener("window_items", onItems);
       bot._client.removeListener("set_slot", onSlot);
-      clickPending = false;
+      if (pendingClick === operation) pendingClick = null;
     }
-  };
+  }
+  botInstance.clickWindowSlot = clickWindowSlot;
 
   // 1.12 的光标同步使用 windowId=-1/slot=-1，Mineflayer 的普通 set_slot 分支会忽略它。
   // 拒绝交易后的服务器重同步必须覆盖 selectedItem，否则下一次放下会用旧的光标堆栈预测。
   const onCursorSlot = (packet) => {
+    if (!current() || (bot.currentWindow && !liveWindow(bot.currentWindow))) return;
     if (packet.windowId !== -1 || packet.slot !== -1) return;
     try {
       const selected = decodeItem(packet.item);
@@ -202,10 +265,9 @@ module.exports = (botInstance) => {
 
   // 关闭当前窗口（传 expectedWindowId 时校验窗口 ID，防止误关脚本后续打开的新窗口）
   botInstance.closeGui = (expectedWindowId) => {
-    if (bot.currentWindow) {
+    if (liveWindow(bot.currentWindow)) {
       if (
         expectedWindowId !== undefined &&
-        Number.isFinite(Number(expectedWindowId)) &&
         bot.currentWindow.id !== Number(expectedWindowId)
       ) {
         return false;
@@ -213,7 +275,7 @@ module.exports = (botInstance) => {
       try {
         bot.closeWindow(bot.currentWindow);
       } catch {
-        /* ignore */
+        return false;
       }
       return true;
     }
@@ -223,6 +285,7 @@ module.exports = (botInstance) => {
   // 【AI 主动探索】用背包里某个名字的物品打开 GUI，抓取完整内容后关闭，返回结构。
   // 让 AI/用户无需逐个手点就能搞清服务器定制菜单里有什么（物品名/lore/槽位）——主动探查而非被动观察。
   botInstance.exploreMenuItem = async (keyword, opts = {}) => {
+    if (!current()) throw new Error("连接已失效");
     const run = async () => {
       const timeout = Number(opts.timeout) || 8000;
       const kw = String(keyword || "").toLowerCase();
@@ -231,51 +294,61 @@ module.exports = (botInstance) => {
         (i) => i.name.toLowerCase().includes(kw) || customName(i).toLowerCase().includes(kw),
       );
       if (!item) throw new Error(`背包里没有名字含「${keyword}」的物品`);
-      await bot.equip(item, "hand");
-      // 先挂监听再使用，等服务器弹出的新窗口
-      const winP = new Promise((resolve, reject) => {
-        const onOpen = (win) => {
-          clearTimeout(t);
-          resolve(win);
+      const operation = beginOperation();
+      const initialWindow = bot.currentWindow;
+      let onOpen;
+      let openTimer;
+      try {
+        await operation.wait(bot.equip(item, "hand"));
+        if (bot.currentWindow !== initialWindow) throw new Error("装备物品期间窗口已切换");
+        const opened = new Promise((resolve) => {
+          onOpen = resolve;
+          bot.once("windowOpen", onOpen);
+          openTimer = setTimeout(() => operation.cancel("使用后未弹出界面（可能不是菜单物品，或服务器有延迟）"), timeout);
+        });
+        let [win] = await operation.wait(Promise.all([opened, bot.activateItem()]));
+        clearTimeout(openTimer);
+        const checkWindow = () => {
+          operation.check();
+          if (!liveWindow(win)) throw new Error("菜单窗口已切换或关闭");
         };
-        const t = setTimeout(() => {
-          bot.removeListener("windowOpen", onOpen);
-          reject(new Error("使用后未弹出界面（可能不是菜单物品，或服务器有延迟）"));
-        }, timeout);
-        bot.once("windowOpen", onOpen);
-      });
-      bot.activateItem();
-      let win = await winP;
-      // open_window 后服务器再发 window_items 填充槽位，等到有内容再快照（最多 1.5s）
-      const waitSlots = async (w) => {
-        const dl = Date.now() + 1500;
-        while (Date.now() < dl && !(w.slots || []).some((s) => s)) await new Promise((r) => setTimeout(r, 100));
-      };
-      await waitSlots(win);
-      // 主动深入：clickPath 逐级点进子菜单（按 名字/lore 关键词找槽位点击），抓最末一级结构
-      const trail = [];
-      for (const pathKw of Array.isArray(opts.clickPath) ? opts.clickPath : []) {
-        if (!bot.currentWindow) break;
-        const slot = findMatchingSlot(bot.currentWindow.slots, String(pathKw), { matchLore: true });
-        if (slot < 0) {
-          trail.push({ keyword: pathKw, found: false });
-          break;
+        const waitSlots = async () => {
+          const deadline = Date.now() + 1500;
+          checkWindow();
+          while (Date.now() < deadline && !win.slots.some(Boolean)) {
+            await operation.delay(100);
+            checkWindow();
+          }
+        };
+        await waitSlots();
+        const trail = [];
+        for (const pathKw of Array.isArray(opts.clickPath) ? opts.clickPath : []) {
+          checkWindow();
+          const slot = findMatchingSlot(win.slots, String(pathKw), { matchLore: true });
+          if (slot < 0) {
+            trail.push({ keyword: pathKw, found: false });
+            break;
+          }
+          trail.push({ keyword: pathKw, slot });
+          const onNext = (next) => { win = next; };
+          bot.once("windowOpen", onNext);
+          try {
+            await operation.wait(botInstance.clickWindowSlot(slot, 0, 0, win.id, true));
+            await operation.delay(500);
+          } finally {
+            bot.removeListener("windowOpen", onNext);
+          }
+          await waitSlots();
         }
-        trail.push({ keyword: pathKw, slot });
-        await bot.clickWindow(slot, 0, 0);
-        await new Promise((r) => setTimeout(r, 500));
-        if (bot.currentWindow) await waitSlots(bot.currentWindow);
+        checkWindow();
+        const snapshot = serializeCurrent(win);
+        if (!opts.keep) botInstance.closeGui(win.id);
+        return { usedItem: customName(item) || item.name, trail, window: snapshot };
+      } finally {
+        clearTimeout(openTimer);
+        if (onOpen) bot.removeListener("windowOpen", onOpen);
+        operation.finish();
       }
-      win = bot.currentWindow || win;
-      const snapshot = serializeCurrent(win);
-      if (!opts.keep && bot.currentWindow) {
-        try {
-          bot.closeWindow(bot.currentWindow);
-        } catch {
-          /* ignore */
-        }
-      }
-      return { usedItem: customName(item) || item.name, trail, window: snapshot };
     };
     if (!opts.keep) {
       if (typeof botInstance.withAutoGui === "function") {
@@ -335,6 +408,9 @@ module.exports = (botInstance) => {
 
   // 打开坐标处容器：先寻路靠近再开
   botInstance.openContainerAt = async (x, y, z) => {
+    if (!current()) throw new Error("连接已失效");
+    const world = botInstance._worldEpoch;
+    const initialWindow = bot.currentWindow;
     const block = bot.blockAt(mkVec(x, y, z));
     if (!block) throw new Error("该位置没有方块");
     try {
@@ -347,44 +423,34 @@ module.exports = (botInstance) => {
     } catch {
       /* 靠不近也尝试直接开 */
     }
-    // openContainer 无内置超时（mineflayer 裸 await windowOpen 事件）：寻路失败后 bot 可能离容器
-    // 几十格，右键包被服务器忽略，windowOpen 永不触发 → promise 永不落定，deposit 动作/前端请求
-    // 以及脚本运行槽全部永久挂死。用 race 兜一个 12 秒上限，同时清理定时器并接住败者 rejection。
-    const openPromise = bot.openContainer(block);
-    openPromise.catch(() => {});
-    let openTimer = null;
+    if (!current() || world !== botInstance._worldEpoch || initialWindow !== bot.currentWindow) {
+      throw new Error("寻路期间窗口或世界已切换");
+    }
+    const operation = beginOperation(12000, "打开容器超时（12 秒），可能距离过远或该方块不可交互");
     try {
-      const win = await Promise.race([
-        openPromise,
-        new Promise((_, reject) => {
-          openTimer = setTimeout(
-            () => reject(new Error("打开容器超时（12 秒）——可能距离过远或该方块不可交互")),
-            12000,
-          );
-        }),
-      ]);
+      const win = await operation.wait(bot.openContainer(block));
+      if (!liveWindow(win)) throw new Error("容器窗口已切换或关闭");
       return serializeCurrent(win);
     } finally {
-      if (openTimer) clearTimeout(openTimer);
+      operation.finish();
     }
   };
 
   // —— 自动刷新 —— 服务端原地更新槽位（菜单翻页/按钮切换，不重开窗口）时，前端跟着刷新。
-  let boundWin = null;
   let updateTimer = null;
   let closeTimer = null;
 
-  const pushUpdate = () => {
+  const pushUpdate = (win, world) => {
     updateTimer = null;
     // 动画菜单（DeluxeMenus 闪烁图标等）会让 updateSlot 每 120ms 触发全量序列化+广播，
     // 脚本停在打开的菜单上时可持续数分钟。无人观看直接跳过（WINDOW_OPEN/CLOSE 照发，
     // 前端本就只在「GUI 面板打开着」时消费 update；新看客重开窗口走 ack 拉取）。
-    if (!botInstance.hasWatchers()) return;
-    if (bot.currentWindow) emit(ServerEvents.WINDOW_UPDATE, { window: serializeCurrent(bot.currentWindow) });
+    if (!liveWindow(win) || botInstance._worldEpoch !== world || !botInstance.hasWatchers()) return;
+    emit(ServerEvents.WINDOW_UPDATE, { window: serializeCurrent(win) });
   };
   const scheduleUpdate = () => {
-    if (updateTimer) return; // 合并连续 set_slot 为一次推送
-    updateTimer = setTimeout(pushUpdate, 120);
+    if (updateTimer || !liveWindow(bot.currentWindow)) return;
+    updateTimer = setTimeout(pushUpdate, 120, bot.currentWindow, botInstance._worldEpoch);
   };
   const bindWindow = (win) => {
     if (boundWin === win) return;
@@ -394,8 +460,11 @@ module.exports = (botInstance) => {
   };
 
   const onOpen = (win) => {
+    if (!current() || !win || bot.currentWindow !== win) return;
+    if (updateTimer) { clearTimeout(updateTimer); updateTimer = null; }
     if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; } // 取消即将发出的关闭：换子菜单不闪烁
-    activeWinId = win?.id ?? null;
+    windowWorlds.set(win, botInstance._worldEpoch);
+    if (pendingClick && !pendingClick.active()) pendingClick.cancel();
     activeWinAutomatedBy = resolveAutoSource();
     bindWindow(win);
     emit(ServerEvents.WINDOW_OPEN, { window: serializeCurrent(win) });
@@ -406,27 +475,39 @@ module.exports = (botInstance) => {
       time: new Date().toLocaleTimeString(),
     });
   };
-  const onClose = () => {
-    activeWinId = null;
+  const onClose = (win = boundWin) => {
+    if (!current() || (win && boundWin && win !== boundWin)) return;
+    const world = botInstance._worldEpoch;
+    if (win) windowWorlds.set(win, closed);
+    if (pendingClick && !pendingClick.active()) pendingClick.cancel();
     activeWinAutomatedBy = null;
     bindWindow(null);
     if (updateTimer) { clearTimeout(updateTimer); updateTimer = null; }
     // 延迟发关闭：若紧接着触发 windowOpen（换子菜单）则被取消，避免弹窗闪一下
     if (closeTimer) clearTimeout(closeTimer);
-    closeTimer = setTimeout(() => { closeTimer = null; emit(ServerEvents.WINDOW_CLOSE, {}); }, 180);
+    closeTimer = setTimeout(() => {
+      closeTimer = null;
+      if (current() && world === botInstance._worldEpoch && !liveWindow(bot.currentWindow)) {
+        emit(ServerEvents.WINDOW_CLOSE, {});
+      }
+    }, 180);
   };
   bot.on("windowOpen", onOpen);
   bot.on("windowClose", onClose);
 
   botInstance.cleanupHooks = botInstance.cleanupHooks || [];
-  botInstance.cleanupHooks.push(() => {
-    const closingWinId = activeWinId ?? bot.currentWindow?.id;
-    activeWinId = null;
+  const cleanup = () => {
+    if (disposed) return;
+    const closingWinId = liveWindow(bot.currentWindow) ? bot.currentWindow.id : null;
+    disposed = true;
+    windowCleanups.delete(botInstance);
+    for (const cancel of operations) cancel();
     activeWinAutomatedBy = null;
     localAutoStack.length = 0;
     bot._client.removeListener("set_slot", onCursorSlot);
     bot.removeListener("windowOpen", onOpen);
     bot.removeListener("windowClose", onClose);
+    bot.removeListener("end", cleanup);
     bindWindow(null);
     if (updateTimer) { clearTimeout(updateTimer); updateTimer = null; }
     if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
@@ -437,5 +518,8 @@ module.exports = (botInstance) => {
         /* ignore */
       }
     }
-  });
+  };
+  windowCleanups.set(botInstance, cleanup);
+  bot.once("end", cleanup);
+  botInstance.cleanupHooks.push(cleanup);
 };
